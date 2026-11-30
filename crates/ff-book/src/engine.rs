@@ -1,0 +1,936 @@
+use crate::idmap::{self, Entry, IdMap};
+use crate::journal::{kind, rec, Journal};
+use ff_types::DeltaRecord;
+use ff_wire::{Kind, OrderType, Request, Side};
+use sha2::{Digest, Sha256};
+
+pub const ASSETS: usize = 8;
+const NIL: u32 = u32::MAX;
+const BPS: u128 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketCfg {
+    pub base: u8,
+    pub quote: u8,
+    /// Lowest tick in the ladder window.
+    pub window_lo: u64,
+    /// Window width in ticks: power of two, 64..=1024.
+    pub window: u32,
+    /// Max distance from the reference (last trade) price, in ticks. 0 disables the band.
+    pub band_ticks: u64,
+    pub maker_bps: u32,
+    pub taker_bps: u32,
+    pub open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountLimits {
+    pub max_order_qty: u64,
+    pub max_notional: u64,
+    pub max_open_orders: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Level {
+    head: u32,
+    tail: u32,
+    qty: u64,
+}
+
+#[derive(Clone)]
+struct Market {
+    cfg: MarketCfg,
+    levels: [Vec<Level>; 2],
+    bits: [Vec<u64>; 2],
+    ref_price: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Account {
+    exists: bool,
+    killed: bool,
+    nonce: u64,
+    open_orders: u32,
+    limits: AccountLimits,
+    bal: [(u64, u64); ASSETS],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OrderSlot {
+    live: bool,
+    side: u8,
+    account: u32,
+    market: u32,
+    price: u64,
+    remaining: u64,
+    client_ref: u64,
+    prev: u32,
+    next: u32,
+}
+const FREE_SLOT: OrderSlot = OrderSlot {
+    live: false,
+    side: 0,
+    account: 0,
+    market: 0,
+    price: 0,
+    remaining: 0,
+    client_ref: 0,
+    prev: NIL,
+    next: NIL,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    InvalidSig,
+    VerifyTimeout,
+    Nonce,
+    UnknownAccount,
+    UnknownMarket,
+    MarketHalted,
+    Killed,
+    PriceOutOfWindow,
+    PriceBand,
+    ZeroQty,
+    QtyLimit,
+    NotionalLimit,
+    MaxOpenOrders,
+    Insufficient,
+    PostOnlyWouldCross,
+    DuplicateClientRef,
+    UnknownOrder,
+    OrderCapacity,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Accepted,
+    Filled,
+    Partial,
+    Cancelled,
+    Rejected(RejectReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillInfo {
+    pub maker_account: u32,
+    pub maker_client_ref: u64,
+    pub qty: u64,
+    pub price: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub status: Status,
+    pub fills: Vec<FillInfo>,
+}
+
+/// Signature verdict from the sequencer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Valid,
+    Invalid,
+    Skipped,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    markets: Vec<Market>,
+    accounts: Vec<Account>,
+    slab: Vec<OrderSlot>,
+    free_head: u32,
+    ids: IdMap,
+    pub journal: Journal,
+    fee_account: u32,
+}
+
+type R<T> = Result<T, RejectReason>;
+
+impl Engine {
+    pub fn new(max_accounts: u32, max_orders: u32, journal_cap: usize, fee_account: u32) -> Self {
+        let mut slab = vec![FREE_SLOT; max_orders as usize];
+        for (i, s) in slab.iter_mut().enumerate() {
+            s.next = if i + 1 < max_orders as usize {
+                i as u32 + 1
+            } else {
+                NIL
+            };
+        }
+        let acct = Account {
+            exists: false,
+            killed: false,
+            nonce: 0,
+            open_orders: 0,
+            limits: AccountLimits {
+                max_order_qty: 0,
+                max_notional: 0,
+                max_open_orders: 0,
+            },
+            bal: [(0, 0); ASSETS],
+        };
+        let mut e = Self {
+            markets: Vec::new(),
+            accounts: vec![acct; max_accounts as usize],
+            slab,
+            free_head: if max_orders > 0 { 0 } else { NIL },
+            ids: IdMap::new(max_orders as usize),
+            journal: Journal::new(journal_cap),
+            fee_account,
+        };
+        e.accounts[fee_account as usize].exists = true;
+        e
+    }
+
+    // ---------- governed configuration (applied at batch boundaries via ConfigRecord) ----------
+
+    pub fn config_add_market(&mut self, cfg: MarketCfg) -> u32 {
+        assert!(cfg.window.is_power_of_two() && (64..=1024).contains(&cfg.window));
+        assert!(cfg.maker_bps <= 10_000 && cfg.taker_bps <= 10_000);
+        assert!(
+            (cfg.base as usize) < ASSETS && (cfg.quote as usize) < ASSETS && cfg.base != cfg.quote
+        );
+        let w = cfg.window as usize;
+        self.markets.push(Market {
+            cfg,
+            levels: [
+                vec![
+                    Level {
+                        head: NIL,
+                        tail: NIL,
+                        qty: 0
+                    };
+                    w
+                ],
+                vec![
+                    Level {
+                        head: NIL,
+                        tail: NIL,
+                        qty: 0
+                    };
+                    w
+                ],
+            ],
+            bits: [vec![0; w / 64], vec![0; w / 64]],
+            ref_price: 0,
+        });
+        self.markets.len() as u32 - 1
+    }
+    pub fn config_set_market_open(&mut self, m: u32, open: bool) {
+        self.markets[m as usize].cfg.open = open;
+    }
+    pub fn config_account(&mut self, a: u32, limits: AccountLimits) {
+        let x = &mut self.accounts[a as usize];
+        x.exists = true;
+        x.limits = limits;
+    }
+    pub fn config_kill(&mut self, a: u32, killed: bool) {
+        self.accounts[a as usize].killed = killed;
+    }
+    /// Deposit credited from a finalized L1 event (via a sequenced record in production).
+    pub fn config_credit(&mut self, a: u32, asset: u8, amount: u64) {
+        let b = &mut self.accounts[a as usize].bal[asset as usize];
+        b.0 = b.0.checked_add(amount).expect("credit overflow");
+    }
+
+    // ---------- reads ----------
+
+    pub fn balance(&self, a: u32, asset: u8) -> (u64, u64) {
+        self.accounts[a as usize].bal[asset as usize]
+    }
+    pub fn nonce(&self, a: u32) -> u64 {
+        self.accounts[a as usize].nonce
+    }
+    pub fn open_orders(&self, a: u32) -> u32 {
+        self.accounts[a as usize].open_orders
+    }
+    pub fn best(&self, m: u32, side: Side) -> Option<(u64, u64)> {
+        let mk = &self.markets[m as usize];
+        let li = best_index(&mk.bits[side as usize], side)?;
+        Some((
+            mk.cfg.window_lo + li as u64,
+            mk.levels[side as usize][li].qty,
+        ))
+    }
+    pub fn total(&self, asset: u8) -> u128 {
+        self.accounts
+            .iter()
+            .map(|a| a.bal[asset as usize].0 as u128 + a.bal[asset as usize].1 as u128)
+            .sum()
+    }
+
+    /// Canonical state root (for checkpoints and divergence checks). Iterates arrays in index order.
+    pub fn state_root(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ff-book-state/v1");
+        for (i, a) in self.accounts.iter().enumerate() {
+            if !a.exists {
+                continue;
+            }
+            h.update((i as u32).to_be_bytes());
+            h.update([a.killed as u8]);
+            h.update(a.nonce.to_be_bytes());
+            h.update(a.open_orders.to_be_bytes());
+            for (av, lk) in a.bal {
+                h.update(av.to_be_bytes());
+                h.update(lk.to_be_bytes());
+            }
+        }
+        for (i, o) in self.slab.iter().enumerate() {
+            if !o.live {
+                continue;
+            }
+            h.update((i as u32).to_be_bytes());
+            h.update([o.side]);
+            h.update(o.account.to_be_bytes());
+            h.update(o.market.to_be_bytes());
+            h.update(o.price.to_be_bytes());
+            h.update(o.remaining.to_be_bytes());
+            h.update(o.client_ref.to_be_bytes());
+            h.update(o.prev.to_be_bytes());
+            h.update(o.next.to_be_bytes());
+        }
+        for m in &self.markets {
+            h.update(m.ref_price.to_be_bytes());
+            for s in 0..2 {
+                for l in &m.levels[s] {
+                    if l.qty > 0 {
+                        h.update(l.head.to_be_bytes());
+                        h.update(l.tail.to_be_bytes());
+                        h.update(l.qty.to_be_bytes());
+                    }
+                }
+            }
+        }
+        h.update(self.free_head.to_be_bytes());
+        h.finalize().into()
+    }
+
+    /// Byte-oriented result commitment over the result records in journal positions [from, to) (D9).
+    pub fn result_commitment(&self, from: u64, to: u64) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ff-result-commitment/v1");
+        for r in self.journal.range(from, to) {
+            if crate::journal::kind::is_result(r.kind) {
+                h.update(r.to_be_bytes());
+            }
+        }
+        h.finalize().into()
+    }
+
+    // ---------- journaled writes ----------
+
+    fn log(&mut self, r: DeltaRecord) {
+        self.journal
+            .push(r)
+            .expect("journal full: the replica must commit before proposing more");
+    }
+
+    fn set_bal(&mut self, a: u32, asset: u8, v: (u64, u64)) {
+        let old = self.accounts[a as usize].bal[asset as usize];
+        let mut r = rec(kind::B_BALANCE);
+        r.target_slot = a;
+        r.prev_neighbor = asset as u32;
+        r.prior_remaining = old.0;
+        r.fill_qty = old.1;
+        self.log(r);
+        self.accounts[a as usize].bal[asset as usize] = v;
+    }
+    fn set_meta(&mut self, a: u32, nonce: u64, open: u32) {
+        let x = self.accounts[a as usize];
+        let mut r = rec(kind::B_ACCOUNT);
+        r.target_slot = a;
+        r.prior_remaining = x.nonce;
+        r.fill_qty = x.open_orders as u64;
+        self.log(r);
+        let x = &mut self.accounts[a as usize];
+        x.nonce = nonce;
+        x.open_orders = open;
+    }
+    fn set_order(&mut self, i: u32, o: OrderSlot) {
+        let p = self.slab[i as usize];
+        let mut r = rec(kind::B_ORDER);
+        r.target_slot = i;
+        r.prev_neighbor = p.prev;
+        r.next_neighbor = p.next;
+        r._pad1 = p.account;
+        r.prior_remaining = p.remaining;
+        r.fill_qty = p.price;
+        r.fill_price = p.client_ref;
+        r.account_handle = p.market as u64;
+        r._pad0[0] = p.live as u8;
+        r._pad0[1] = p.side;
+        self.log(r);
+        self.slab[i as usize] = o;
+    }
+    fn set_level(&mut self, m: u32, side: u8, li: usize, l: Level) {
+        let p = self.markets[m as usize].levels[side as usize][li];
+        let mut r = rec(kind::B_LEVEL);
+        r.target_slot = m;
+        r.prev_neighbor = ((side as u32) << 31) | li as u32;
+        r.next_neighbor = p.head;
+        r._pad1 = p.tail;
+        r.prior_remaining = p.qty;
+        self.log(r);
+        self.write_level(m, side, li, l);
+    }
+    fn write_level(&mut self, m: u32, side: u8, li: usize, l: Level) {
+        let mk = &mut self.markets[m as usize];
+        mk.levels[side as usize][li] = l;
+        let (w, b) = (li / 64, 1u64 << (li % 64));
+        if l.qty > 0 {
+            mk.bits[side as usize][w] |= b
+        } else {
+            mk.bits[side as usize][w] &= !b
+        }
+    }
+    fn set_free(&mut self, head: u32) {
+        let mut r = rec(kind::B_FREE);
+        r.target_slot = self.free_head;
+        self.log(r);
+        self.free_head = head;
+    }
+    fn set_id(&mut self, slot: usize, e: Entry) {
+        let p = self.ids.t[slot];
+        let mut r = rec(kind::B_IDMAP);
+        r.target_slot = slot as u32;
+        r.prev_neighbor = p.trader;
+        r.prior_remaining = p.client_ref;
+        r.fill_qty = p.idx as u64;
+        r._pad0[0] = p.state;
+        self.log(r);
+        self.ids.t[slot] = e;
+    }
+    fn set_ref(&mut self, m: u32, px: u64) {
+        let mut r = rec(kind::B_MARKET);
+        r.target_slot = m;
+        r.prior_remaining = self.markets[m as usize].ref_price;
+        self.log(r);
+        self.markets[m as usize].ref_price = px;
+    }
+
+    fn result(&mut self, k: u8, account: u32, target: u32, qty: u64, price: u64, client_ref: u64) {
+        let mut r = rec(k);
+        r.target_slot = target;
+        r.account_handle = account as u64;
+        r.fill_qty = qty;
+        r.fill_price = price;
+        r.prior_remaining = client_ref;
+        self.log(r);
+    }
+
+    /// Undo every record at positions >= `pos`, newest first, restoring before-images.
+    pub fn revert_to(&mut self, pos: u64) {
+        while self.journal.producer_idx() > pos {
+            let r = self.journal.pop().expect("above commit_idx");
+            match r.kind {
+                kind::B_BALANCE => {
+                    self.accounts[r.target_slot as usize].bal[r.prev_neighbor as usize] =
+                        (r.prior_remaining, r.fill_qty)
+                }
+                kind::B_ACCOUNT => {
+                    let a = &mut self.accounts[r.target_slot as usize];
+                    a.nonce = r.prior_remaining;
+                    a.open_orders = r.fill_qty as u32;
+                }
+                kind::B_ORDER => {
+                    self.slab[r.target_slot as usize] = OrderSlot {
+                        live: r._pad0[0] != 0,
+                        side: r._pad0[1],
+                        account: r._pad1,
+                        market: r.account_handle as u32,
+                        price: r.fill_qty,
+                        remaining: r.prior_remaining,
+                        client_ref: r.fill_price,
+                        prev: r.prev_neighbor,
+                        next: r.next_neighbor,
+                    }
+                }
+                kind::B_LEVEL => {
+                    let side = (r.prev_neighbor >> 31) as u8;
+                    let li = (r.prev_neighbor & 0x7fff_ffff) as usize;
+                    self.write_level(
+                        r.target_slot,
+                        side,
+                        li,
+                        Level {
+                            head: r.next_neighbor,
+                            tail: r._pad1,
+                            qty: r.prior_remaining,
+                        },
+                    );
+                }
+                kind::B_FREE => self.free_head = r.target_slot,
+                kind::B_IDMAP => {
+                    self.ids.t[r.target_slot as usize] = Entry {
+                        state: r._pad0[0],
+                        trader: r.prev_neighbor,
+                        client_ref: r.prior_remaining,
+                        idx: r.fill_qty as u32,
+                    }
+                }
+                kind::B_MARKET => {
+                    self.markets[r.target_slot as usize].ref_price = r.prior_remaining
+                }
+                _ => {} // result records carry no state
+            }
+        }
+    }
+
+    // ---------- application ----------
+
+    /// Applies one sequenced request. Never reads a clock. All-or-nothing: a rejection after
+    /// partial work reverts to the request's mark (the nonce bump of a validly signed request stays).
+    pub fn apply(&mut self, req: &Request, verdict: Verdict) -> Outcome {
+        let mut r = rec(kind::REQUEST);
+        r.target_slot = req.trader_handle;
+        r.prev_neighbor = req.market_id;
+        r.prior_remaining = req.nonce;
+        r.fill_qty = req.qty;
+        r.fill_price = req.price_ticks;
+        r.account_handle = req.client_ref;
+        r._pad0[0] = req.side as u8;
+        r._pad0[1] = req.order_type as u8;
+        r._pad0[2] = req.kind as u8;
+        self.log(r);
+        let reject = |s: &mut Self, why: RejectReason| {
+            s.result(
+                kind::REJECT,
+                req.trader_handle,
+                why as u32,
+                0,
+                0,
+                req.client_ref,
+            );
+            Outcome {
+                status: Status::Rejected(why),
+                fills: Vec::new(),
+            }
+        };
+        match verdict {
+            Verdict::Invalid => return reject(self, RejectReason::InvalidSig),
+            Verdict::Skipped => return reject(self, RejectReason::VerifyTimeout),
+            Verdict::Valid => {}
+        }
+        let a = req.trader_handle;
+        if a as usize >= self.accounts.len() || !self.accounts[a as usize].exists {
+            return reject(self, RejectReason::UnknownAccount);
+        }
+        if self.accounts[a as usize].nonce != req.nonce {
+            return reject(self, RejectReason::Nonce);
+        }
+        let acct = self.accounts[a as usize];
+        self.set_meta(a, acct.nonce + 1, acct.open_orders);
+        let mark = self.journal.producer_idx();
+        let res = match req.kind {
+            Kind::New => self.new_order(req),
+            Kind::Cancel => self.cancel(a, req.client_ref).map(|_| Outcome {
+                status: Status::Cancelled,
+                fills: Vec::new(),
+            }),
+            Kind::Replace => self
+                .cancel(a, req.client_ref)
+                .and_then(|_| self.new_order(req)),
+        };
+        match res {
+            Ok(o) => o,
+            Err(why) => {
+                self.revert_to(mark);
+                reject(self, why)
+            }
+        }
+    }
+
+    fn cancel(&mut self, a: u32, client_ref: u64) -> R<()> {
+        let (slot, idx) = self
+            .ids
+            .find(a, client_ref)
+            .ok_or(RejectReason::UnknownOrder)?;
+        let o = self.slab[idx as usize];
+        self.unlink(idx);
+        self.unlock_remaining(&o, o.remaining)?;
+        self.set_id(
+            slot,
+            Entry {
+                state: idmap::TOMB,
+                ..self.ids.t[slot]
+            },
+        );
+        let x = self.accounts[a as usize];
+        self.set_meta(a, x.nonce, x.open_orders - 1);
+        self.result(kind::CANCEL, a, idx, o.remaining, o.price, client_ref);
+        Ok(())
+    }
+
+    fn unlock_remaining(&mut self, o: &OrderSlot, qty: u64) -> R<()> {
+        let cfg = self.markets[o.market as usize].cfg;
+        let (asset, amt) = if o.side == Side::Buy as u8 {
+            (cfg.quote, mul(o.price, qty)?)
+        } else {
+            (cfg.base, qty)
+        };
+        let (av, lk) = self.balance(o.account, asset);
+        self.set_bal(
+            o.account,
+            asset,
+            (
+                av.checked_add(amt).ok_or(RejectReason::Overflow)?,
+                lk.checked_sub(amt).ok_or(RejectReason::Insufficient)?,
+            ),
+        );
+        Ok(())
+    }
+
+    fn new_order(&mut self, req: &Request) -> R<Outcome> {
+        use RejectReason as E;
+        let a = req.trader_handle;
+        let m = req.market_id;
+        let mk = self.markets.get(m as usize).ok_or(E::UnknownMarket)?;
+        let cfg = mk.cfg;
+        let acct = self.accounts[a as usize];
+        if acct.killed {
+            return Err(E::Killed);
+        }
+        if !cfg.open {
+            return Err(E::MarketHalted);
+        }
+        if req.qty == 0 {
+            return Err(E::ZeroQty);
+        }
+        if req.price_ticks < cfg.window_lo || req.price_ticks >= cfg.window_lo + cfg.window as u64 {
+            return Err(E::PriceOutOfWindow);
+        }
+        if cfg.band_ticks > 0
+            && mk.ref_price > 0
+            && req.price_ticks.abs_diff(mk.ref_price) > cfg.band_ticks
+        {
+            return Err(E::PriceBand);
+        }
+        if req.qty > acct.limits.max_order_qty {
+            return Err(E::QtyLimit);
+        }
+        let notional = mul(req.price_ticks, req.qty)?;
+        if notional > acct.limits.max_notional {
+            return Err(E::NotionalLimit);
+        }
+        if self.ids.find(a, req.client_ref).is_some() {
+            return Err(E::DuplicateClientRef);
+        }
+        let resting_possible = req.order_type != OrderType::Ioc;
+        if resting_possible && acct.open_orders >= acct.limits.max_open_orders {
+            return Err(E::MaxOpenOrders);
+        }
+        let side = req.side as u8;
+        let opp = 1 - side;
+        let crosses = |e: &Self| {
+            e.best(m, if opp == 0 { Side::Buy } else { Side::Sell })
+                .is_some_and(|(p, _)| {
+                    if side == 0 {
+                        p <= req.price_ticks
+                    } else {
+                        p >= req.price_ticks
+                    }
+                })
+        };
+        if req.order_type == OrderType::PostOnly && crosses(self) {
+            return Err(E::PostOnlyWouldCross);
+        }
+        // Lock.
+        let (lock_asset, lock_amt) = if side == 0 {
+            (cfg.quote, notional)
+        } else {
+            (cfg.base, req.qty)
+        };
+        let (av, lk) = self.balance(a, lock_asset);
+        if av < lock_amt {
+            return Err(E::Insufficient);
+        }
+        self.set_bal(a, lock_asset, (av - lock_amt, lk + lock_amt));
+        // Match.
+        let mut rem = req.qty;
+        let mut fills = Vec::new();
+        let taker = OrderSlot {
+            live: true,
+            side,
+            account: a,
+            market: m,
+            price: req.price_ticks,
+            remaining: rem,
+            client_ref: req.client_ref,
+            prev: NIL,
+            next: NIL,
+        };
+        let mut stp = false;
+        while rem > 0 && crosses(self) {
+            let li = best_index(
+                &self.markets[m as usize].bits[opp as usize],
+                if opp == 0 { Side::Buy } else { Side::Sell },
+            )
+            .expect("crosses");
+            let midx = self.markets[m as usize].levels[opp as usize][li].head;
+            let maker = self.slab[midx as usize];
+            if maker.account == a {
+                stp = true;
+                break;
+            } // self-trade prevention: cancel newest (the taker)
+            let q = rem.min(maker.remaining);
+            self.settle_fill(&taker, &maker, q, &cfg)?;
+            rem -= q;
+            fills.push(FillInfo {
+                maker_account: maker.account,
+                maker_client_ref: maker.client_ref,
+                qty: q,
+                price: maker.price,
+            });
+            self.result(kind::FILL, a, midx, q, maker.price, req.client_ref);
+            if q == maker.remaining {
+                self.unlink(midx);
+                let (slot, _) = self
+                    .ids
+                    .find(maker.account, maker.client_ref)
+                    .expect("live order mapped");
+                self.set_id(
+                    slot,
+                    Entry {
+                        state: idmap::TOMB,
+                        ..self.ids.t[slot]
+                    },
+                );
+                let x = self.accounts[maker.account as usize];
+                self.set_meta(maker.account, x.nonce, x.open_orders - 1);
+            } else {
+                self.set_order(
+                    midx,
+                    OrderSlot {
+                        remaining: maker.remaining - q,
+                        ..maker
+                    },
+                );
+                let l = self.markets[m as usize].levels[opp as usize][li];
+                self.set_level(
+                    m,
+                    opp,
+                    li,
+                    Level {
+                        qty: l.qty - q,
+                        ..l
+                    },
+                );
+            }
+            if self.markets[m as usize].ref_price != maker.price {
+                self.set_ref(m, maker.price);
+            }
+        }
+        let filled = req.qty - rem;
+        if rem > 0 && (stp || req.order_type == OrderType::Ioc) {
+            self.unlock_remaining(&taker, rem)?;
+            self.result(kind::CANCEL, a, NIL, rem, req.price_ticks, req.client_ref);
+            let status = if filled == 0 {
+                Status::Cancelled
+            } else {
+                Status::Partial
+            };
+            return Ok(Outcome { status, fills });
+        }
+        if rem > 0 {
+            self.rest(OrderSlot {
+                remaining: rem,
+                ..taker
+            })?;
+            return Ok(Outcome {
+                status: if filled == 0 {
+                    Status::Accepted
+                } else {
+                    Status::Partial
+                },
+                fills,
+            });
+        }
+        Ok(Outcome {
+            status: Status::Filled,
+            fills,
+        })
+    }
+
+    /// Fill at the maker's price. Fees: ceil(received × bps / 10_000), paid in the received asset.
+    fn settle_fill(
+        &mut self,
+        taker: &OrderSlot,
+        maker: &OrderSlot,
+        q: u64,
+        cfg: &MarketCfg,
+    ) -> R<()> {
+        use RejectReason as E;
+        let px = maker.price;
+        let notional = mul(px, q)?;
+        let fee = |amt: u64, bps: u32| -> u64 { (amt as u128 * bps as u128).div_ceil(BPS) as u64 };
+        let (buyer, seller, buyer_is_taker) = if taker.side == 0 {
+            (taker, maker, true)
+        } else {
+            (maker, taker, false)
+        };
+        let (b_bps, s_bps) = if buyer_is_taker {
+            (cfg.taker_bps, cfg.maker_bps)
+        } else {
+            (cfg.maker_bps, cfg.taker_bps)
+        };
+        // Buyer: locked quote at its own limit price; release the price improvement.
+        let buyer_lock = mul(buyer.price, q)?;
+        let (qa, ql) = self.balance(buyer.account, cfg.quote);
+        self.set_bal(
+            buyer.account,
+            cfg.quote,
+            (
+                qa.checked_add(buyer_lock - notional).ok_or(E::Overflow)?,
+                ql.checked_sub(buyer_lock).ok_or(E::Insufficient)?,
+            ),
+        );
+        let fb = fee(q, b_bps);
+        let (ba, bl) = self.balance(buyer.account, cfg.base);
+        self.set_bal(
+            buyer.account,
+            cfg.base,
+            (ba.checked_add(q - fb).ok_or(E::Overflow)?, bl),
+        );
+        // Seller: locked base.
+        let (sa, sl) = self.balance(seller.account, cfg.base);
+        self.set_bal(
+            seller.account,
+            cfg.base,
+            (sa, sl.checked_sub(q).ok_or(E::Insufficient)?),
+        );
+        let fs = fee(notional, s_bps);
+        let (sqa, sql) = self.balance(seller.account, cfg.quote);
+        self.set_bal(
+            seller.account,
+            cfg.quote,
+            (sqa.checked_add(notional - fs).ok_or(E::Overflow)?, sql),
+        );
+        let fa = self.fee_account;
+        if fb > 0 {
+            let (x, y) = self.balance(fa, cfg.base);
+            self.set_bal(fa, cfg.base, (x.checked_add(fb).ok_or(E::Overflow)?, y));
+        }
+        if fs > 0 {
+            let (x, y) = self.balance(fa, cfg.quote);
+            self.set_bal(fa, cfg.quote, (x.checked_add(fs).ok_or(E::Overflow)?, y));
+        }
+        Ok(())
+    }
+
+    fn rest(&mut self, o: OrderSlot) -> R<()> {
+        let idx = self.free_head;
+        if idx == NIL {
+            return Err(RejectReason::OrderCapacity);
+        }
+        let next_free = self.slab[idx as usize].next;
+        self.set_free(next_free);
+        let cfg = self.markets[o.market as usize].cfg;
+        let li = (o.price - cfg.window_lo) as usize;
+        let l = self.markets[o.market as usize].levels[o.side as usize][li];
+        self.set_order(
+            idx,
+            OrderSlot {
+                prev: l.tail,
+                next: NIL,
+                ..o
+            },
+        );
+        if l.tail != NIL {
+            let t = self.slab[l.tail as usize];
+            self.set_order(l.tail, OrderSlot { next: idx, ..t });
+        }
+        let head = if l.head == NIL { idx } else { l.head };
+        self.set_level(
+            o.market,
+            o.side,
+            li,
+            Level {
+                head,
+                tail: idx,
+                qty: l.qty + o.remaining,
+            },
+        );
+        let slot = self
+            .ids
+            .insert_slot(o.account, o.client_ref)
+            .ok_or(RejectReason::OrderCapacity)?;
+        self.set_id(
+            slot,
+            Entry {
+                state: idmap::FULL,
+                trader: o.account,
+                client_ref: o.client_ref,
+                idx,
+            },
+        );
+        let x = self.accounts[o.account as usize];
+        self.set_meta(o.account, x.nonce, x.open_orders + 1);
+        self.result(
+            kind::REST,
+            o.account,
+            idx,
+            o.remaining,
+            o.price,
+            o.client_ref,
+        );
+        Ok(())
+    }
+
+    /// Removes a live order from its level and returns its slot to the free list.
+    fn unlink(&mut self, idx: u32) {
+        let o = self.slab[idx as usize];
+        let cfg = self.markets[o.market as usize].cfg;
+        let li = (o.price - cfg.window_lo) as usize;
+        if o.prev != NIL {
+            let p = self.slab[o.prev as usize];
+            self.set_order(o.prev, OrderSlot { next: o.next, ..p });
+        }
+        if o.next != NIL {
+            let n = self.slab[o.next as usize];
+            self.set_order(o.next, OrderSlot { prev: o.prev, ..n });
+        }
+        let l = self.markets[o.market as usize].levels[o.side as usize][li];
+        let head = if l.head == idx { o.next } else { l.head };
+        let tail = if l.tail == idx { o.prev } else { l.tail };
+        self.set_level(
+            o.market,
+            o.side,
+            li,
+            Level {
+                head,
+                tail,
+                qty: l.qty - o.remaining,
+            },
+        );
+        let fh = self.free_head;
+        self.set_order(
+            idx,
+            OrderSlot {
+                next: fh,
+                ..FREE_SLOT
+            },
+        );
+        self.set_free(idx);
+    }
+}
+
+fn mul(a: u64, b: u64) -> R<u64> {
+    a.checked_mul(b).ok_or(RejectReason::Overflow)
+}
+
+/// Best level index: highest occupied for bids, lowest for asks (clz/ctz over the bitmap).
+fn best_index(bits: &[u64], side: Side) -> Option<usize> {
+    match side {
+        Side::Buy => bits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, w)| **w != 0)
+            .map(|(i, w)| i * 64 + 63 - w.leading_zeros() as usize),
+        Side::Sell => bits
+            .iter()
+            .enumerate()
+            .find(|(_, w)| **w != 0)
+            .map(|(i, w)| i * 64 + w.trailing_zeros() as usize),
+    }
+}

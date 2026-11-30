@@ -1,0 +1,13 @@
+[package]
+name = "ff-hardgate"
+description = "Classifier-independent hard-limit gate (Arch §3 I2, §6.1 item 5). Separate process; no dependency on judgment or modulation code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-wire = { workspace = true }
+
+[lints]
+workspace = true

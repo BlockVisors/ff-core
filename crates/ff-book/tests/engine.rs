@@ -1,0 +1,414 @@
+use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
+use ff_wire::{Kind, OrderType, Request, Side};
+
+const FEE: u32 = 0;
+const BASE: u8 = 0;
+const QUOTE: u8 = 1;
+
+fn engine(taker_bps: u32, maker_bps: u32) -> Engine {
+    let mut e = Engine::new(64, 4096, 1 << 20, FEE);
+    e.config_add_market(MarketCfg {
+        base: BASE,
+        quote: QUOTE,
+        window_lo: 1_000,
+        window: 256,
+        band_ticks: 0,
+        maker_bps,
+        taker_bps,
+        open: true,
+    });
+    for a in 1..=8 {
+        e.config_account(
+            a,
+            AccountLimits {
+                max_order_qty: 1_000_000,
+                max_notional: u64::MAX / 4,
+                max_open_orders: 500,
+            },
+        );
+        e.config_credit(a, BASE, 1_000_000);
+        e.config_credit(a, QUOTE, 1_000_000_000);
+    }
+    e
+}
+
+struct Trader {
+    id: u32,
+    nonce: u64,
+}
+impl Trader {
+    fn req(
+        &mut self,
+        side: Side,
+        ty: OrderType,
+        kind: Kind,
+        px: u64,
+        qty: u64,
+        cref: u64,
+    ) -> Request {
+        let r = Request {
+            trader_handle: self.id,
+            nonce: self.nonce,
+            market_id: 0,
+            side,
+            order_type: ty,
+            kind,
+            price_ticks: px,
+            qty,
+            client_ref: cref,
+        };
+        self.nonce += 1;
+        r
+    }
+}
+
+#[test]
+fn price_time_priority_and_price_improvement() {
+    let mut e = engine(0, 0);
+    let (mut a, mut b, mut c) = (
+        Trader { id: 1, nonce: 0 },
+        Trader { id: 2, nonce: 0 },
+        Trader { id: 3, nonce: 0 },
+    );
+    assert_eq!(
+        e.apply(
+            &a.req(Side::Sell, OrderType::Limit, Kind::New, 1_010, 5, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Accepted
+    );
+    assert_eq!(
+        e.apply(
+            &b.req(Side::Sell, OrderType::Limit, Kind::New, 1_010, 5, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Accepted
+    );
+    assert_eq!(
+        e.apply(
+            &b.req(Side::Sell, OrderType::Limit, Kind::New, 1_005, 2, 2),
+            Verdict::Valid
+        )
+        .status,
+        Status::Accepted
+    );
+    let o = e.apply(
+        &c.req(Side::Buy, OrderType::Limit, Kind::New, 1_020, 8, 1),
+        Verdict::Valid,
+    );
+    assert_eq!(o.status, Status::Filled);
+    // Best price first (1005 from b), then time priority at 1010 (a before b).
+    let seq: Vec<(u32, u64, u64)> = o
+        .fills
+        .iter()
+        .map(|f| (f.maker_account, f.price, f.qty))
+        .collect();
+    assert_eq!(seq, vec![(2, 1_005, 2), (1, 1_010, 5), (2, 1_010, 1)]);
+    // c locked at 1020 and paid maker prices: improvement released.
+    let paid = 1_005 * 2 + 1_010 * 6;
+    assert_eq!(e.balance(3, QUOTE), (1_000_000_000 - paid, 0));
+    assert_eq!(e.balance(3, BASE), (1_000_000 + 8, 0));
+    assert_eq!(e.best(0, Side::Sell), Some((1_010, 4)));
+}
+
+#[test]
+fn fees_round_toward_venue_and_conserve() {
+    let mut e = engine(25, 10);
+    let (mut a, mut c) = (Trader { id: 1, nonce: 0 }, Trader { id: 3, nonce: 0 });
+    e.apply(
+        &a.req(Side::Sell, OrderType::Limit, Kind::New, 1_001, 3, 1),
+        Verdict::Valid,
+    );
+    e.apply(
+        &c.req(Side::Buy, OrderType::Ioc, Kind::New, 1_001, 3, 1),
+        Verdict::Valid,
+    );
+    // Taker (buyer) receives 3 base: fee ceil(3*25/10000) = 1. Maker receives 3003 quote: fee ceil(3003*10/10000) = 4.
+    assert_eq!(e.balance(FEE, BASE).0, 1);
+    assert_eq!(e.balance(FEE, QUOTE).0, 4);
+    assert_eq!(e.total(BASE), 8 * 1_000_000);
+    assert_eq!(e.total(QUOTE), 8 * 1_000_000_000);
+}
+
+#[test]
+fn ioc_postonly_stp_cancel_replace_and_nonce() {
+    let mut e = engine(0, 0);
+    let (mut a, mut b) = (Trader { id: 1, nonce: 0 }, Trader { id: 2, nonce: 0 });
+    e.apply(
+        &a.req(Side::Sell, OrderType::Limit, Kind::New, 1_010, 5, 1),
+        Verdict::Valid,
+    );
+    assert_eq!(
+        e.apply(
+            &b.req(Side::Buy, OrderType::PostOnly, Kind::New, 1_010, 1, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::PostOnlyWouldCross)
+    );
+    assert_eq!(
+        e.apply(
+            &b.req(Side::Buy, OrderType::Ioc, Kind::New, 1_000, 1, 2),
+            Verdict::Valid
+        )
+        .status,
+        Status::Cancelled
+    );
+    // STP: a's own buy would hit a's own sell -> taker cancelled, maker untouched.
+    assert_eq!(
+        e.apply(
+            &a.req(Side::Buy, OrderType::Limit, Kind::New, 1_020, 2, 9),
+            Verdict::Valid
+        )
+        .status,
+        Status::Cancelled
+    );
+    assert_eq!(e.best(0, Side::Sell), Some((1_010, 5)));
+    // Replace moves the order (loses priority) and keeps the client_ref.
+    assert_eq!(
+        e.apply(
+            &a.req(Side::Sell, OrderType::Limit, Kind::Replace, 1_012, 4, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Accepted
+    );
+    assert_eq!(e.best(0, Side::Sell), Some((1_012, 4)));
+    assert_eq!(e.balance(1, BASE), (1_000_000 - 4, 4));
+    assert_eq!(
+        e.apply(
+            &a.req(Side::Sell, OrderType::Limit, Kind::Cancel, 0, 0, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Cancelled
+    );
+    assert_eq!(e.balance(1, BASE), (1_000_000, 0));
+    // Replayed nonce rejected; invalid signature and timeout never touch the nonce.
+    let stale = Request {
+        nonce: 0,
+        ..a.req(Side::Sell, OrderType::Limit, Kind::New, 1_010, 1, 50)
+    };
+    assert_eq!(
+        e.apply(&stale, Verdict::Valid).status,
+        Status::Rejected(RejectReason::Nonce)
+    );
+    let n = e.nonce(1);
+    let r = Request { nonce: n, ..stale };
+    assert_eq!(
+        e.apply(&r, Verdict::Invalid).status,
+        Status::Rejected(RejectReason::InvalidSig)
+    );
+    assert_eq!(
+        e.apply(&r, Verdict::Skipped).status,
+        Status::Rejected(RejectReason::VerifyTimeout)
+    );
+    assert_eq!(e.nonce(1), n);
+}
+
+#[test]
+fn risk_limits_are_enforced() {
+    let mut e = engine(0, 0);
+    e.config_account(
+        4,
+        AccountLimits {
+            max_order_qty: 10,
+            max_notional: 5_000,
+            max_open_orders: 1,
+        },
+    );
+    let mut d = Trader { id: 4, nonce: 0 };
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 1_000, 11, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::QtyLimit)
+    );
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 1_000, 6, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::NotionalLimit)
+    );
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 999, 1, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::PriceOutOfWindow)
+    );
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 1_000, 1, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Accepted
+    );
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 1_000, 1, 2),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::MaxOpenOrders)
+    );
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Buy, OrderType::Limit, Kind::New, 1_001, 1, 1),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::DuplicateClientRef)
+    );
+    e.config_kill(4, true);
+    assert_eq!(
+        e.apply(
+            &d.req(Side::Sell, OrderType::Limit, Kind::New, 1_050, 1, 3),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::Killed)
+    );
+    e.config_set_market_open(0, false);
+    let mut a = Trader { id: 1, nonce: 0 };
+    assert_eq!(
+        e.apply(
+            &a.req(Side::Sell, OrderType::Limit, Kind::New, 1_050, 1, 3),
+            Verdict::Valid
+        )
+        .status,
+        Status::Rejected(RejectReason::MarketHalted)
+    );
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 17
+    }
+}
+
+fn random_req(r: &mut Lcg, nonces: &mut [u64; 9]) -> (Request, Verdict) {
+    let id = 1 + (r.next() % 8) as u32;
+    let side = if r.next() % 2 == 0 {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
+    let ty = match r.next() % 5 {
+        0 => OrderType::Ioc,
+        1 => OrderType::PostOnly,
+        _ => OrderType::Limit,
+    };
+    let kind = match r.next() % 10 {
+        0 | 1 => Kind::Cancel,
+        2 => Kind::Replace,
+        _ => Kind::New,
+    };
+    let px = 1_100 + (r.next() % 40) - 20 + if side == Side::Sell { 3 } else { 0 };
+    let verdict = match r.next() % 50 {
+        0 => Verdict::Invalid,
+        1 => Verdict::Skipped,
+        _ => Verdict::Valid,
+    };
+    let nonce = if r.next() % 60 == 0 {
+        nonces[id as usize] + 1
+    } else {
+        nonces[id as usize]
+    };
+    let req = Request {
+        trader_handle: id,
+        nonce,
+        market_id: 0,
+        side,
+        order_type: ty,
+        kind,
+        price_ticks: px,
+        qty: 1 + r.next() % 50,
+        client_ref: r.next() % 40,
+    };
+    (req, verdict)
+}
+
+/// Property test: conservation, nonce monotonicity, determinism, and exact undo.
+#[test]
+fn random_sequences_conserve_revert_and_replay_identically() {
+    for seed in 1..=6u64 {
+        let mut e1 = engine(7, 3);
+        let mut e2 = engine(7, 3);
+        let mut r = Lcg(seed);
+        let mut nonces = [0u64; 9];
+        let (tb, tq) = (e1.total(BASE), e1.total(QUOTE));
+        let mut fills = 0usize;
+        for i in 0..6_000 {
+            let mark = e1.journal.producer_idx();
+            let root_before = e1.state_root();
+            let (req, v) = random_req(&mut r, &mut nonces);
+            let before = e1.nonce(req.trader_handle);
+            let o1 = e1.apply(&req, v);
+            let o2 = e2.apply(&req, v);
+            assert_eq!(o1, o2, "determinism at {i}");
+            fills += o1.fills.len();
+            let after = e1.nonce(req.trader_handle);
+            assert!(after == before || after == before + 1);
+            nonces[req.trader_handle as usize] = after;
+            assert_eq!(
+                (e1.total(BASE), e1.total(QUOTE)),
+                (tb, tq),
+                "conservation at {i}"
+            );
+            if i % 97 == 0 {
+                // Exact undo of the last request, then re-apply.
+                e1.revert_to(mark);
+                assert_eq!(e1.state_root(), root_before, "undo at {i}");
+                assert_eq!(e1.apply(&req, v), o1);
+            }
+            if i % 500 == 499 {
+                let p = e1.journal.producer_idx();
+                e1.journal.commit_to(p);
+                let p = e2.journal.producer_idx();
+                e2.journal.commit_to(p);
+            }
+        }
+        assert_eq!(e1.state_root(), e2.state_root());
+        assert!(fills > 500, "seed {seed}: only {fills} fills");
+    }
+}
+
+#[test]
+fn long_speculative_window_reverts_to_golden_root() {
+    let mut e = engine(5, 5);
+    let mut r = Lcg(99);
+    let mut nonces = [0u64; 9];
+    for _ in 0..2_000 {
+        let (q, v) = random_req(&mut r, &mut nonces);
+        e.apply(&q, v);
+        for a in 1..=8 {
+            nonces[a] = e.nonce(a as u32);
+        }
+    }
+    let golden = e.state_root();
+    let mark = e.journal.producer_idx();
+    for _ in 0..3_000 {
+        let (q, v) = random_req(&mut r, &mut nonces);
+        e.apply(&q, v);
+        for a in 1..=8 {
+            nonces[a] = e.nonce(a as u32);
+        }
+    }
+    assert_ne!(e.state_root(), golden);
+    e.revert_to(mark);
+    assert_eq!(e.state_root(), golden);
+}

@@ -1,0 +1,20 @@
+[package]
+name = "ff-replica"
+description = "Single-neighborhood BFT replication (n = 3f+1): execute-then-agree, D9 dual commitments, undo-journal revert, checkpoints; with a deterministic network simulator (Arch §6.5; Family 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-book = { workspace = true }
+ff-wire = { workspace = true }
+sha2 = { workspace = true }
+k256 = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "ff-wire"
+description = "Canonical client request encoding and Ed25519 request signatures (Arch §6.3, §6.12)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[dev-dependencies]
+rand_core = { workspace = true }
+
+[lints]
+workspace = true
