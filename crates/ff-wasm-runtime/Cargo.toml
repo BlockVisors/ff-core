@@ -1,0 +1,17 @@
+[package]
+name = "ff-wasm-runtime"
+description = "Fuel-metered deterministic WebAssembly runtime with a virtual clock, shared by the Crucible harness and in-FEE strategy admission (Arch §6.6; Family 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmtime = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+wat = "1"

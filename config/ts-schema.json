@@ -1,0 +1,17 @@
+{
+  "_comment": "Trade-secret ([TS]) parameter register. NAMES ONLY. Values live in the sealed store and are loaded at runtime (Arch §3 I9, §12). CI fails if any of these names appears in source, docs or logs with a value next to it.",
+  "schema_version": 1,
+  "keys": [
+    { "name": "w1_q16",          "unit": "Q16",          "owner": "founder", "used_by": "ff-crucible-score", "desc": "LEC fuel-efficiency weight; w1_q16 + w2_q16 = 65536" },
+    { "name": "w2_q16",          "unit": "Q16",          "owner": "founder", "used_by": "ff-crucible-score", "desc": "LEC memory-efficiency weight" },
+    { "name": "r_max_q16",       "unit": "Q16",          "owner": "founder", "used_by": "ff-crucible-score", "desc": "LEC efficiency ratio cap" },
+    { "name": "ece_bins",        "unit": "count",        "owner": "founder", "used_by": "ff-crucible-score", "desc": "Equal-count ECE bins M (allowed range 10-20)" },
+    { "name": "n_min",           "unit": "count",        "owner": "founder", "used_by": "ff-crucible-score", "desc": "Minimum probabilistic outputs before the small-sample ECE bound is dropped" },
+    { "name": "ece_bound_c_q6",  "unit": "ppm*sqrt(N)",  "owner": "founder", "used_by": "ff-crucible-score", "desc": "Small-sample conservative ECE bound constant" },
+    { "name": "oim_min_q",       "unit": "ScoreQ",       "owner": "founder", "used_by": "ff-economics",      "desc": "D5 multiplier OIM floor" },
+    { "name": "m_max_q32",       "unit": "Q32",          "owner": "founder", "used_by": "ff-economics",      "desc": "D5 multiplier ceiling" },
+    { "name": "mu_f_q16",        "unit": "Q16",          "owner": "founder", "used_by": "ff-wasm-runtime",   "desc": "Runtime fuel budget margin" },
+    { "name": "mu_m_q16",        "unit": "Q16",          "owner": "founder", "used_by": "ff-wasm-runtime",   "desc": "Runtime memory cap margin" },
+    { "name": "f_max_q16",       "unit": "Q16",          "owner": "founder", "used_by": "ff-ingress (Phase 2)", "desc": "Supervisory breaker quarantined-fraction ceiling" }
+  ]
+}

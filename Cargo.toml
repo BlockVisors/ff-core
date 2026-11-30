@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+publish = false
+rust-version = "1.80"
+
+[workspace.dependencies]
+wasmtime = { version = "=27.0.0", default-features = false, features = ["cranelift", "runtime", "wat"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ff-types = { path = "crates/ff-types" }
+ff-wasm-runtime = { path = "crates/ff-wasm-runtime" }
+ff-crucible-score = { path = "crates/ff-crucible-score" }
+ff-sealed-config = { path = "crates/ff-sealed-config" }
+ff-accum = { path = "crates/ff-accum" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+float_arithmetic = "deny"
+
+[profile.release]
+debug = 1

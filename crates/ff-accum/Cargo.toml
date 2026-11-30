@@ -1,0 +1,13 @@
+[package]
+name = "ff-accum"
+description = "Native two-tree state accumulator with exact sibling witnesses and a native-vs-circuit differential harness (Arch §6.9; Family 4, Batch 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

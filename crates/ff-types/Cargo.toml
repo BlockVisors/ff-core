@@ -1,0 +1,10 @@
+[package]
+name = "ff-types"
+description = "Canonical 64-byte records, fixed-point types and capture-anchored values (Arch §3 I4, I5, I7; §7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

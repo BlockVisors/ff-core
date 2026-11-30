@@ -1,0 +1,14 @@
+{
+  "host": {"arch": "aarch64", "os": "linux", "family": "unix"},
+  "digests": {
+    "wasmtime": "27.0.0",
+    "records": 20000,
+    "module_hash": "0x8bec59894e1606fb5dac135c0cfa7eef972ebdf78ec2329be58cd96b4528ddf7",
+    "cost_model_id": "0x93e1c09c498e91cd8b5a94e19ddbdcc944ab5072cedb93b9c178b66cb1becd46",
+    "host_interface_id": "0x229d7d0fb14ed3cfd50294c338e280fc72988887a9183a0540137219de35fdb0",
+    "corpus_root": "0x30cec428aa7dab02b524a7692bb0cb06adc7c2b8c2f370da1e18b2963ec35036",
+    "total_fuel": 7140000,
+    "state_digest": "0x2a14b56bc577d7e9f81eacd3b16a671ee6dda003fef35bb615a1e858274079aa"
+  },
+  "local_double_run_parity": true
+}

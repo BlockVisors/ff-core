@@ -1,0 +1,17 @@
+[package]
+name = "ff-crucible-harness"
+description = "Crucible harness: double-run determinism check, scoring and the normative AttestationPayload encoder (Arch §6.7, §7.6; Family 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+ff-wasm-runtime = { workspace = true }
+ff-crucible-score = { workspace = true }
+sha2 = { workspace = true }
+wat = "1"
+
+[lints]
+workspace = true

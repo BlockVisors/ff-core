@@ -1,0 +1,14 @@
+[package]
+name = "ff-economics"
+description = "D5 staking multiplier: display and simulation only (OD-6). No path into consensus, matching or credentials."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+ff-sealed-config = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "ff-crucible-score"
+description = "Fixed-point ECE, OIM and LEC scoring for The Crucible (Arch §6.7, §6.8; Family 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+ff-sealed-config = { workspace = true }
+
+[lints]
+workspace = true
