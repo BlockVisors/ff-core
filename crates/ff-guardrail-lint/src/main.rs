@@ -155,7 +155,7 @@ fn check_deps(root: &Path, out: &mut Vec<Finding>) {
         let me = package_name(&t).unwrap_or_default();
         for dep in deps_of(&t) {
             for (target, allowed) in patterns::FORBIDDEN_DEPS {
-                if dep.starts_with(target) && !allowed.contains(&me.as_str()) {
+                if dep.starts_with(target) && !allowed.iter().any(|a| me.starts_with(a)) {
                     out.push(Finding {
                         file: format!(
                             "crates/{}/Cargo.toml",

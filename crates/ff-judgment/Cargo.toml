@@ -1,0 +1,19 @@
+[package]
+name = "ff-judgment"
+description = "Warm-path judgment service: owned encoder backend, calibration, hysteresis, supervisor/breaker, hot-swap with epoch reclamation, single verdict writer, shadow execution (Arch §6.1 warm path, §6.2; Family 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-judgment-api = { workspace = true }
+ff-ingress = { workspace = true }
+ff-book = { workspace = true }
+ff-wire = { workspace = true }
+ff-crucible-score = { workspace = true }
+arc-swap = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true
