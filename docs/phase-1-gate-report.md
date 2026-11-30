@@ -22,11 +22,11 @@ requests (conservation, nonce monotonicity, determinism, exact undo).
 
 Totals: 66 tests passing, 0 failing. fmt, clippy (no float arithmetic) and the guardrail lint are clean.
 
-## Design calls made in this phase (please confirm or redirect)
+## Design calls made in this phase
 
 | # | Topic | What I did | Why |
 | :-- | :--- | :--- | :--- |
-| P1 | **When LOCALLY_FINAL is released** | Two phases: a prepare QC (2f+1 votes) locks the batch, then a commit certificate (2f+1 acknowledgements) advances `commit_idx` and releases receipts. | With a single QC, a batch whose QC only the old leader saw could be dropped in a view change after clients saw it as final. Two phases rule that out. Costs one extra message round. |
+| P1 | **When LOCALLY_FINAL is released** | Two phases: a prepare QC (2f+1 votes) locks the batch, then a commit certificate (2f+1 acknowledgements) advances `commit_idx` and releases receipts. | With a single QC, a batch whose QC only the old leader saw could be dropped in a view change after clients saw it as final. Two phases rule that out. Costs one extra message round. **Decided 2026-11-30 by dg: keep two rounds; P2–P4 accepted as recommended.** |
 | P2 | **Leader verify-timeout decisions** | The batch carries the leader's SKIPPED marks; followers replay them and re-verify every other signature. | A τ_v timeout depends on the leader's timing, so followers cannot recompute it. |
 | P3 | **Undo journal contents** | Before-images use internal record kinds in the same 64-byte delta ring as the client-visible results. | Keeps one ring as the plan describes; results alone cannot restore links and balances. |
 | P4 | **`batch_chain_commitment`** | SHA-256 chain placeholder. | The Poseidon-family permutation waits on the cryptographer (A9). |
