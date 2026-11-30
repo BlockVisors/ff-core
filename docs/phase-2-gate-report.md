@@ -39,7 +39,7 @@ Totals: 93 tests passing, 0 failing. fmt, clippy (no float arithmetic) and the g
 | # | Topic | What I did | Needs |
 | :-- | :--- | :--- | :--- |
 | Q1 | **Owned encoder** | Integer reference architecture behind the provider trait, with synthetic test weights. | The trained 2–8 layer transformer (ONNX/TensorRT), training data and real labels. This is the ML engineer's Phase 2 work, and the weights are `[TS]`. |
-| Q2 | **Breaker open with a CONFIRMED key** | Follows the `admit()` order literally: classifier quarantine is suspended, so the request falls through to the pre-filter rules (forward unless soft or hard thresholds trip). | Confirm. The alternative is to delay CONFIRMED keys while the breaker is open. |
+| Q2 | **Breaker open with a CONFIRMED key** | Follows the `admit()` order literally: classifier quarantine is suspended, so the request falls through to the pre-filter rules (forward unless soft or hard thresholds trip). | **Decided by dg (2026-11-30):** keep as built. With the breaker open, a CONFIRMED key falls through to the pre-filter rules and forwards unless a threshold trips. Delaying CONFIRMED keys was not chosen. |
 | Q3 | **Jev adapter** | Not built. | OD-4 says only after vendor terms are signed. |
 | Q4 | **TEE quote** | Simulated in software with a platform key; the report format is final. | A hardware TEE and the D11 check before any terminal leaves the lab. |
 | Q5 | **Family 3 leaving shadow mode** | Not possible in this code. | Privacy counsel sign-off, the D11 terminal check and the outcome study (Arch §6.11). |
