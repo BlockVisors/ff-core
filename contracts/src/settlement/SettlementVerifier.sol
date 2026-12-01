@@ -24,6 +24,10 @@ contract SettlementVerifier is ISettlementVerifier {
     error BadNullifier();
     error ExitConditionsNotMet();
     error BadSignature(uint256 index);
+    error WrongBond(uint256 expected);
+    error TooManyPending(address account);
+    error NothingToRefund();
+    error RefundFailed();
 
     uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -33,6 +37,11 @@ contract SettlementVerifier is ISettlementVerifier {
     uint64 public immutable tForce;
     uint64 public immutable tInc;
     uint64 public immutable aMax;
+    /// @notice Refundable bond per forced entry, returned once a proof covers the entry (or after
+    ///         Exit Mode activates). Makes flooding the queue to force Exit Mode costly.
+    uint256 public immutable forcedBond;
+    /// @notice Maximum uncovered forced entries per account.
+    uint32 public immutable maxPendingPerAccount;
 
     bytes32 public sigma;
     bytes32 public exitRoot;
@@ -50,7 +59,10 @@ contract SettlementVerifier is ISettlementVerifier {
 
     bytes32[] internal _forced;
     uint64[] internal _forcedAt;
+    address[] internal _forcedBy;
     uint256 public forcedFront;
+    mapping(address => uint32) public pendingOf;
+    mapping(address => uint256) public refundable;
 
     constructor(
         NeighborhoodRegistry registry_,
@@ -60,7 +72,9 @@ contract SettlementVerifier is ISettlementVerifier {
         bytes32 exitRoot0,
         uint64 tForce_,
         uint64 tInc_,
-        uint64 aMax_
+        uint64 aMax_,
+        uint256 forcedBond_,
+        uint32 maxPendingPerAccount_
     ) {
         registry = registry_;
         bridge = bridge_;
@@ -70,6 +84,8 @@ contract SettlementVerifier is ISettlementVerifier {
         tForce = tForce_;
         tInc = tInc_;
         aMax = aMax_;
+        forcedBond = forcedBond_;
+        maxPendingPerAccount = maxPendingPerAccount_;
         lastProofAt = uint64(block.timestamp);
     }
 
@@ -115,11 +131,15 @@ contract SettlementVerifier is ISettlementVerifier {
 
     // ------------------------------------------------------------------ forced inclusion
 
-    function enqueueForced(bytes32 digest, uint8 kind) external {
+    function enqueueForced(bytes32 digest, uint8 kind) external payable {
         if (exitMode) revert ExitModeActive();
         if (kind != 1 && kind != 2) revert BadForcedKind(kind);
+        if (msg.value != forcedBond) revert WrongBond(forcedBond);
+        if (pendingOf[msg.sender] >= maxPendingPerAccount) revert TooManyPending(msg.sender);
+        pendingOf[msg.sender] += 1;
         _forced.push(digest);
         _forcedAt.push(uint64(block.timestamp));
+        _forcedBy.push(msg.sender);
         emit ForcedInclusionQueued(digest, kind, uint64(block.timestamp));
     }
 
@@ -215,7 +235,15 @@ contract SettlementVerifier is ISettlementVerifier {
         depositsConsumed = depIdx;
         depositHeadConsumed = s.depositChainHead;
         withdrawalHead = wh;
-        forcedFront += s.forcedProcessed;
+        {
+            uint256 front = forcedFront;
+            for (uint256 i = 0; i < s.forcedProcessed; i++) {
+                address by = _forcedBy[front + i];
+                pendingOf[by] -= 1;
+                refundable[by] += forcedBond;
+            }
+            forcedFront = front + s.forcedProcessed;
+        }
         emit ProofAccepted(s.windowId, s.sigmaNext, s.firstBatchSeq, s.lastBatchSeq);
 
         // Interactions.
@@ -248,6 +276,19 @@ contract SettlementVerifier is ISettlementVerifier {
             seen[n++] = a;
         }
         if (n < registry.quorum(e)) revert QuorumNotMet();
+    }
+
+    /// @notice Pull-based bond refund (covered entries; after Exit Mode, every pending entry).
+    function claimRefund() external {
+        uint256 amt = refundable[msg.sender];
+        if (exitMode && pendingOf[msg.sender] > 0) {
+            amt += uint256(pendingOf[msg.sender]) * forcedBond;
+            pendingOf[msg.sender] = 0;
+        }
+        if (amt == 0) revert NothingToRefund();
+        refundable[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amt}("");
+        if (!ok) revert RefundFailed();
     }
 
     // ------------------------------------------------------------------ Exit Mode

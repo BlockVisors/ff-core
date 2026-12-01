@@ -16,6 +16,8 @@ pragma solidity ^0.8.24;
 ///         `forcedProcessed` (how many queued forced-inclusion entries the window covered, FIFO).
 ///      2. submitProof takes the window's withdrawals so the contract can recompute the
 ///         withdrawal chain head and pay them out.
+///      4. enqueueForced takes a refundable bond and caps pending entries per account, so the
+///         queue cannot be flooded for free to force Exit Mode (refund via claimRefund).
 ///      3. exitWithdraw recomputes the nullifier from (account, asset, domain, exitEpoch) and
 ///         rejects any other value. With an opaque caller-chosen nullifier, one leaf could be
 ///         claimed repeatedly under fresh nullifiers.
@@ -59,8 +61,9 @@ interface ISettlementVerifier {
 
     function submitProof(ProofSubmission calldata s, Withdrawal[] calldata withdrawals) external;
 
-    /// @notice Clients may queue only withdrawal or cancellation digests.
-    function enqueueForced(bytes32 digest, uint8 kind) external;
+    /// @notice Clients may queue only withdrawal or cancellation digests, each with a refundable
+    ///         bond (msg.value == forcedBond), up to a per-account cap of pending entries.
+    function enqueueForced(bytes32 digest, uint8 kind) external payable;
 
     /// @notice Anyone may trigger once no proof arrived within T_force or a forced entry aged past T_inc.
     function activateExitMode() external;

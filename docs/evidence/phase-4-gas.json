@@ -1,11 +1,11 @@
 {
   "Bridge.deposit": 153691,
-  "submitProof(no withdrawals)": 160032,
-  "submitProof(2 withdrawals)": 206373,
-  "enqueueForced": 114594,
-  "submitProof(1 forced entry)": 139150,
+  "submitProof(no withdrawals)": 160226,
+  "submitProof(2 withdrawals)": 206567,
+  "enqueueForced": 181510,
+  "submitProof(1 forced entry)": 166819,
   "activateExitMode": 53825,
   "exitWithdraw": 89381,
   "Vault.deposit": 310819,
-  "Vault.syncNav": 108217
+  "Vault.syncNav": 108195
 }

@@ -8,6 +8,7 @@ const path = require("path");
 const G = require("./golden/settlement.json");
 
 const HOUR = 3600;
+const BOND = ethers.parseEther("0.01"); // local-chain test value
 const GAS = {};
 async function gas(label, txp) {
   const tx = await txp;
@@ -81,7 +82,7 @@ async function deployAll(opts = {}) {
   await bridge.addDomain(1, await B.getAddress());
   const SV = await ethers.getContractFactory("SettlementVerifier");
   const v = await SV.deploy(await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(),
-    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600);
+    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600, BOND, 3);
   await bridge.setVerifier(await v.getAddress());
   for (const u of [alice, bob, carol, dave]) {
     await A.mint(u.address, 1_000_000n);
@@ -242,9 +243,10 @@ describe("Settlement (local chain)", function () {
     it("forced inclusion: only withdraw/cancel digests; stale entries block windows that skip them", async function () {
       const c = await deployAll();
       const exit = buildExit([]);
-      await expect(c.v.enqueueForced(sigma(1), 3)).to.be.revertedWithCustomError(c.v, "BadForcedKind");
+      await expect(c.v.enqueueForced(sigma(1), 3, { value: BOND })).to.be.revertedWithCustomError(c.v, "BadForcedKind");
       const d1 = keccak256(ethers.toUtf8Bytes("withdraw alice 10"));
-      await gas("enqueueForced", c.v.connect(c.alice).enqueueForced(d1, 1));
+      await expect(c.v.connect(c.alice).enqueueForced(d1, 1)).to.be.revertedWithCustomError(c.v, "WrongBond");
+      await gas("enqueueForced", c.v.connect(c.alice).enqueueForced(d1, 1, { value: BOND }));
       expect((await c.v.oldestForced())[0]).to.equal(d1);
       // Within T_inc a window may leave it queued.
       await (await window(c, { totals: [0, 0], exit })).commit();
@@ -254,6 +256,10 @@ describe("Settlement (local chain)", function () {
       const cover = await window(c, { totals: [0, 0], exit, forced: [d1], label: "submitProof(1 forced entry)" });
       await cover.commit();
       expect((await c.v.oldestForced())[0]).to.equal(ZeroHash);
+      // Covered: the bond is refundable, once.
+      expect(await c.v.refundable(c.alice.address)).to.equal(BOND);
+      await expect(c.v.connect(c.alice).claimRefund()).to.changeEtherBalances([c.alice, c.v], [BOND, -BOND]);
+      await expect(c.v.connect(c.alice).claimRefund()).to.be.revertedWithCustomError(c.v, "NothingToRefund");
       // Claiming more entries than are queued fails.
       const over = await window(c, { totals: [0, 0], exit, forced: [d1] });
       await expect(over.txp).to.be.revertedWithCustomError(c.v, "ForcedOverrun");
@@ -281,7 +287,7 @@ describe("Settlement (local chain)", function () {
       expect(await c.v.exitModeActivatedAt()).to.be.greaterThan(0n);
       await expect(c.v.activateExitMode()).to.be.revertedWithCustomError(c.v, "ExitModeActive");
       await expect((await window(c, { totals: [1050, 800], exit })).txp).to.be.revertedWithCustomError(c.v, "ExitModeActive");
-      await expect(c.v.enqueueForced(sigma(3), 1)).to.be.revertedWithCustomError(c.v, "ExitModeActive");
+      await expect(c.v.enqueueForced(sigma(3), 1, { value: BOND })).to.be.revertedWithCustomError(c.v, "ExitModeActive");
 
       const epoch = await c.v.exitEpoch();
       const claim = async (who, asset, domain, avail, locked, nOverride, leafAsset) => {
@@ -310,11 +316,21 @@ describe("Settlement (local chain)", function () {
     it("stale forced entry: Exit Mode activates after T_inc even while proofs are fresh", async function () {
       const c = await deployAll();
       await (await window(c, { totals: [0, 0], exit: buildExit([]) })).commit();
-      await c.v.connect(c.alice).enqueueForced(sigma(1), 1);
+      await c.v.connect(c.alice).enqueueForced(sigma(1), 1, { value: BOND });
       await expect(c.v.activateExitMode()).to.be.revertedWithCustomError(c.v, "ExitConditionsNotMet");
       await network.provider.send("evm_increaseTime", [HOUR + 1]);
       await c.v.activateExitMode();
       expect(await c.v.exitMode()).to.equal(true);
+      // In Exit Mode, uncovered bonds are refundable too.
+      await expect(c.v.connect(c.alice).claimRefund()).to.changeEtherBalance(c.alice, BOND);
+    });
+
+    it("the per-account cap limits pending forced entries", async function () {
+      const c = await deployAll();
+      for (let i = 0; i < 3; i++) await c.v.connect(c.bob).enqueueForced(sigma(10 + i), 2, { value: BOND });
+      await expect(c.v.connect(c.bob).enqueueForced(sigma(20), 2, { value: BOND })).to.be.revertedWithCustomError(c.v, "TooManyPending");
+      await c.v.connect(c.carol).enqueueForced(sigma(21), 2, { value: BOND });
+      expect(await c.v.pendingOf(c.bob.address)).to.equal(3n);
     });
   });
 
