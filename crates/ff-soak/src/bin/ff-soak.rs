@@ -1,0 +1,38 @@
+//! `ff-soak [load_seconds] [seed]`: run the end-to-end soak and print the JSON report.
+//! Exits non-zero if any invariant counter is non-zero or the mempool did not drain.
+
+use ff_soak::{Soak, SoakConfig};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let load_s: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let seed: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0x5eed);
+    let cfg = SoakConfig {
+        seed,
+        load_ms: load_s * 1_000,
+        ..SoakConfig::default()
+    };
+    let mut s = Soak::new(cfg);
+    let mut next = 10_000;
+    while !s.done() {
+        s.step();
+        if s.elapsed_ms >= next {
+            eprintln!(
+                "virtual {}s: committed {} requests, {} windows, rss {} MiB, violations {}",
+                s.elapsed_ms / 1_000,
+                s.committed_requests,
+                s.windows.len(),
+                ff_soak::rss_bytes().unwrap_or(0) >> 20,
+                s.violations.total()
+            );
+            next += 10_000;
+        }
+    }
+    let r = s.run();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&r).expect("serializable")
+    );
+    let ok = r.violations.total() == 0 && r.mempool_left.iter().all(|&m| m == 0);
+    std::process::exit(if ok { 0 } else { 1 });
+}

@@ -39,6 +39,43 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npx hardhat test
 
+  # Phase 5: TypeScript SDK parity with the Rust encodings (sdk/golden/vectors.json).
+  sdk-ts:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: sdk/ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/ts/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+
+  # Phase 5: operator console (Next.js 15). Builds against recorded fixtures; no API needed.
+  console:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: console
+    env:
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
   parity:
     strategy:
       matrix:

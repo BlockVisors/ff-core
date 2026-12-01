@@ -1,0 +1,25 @@
+[package]
+name = "ff-console-api"
+description = "Dev-only console API on 127.0.0.1: redacted telemetry from the soak pipeline, control-plane endpoints, Crucible credential views (Arch §6.12–6.13). Not a production service."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-control = { workspace = true }
+ff-soak = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

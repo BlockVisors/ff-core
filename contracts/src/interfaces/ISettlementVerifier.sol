@@ -49,6 +49,7 @@ interface ISettlementVerifier {
     event ForcedInclusionQueued(bytes32 indexed digest, uint8 kind, uint64 queuedAt); // kind: 1 withdraw, 2 cancel
     event ExitModeActivated(uint64 at, bytes32 frozenSigma);
     event ExitWithdrawal(address indexed account, address indexed asset, uint32 domain, bytes32 nullifier, uint256 amount);
+    event DepositReclaimed(uint64 indexed id, address indexed account, uint32 domain, uint256 amount);
 
     error QuorumNotMet();
     error SigmaMismatch();
@@ -70,6 +71,9 @@ interface ISettlementVerifier {
 
     /// @notice Exit Mode withdrawal: membership of (account, asset, domain, available, locked) under
     ///         the exit root frozen with Σ. Resting orders count as cancelled (locked is paid too).
+    /// @notice Exit Mode only: return a deposit that no accepted window consumed.
+    function reclaimDeposit(bytes32 prevHead, uint64 id, address account, uint32 domain, uint256 amount) external;
+
     function exitWithdraw(
         address account,
         address asset,

@@ -1,0 +1,172 @@
+/* Design spec v1.1 (Editorial Sovereign), §2.1 values, plus the semantic state-token layer the
+   build plan requires (Arch §6.13, C1). Components use only the --state-* and surface tokens, so
+   the palette stays swappable. 0px radius everywhere; hard 3px ink shadow only for floating UI. */
+@import "tailwindcss";
+@import "@fontsource/newsreader/400.css";
+@import "@fontsource/newsreader/500.css";
+@import "@fontsource/space-grotesk/600.css";
+@import "@fontsource/space-grotesk/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  /* Editorial Parchment (light) */
+  --bg-canvas: #F9F5EE;
+  --bg-surface: #EFE9DF;
+  --bg-elevated: #FAF7F2;
+  --border-line: #D8CFC2;
+  --text-primary: #2D180C;
+  --text-secondary: #6E5849;
+  --text-muted: #968172;
+  --accent-terracotta: #E86A33;
+  --accent-amber: #F5A345;
+  --accent-coral: #F29B7E;
+  --accent-cyan: #008B94;
+  --accent-cyan-pure: #00DCE5;
+  --accent-blue: #2B6CB0;
+  --badge-cyan-bg: rgba(0, 139, 148, 0.12);
+  --badge-amber-bg: rgba(232, 106, 51, 0.12);
+  --badge-blue-bg: rgba(43, 108, 176, 0.12);
+  --badge-red-bg: rgba(232, 106, 51, 0.18);
+}
+
+[data-theme="dark"] {
+  /* Sovereign Espresso (dark) */
+  --bg-canvas: #14100E;
+  --bg-surface: #1E1815;
+  --bg-elevated: #27201C;
+  --border-line: #3D332D;
+  --text-primary: #F7F2EA;
+  --text-secondary: #C4B6A8;
+  --text-muted: #8C7D70;
+  --accent-terracotta: #F07843;
+  --accent-amber: #F7B154;
+  --accent-coral: #F4A58A;
+  --accent-cyan: #00DCE5;
+  --accent-cyan-pure: #00DCE5;
+  --accent-blue: #9ECDE7;
+  --badge-cyan-bg: rgba(0, 220, 229, 0.14);
+  --badge-amber-bg: rgba(240, 120, 67, 0.15);
+  --badge-blue-bg: rgba(158, 205, 231, 0.14);
+  --badge-red-bg: rgba(240, 120, 67, 0.22);
+}
+
+/* Semantic state layer (§6.13). Each maps to exactly one meaning in spec §2.2. */
+:root,
+[data-theme="dark"] {
+  --state-speculative: var(--text-muted);
+  --state-locally-final: var(--accent-cyan);
+  --state-locally-final-bg: var(--badge-cyan-bg);
+  --state-globally-final: var(--accent-amber);
+  --state-globally-final-bg: var(--badge-amber-bg);
+  --state-quarantine: var(--accent-terracotta);
+  --state-quarantine-bg: var(--badge-red-bg);
+  --state-breaker-open: var(--accent-terracotta);
+  --state-zk: var(--accent-blue);
+  --state-zk-bg: var(--badge-blue-bg);
+  --state-credential: var(--accent-amber);
+  --state-credential-bg: var(--badge-amber-bg);
+  --state-arousal: var(--accent-amber);
+  --state-forward: var(--accent-cyan);
+  --state-dwell: var(--accent-blue);
+  --shadow-hard: 3px 3px 0 0 var(--text-primary);
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-line: var(--border-line);
+  --color-ink: var(--text-primary);
+  --color-ink-2: var(--text-secondary);
+  --color-ink-3: var(--text-muted);
+  --color-local: var(--state-locally-final);
+  --color-global: var(--state-globally-final);
+  --color-quarantine: var(--state-quarantine);
+  --color-zk: var(--state-zk);
+  --color-credential: var(--state-credential);
+  --font-editorial: "Newsreader", Georgia, serif;
+  --font-command: "Space Grotesk", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --radius-*: initial;
+}
+
+*,
+*::before,
+*::after {
+  border-radius: 0 !important; /* spec §1 rule 1: strict 0px geometry */
+}
+
+html,
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+body {
+  font-family: var(--font-command);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.cmd {
+  font-family: var(--font-command);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 700;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.bento {
+  display: grid;
+  gap: 1px;
+  background: var(--border-line);
+  border: 1px solid var(--border-line);
+}
+
+.cell {
+  background: var(--bg-surface);
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.cell-elev {
+  background: var(--bg-elevated);
+}
+
+.hair {
+  border: 1px solid var(--border-line);
+}
+
+.hud {
+  box-shadow: var(--shadow-hard);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 1px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

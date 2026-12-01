@@ -28,6 +28,9 @@ contract SettlementVerifier is ISettlementVerifier {
     error TooManyPending(address account);
     error NothingToRefund();
     error RefundFailed();
+    error DepositConsumed(uint64 id);
+    error DepositAlreadyReclaimed(uint64 id);
+    error DepositNotFound();
 
     uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -49,6 +52,8 @@ contract SettlementVerifier is ISettlementVerifier {
     uint64 public lastBatchSeq;
     uint64 public lastProofAt;
     uint64 public depositsConsumed;
+    /// Exit Mode: deposits the neighborhood never consumed, returned to their depositor.
+    mapping(uint64 => bool) public depositReclaimed;
     bytes32 public depositHeadConsumed;
     bytes32 public withdrawalHead;
 
@@ -327,6 +332,24 @@ contract SettlementVerifier is ISettlementVerifier {
         nullifierUsed[nullifier] = true;
         uint256 amount = available + locked;
         emit ExitWithdrawal(account, asset, domain, nullifier, amount);
+        bridge.payout(account, domain, amount);
+    }
+
+    /// @notice Exit Mode: return a deposit no accepted window consumed (id > depositsConsumed).
+    /// Those funds are in the Bridge's reserves but in no exit leaf, so without this they would
+    /// be stranded. The caller gives the deposit's fields and the deposit-chain head before it;
+    /// the Bridge's head-to-index map proves both, so only the real deposit matches. Funds always
+    /// go to the depositing account, whoever submits.
+    function reclaimDeposit(bytes32 prevHead, uint64 id, address account, uint32 domain, uint256 amount) external {
+        if (!exitMode) revert ExitModeInactive();
+        if (id <= depositsConsumed) revert DepositConsumed(id);
+        if (depositReclaimed[id]) revert DepositAlreadyReclaimed(id);
+        if (id == 1 ? prevHead != bytes32(0) : bridge.depositIndexOf(prevHead) != id - 1) revert DepositNotFound();
+        address token = bridge.tokenOf(domain);
+        bytes32 head = keccak256(abi.encodePacked(bytes1(0x10), prevHead, id, account, token, domain, amount));
+        if (token == address(0) || bridge.depositIndexOf(head) != id) revert DepositNotFound();
+        depositReclaimed[id] = true;
+        emit DepositReclaimed(id, account, domain, amount);
         bridge.payout(account, domain, amount);
     }
 

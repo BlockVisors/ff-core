@@ -1,0 +1,1067 @@
+//! End-to-end soak (Arch §11.1 Phase 5 gate "End-to-end soak"), on a private dev VM.
+//!
+//! One deterministic run wires the native pipeline together and checks invariants as it goes:
+//!
+//! 1. **Ingress:** every client request passes `ff_ingress::admit` against a live verdict table
+//!    and the supervisor breaker. Quarantined requests never reach a replica; delayed ones are
+//!    held and then submitted.
+//! 2. **Neighborhood:** a 4-replica BFT neighborhood (f = 1) in the seeded network simulator
+//!    with message loss, rotating replica partitions and the resulting view changes.
+//! 3. **Settlement follower:** an independent engine replays the committed log (as a prover node
+//!    would) and must reach the replicas' state root at every batch.
+//! 4. **Proof windows:** the window controller closes windows on count / time / age; each
+//!    window gets public inputs from the follower state, a 2f+1 replica certificate, an exit tree
+//!    with a sampled inclusion proof, and the domain totals (conservation check).
+//! 5. **Finality:** receipts are LOCALLY_FINAL at commit and upgraded to GLOBALLY_FINAL only
+//!    when a modeled L1 acceptance of their window arrives.
+//!
+//! The proof itself is commitment-only: the step circuit, folding and compression wait on the
+//! cryptographer's A9 choices. Latencies here are simulated network time, not hardware
+//! measurements; the wall-clock figures in the report are for this harness on this VM only.
+
+use ed25519_dalek::SigningKey as EdKey;
+use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
+use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
+use ff_ingress::{admit, Disposition, Supervisor};
+use ff_replica::receipt::{Finality, Global};
+use ff_replica::replica::Config;
+use ff_replica::sim::Sim;
+use ff_replica::Replica;
+use ff_settle::eth::{address_of, hex, keccak, Address};
+use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
+use ff_settle::pi::{sign_window, verify_cert, PublicInputs};
+use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
+use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
+use k256::ecdsa::SigningKey;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+
+pub const MS: u64 = 1_000_000;
+pub const S: u64 = 1_000_000_000;
+pub const TRADERS: u32 = 16;
+const ASSETS: [u8; 2] = [0, 1];
+const CHAIN_ID: u64 = 31_337;
+
+// ff:synthetic-begin: synthetic lab keys and admission thresholds for the soak only.
+fn replica_key(i: u8) -> SigningKey {
+    SigningKey::from_slice(&[i + 1; 32]).expect("valid scalar")
+}
+fn settle_key(i: u8) -> SigningKey {
+    let s: [u8; 32] = Sha256::digest(format!("ff-synthetic-replica-key/{i}")).into();
+    SigningKey::from_bytes(&s.into()).expect("valid scalar")
+}
+fn trader_key(i: u32) -> EdKey {
+    EdKey::from_bytes(&[i as u8 + 100; 32])
+}
+const HARD_Q16: u32 = 65_200;
+const SOFT_Q16: u32 = 63_000;
+// ff:synthetic-end
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SoakConfig {
+    pub seed: u64,
+    /// Virtual run length (ms) with load, followed by a drain phase without new requests.
+    pub load_ms: u64,
+    pub drain_ms: u64,
+    pub requests_per_ms: u32,
+    pub drop_per_million: u64,
+    /// Partition replica 1, 2, 3 in turn (never 0, the receipt publisher) every N ms.
+    pub partition_every_ms: u64,
+    pub partition_for_ms: u64,
+    /// Force the supervisory breaker open every N ms (injected miscalibration).
+    pub breaker_every_ms: u64,
+    pub breaker_for_ms: u64,
+    /// Modeled delay between a window certificate and L1 acceptance.
+    pub l1_delay_ms: u64,
+    #[serde(skip)]
+    pub window: WindowParams,
+}
+
+impl Default for SoakConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0x5eed,
+            load_ms: 20_000,
+            drain_ms: 3_000,
+            requests_per_ms: 30,
+            drop_per_million: 2_000,
+            partition_every_ms: 7_000,
+            partition_for_ms: 1_500,
+            breaker_every_ms: 9_000,
+            breaker_for_ms: 1_000,
+            l1_delay_ms: 2_000,
+            window: WindowParams {
+                n_max: 20_000,
+                n_max_backlogged: 60_000,
+                backlog_bound: 3,
+                t_max_ns: 2 * S,
+                a_max_ns: 60 * S,
+                t_force_ns: 3_600 * S,
+            },
+        }
+    }
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 17
+    }
+}
+
+pub fn genesis_engine() -> Engine {
+    // Journal ring sized for one speculative batch plus margin (64 requests x a few deltas). The
+    // replica tests use 1 << 18; checkpoints clone the whole engine, ring included (see the
+    // Phase 5 report), so the soak keeps it small.
+    let mut e = Engine::new(64, 8192, 1 << 14, 0);
+    e.config_add_market(MarketCfg {
+        base: 0,
+        quote: 1,
+        window_lo: 1_000,
+        window: 256,
+        band_ticks: 0,
+        maker_bps: 2,
+        taker_bps: 5,
+        open: true,
+    });
+    for a in 1..=TRADERS {
+        e.config_account(
+            a,
+            AccountLimits {
+                max_order_qty: 10_000,
+                max_notional: u64::MAX / 4,
+                max_open_orders: 400,
+            },
+        );
+        e.config_credit(a, 0, 10_000_000);
+        e.config_credit(a, 1, 10_000_000_000);
+    }
+    e
+}
+
+fn account_address(a: u32) -> Address {
+    let mut x = [0u8; 20];
+    x[0] = 0xac;
+    x[16..].copy_from_slice(&a.to_be_bytes());
+    x
+}
+
+fn token_address(asset: u8) -> Address {
+    let mut x = [0u8; 20];
+    x[0] = 0x70;
+    x[19] = asset;
+    x
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct FirewallCounters {
+    pub inspected: u64,
+    pub forward: u64,
+    pub fallback: u64,
+    pub delay: u64,
+    pub quarantine: u64,
+    pub breaker_trips: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuarantineEvent {
+    pub time_ns: u64,
+    pub key_class: &'static str,
+    pub disposition: &'static str,
+    pub score: String,
+    pub hysteresis: &'static str,
+    pub model_version: u32,
+    pub breaker_open: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowRow {
+    pub window_id: u64,
+    pub reason: String,
+    pub transitions: u64,
+    pub first_batch_seq: u64,
+    pub last_batch_seq: u64,
+    pub opened_ns: u64,
+    pub closed_ns: u64,
+    pub pi_hash: String,
+    pub exit_root: String,
+    pub cert_signers: usize,
+    pub accepted_ns: Option<u64>,
+    pub l1_tx: Option<String>,
+}
+
+/// Invariant violation counters. Every field must be zero at the end of a passing soak.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Violations {
+    pub log_divergence: u64,
+    pub root_divergence: u64,
+    pub follower_root_mismatch: u64,
+    pub revert_root_mismatch: u64,
+    pub conservation: u64,
+    pub cert_rejected: u64,
+    pub exit_proof_failed: u64,
+    pub window_over_t_max: u64,
+    pub premature_global_finality: u64,
+    pub batch_seq_gap: u64,
+}
+
+impl Violations {
+    pub fn total(&self) -> u64 {
+        self.log_divergence
+            + self.root_divergence
+            + self.follower_root_mismatch
+            + self.revert_root_mismatch
+            + self.conservation
+            + self.cert_rejected
+            + self.exit_proof_failed
+            + self.window_over_t_max
+            + self.premature_global_finality
+            + self.batch_seq_gap
+    }
+}
+
+pub struct Soak {
+    pub cfg: SoakConfig,
+    pub sim: Sim,
+    rng: Lcg,
+    trader_keys: Vec<EdKey>,
+    nonces: Vec<u64>,
+    /// Per-trader client order references: New orders take a fresh one; Cancel/Replace target
+    /// one of the trader's recent orders.
+    next_ref: Vec<u64>,
+    held_until: Vec<u64>,
+    /// Client-side nonce resync: after a committed Rejected(Nonce) the client stops sending,
+    /// waits until every request it has in flight is committed, then reloads its next nonce from
+    /// the committed book (what a real client does on that reject).
+    resync: Vec<bool>,
+    in_flight: Vec<u64>,
+    pub nonce_rejects: u64,
+    pub outcomes: std::collections::BTreeMap<String, u64>,
+    delayed: VecDeque<(u64, SignedRequest)>,
+    /// Requests a partitioned replica missed; the gateway retransmits them when it heals.
+    missed: Vec<Vec<SignedRequest>>,
+    table: VerdictTable,
+    sup: Supervisor,
+    pub firewall: FirewallCounters,
+    pub recent_quarantine: VecDeque<QuarantineEvent>,
+    follower: Engine,
+    follower_roots: Vec<[u8; 32]>,
+    genesis_root: [u8; 32],
+    genesis_totals: Vec<u128>,
+    followed: usize,
+    checked_log: Vec<usize>,
+    checked_roots: Vec<usize>,
+    wc: WindowController,
+    pub windows: Vec<WindowRow>,
+    pending_accept: VecDeque<(u64, usize)>,
+    accepted_upto: u64,
+    receipt_ptr: usize,
+    open_transitions: u64,
+    open_since: Option<u64>,
+    settle_members: Vec<Address>,
+    verifier: Address,
+    pub violations: Violations,
+    pub submitted: u64,
+    pub committed_requests: u64,
+    latencies_ns: Vec<u64>,
+    pub elapsed_ms: u64,
+    started: std::time::Instant,
+    pub rss_samples: Vec<(u64, u64)>,
+}
+
+impl Soak {
+    pub fn new(cfg: SoakConfig) -> Self {
+        let keys: Vec<SigningKey> = (0..4u8).map(replica_key).collect();
+        let peers: Vec<_> = keys.iter().map(|k| *k.verifying_key()).collect();
+        let reps = (0..4)
+            .map(|i| {
+                let mut r = Replica::new(
+                    i as u32,
+                    Config {
+                        n: 4,
+                        batch_max: 64,
+                        t_vc_ns: 20 * MS,
+                        max_skew_ns: 50 * MS,
+                        checkpoint_every: 25,
+                    },
+                    keys[i].clone(),
+                    peers.clone(),
+                    genesis_engine(),
+                );
+                r.check_reverts = true;
+                r
+            })
+            .collect();
+        let mut sim = Sim::new(reps, cfg.seed);
+        sim.drop_per_million = cfg.drop_per_million;
+        let follower = genesis_engine();
+        let genesis_root = follower.state_root();
+        let genesis_totals = ASSETS.iter().map(|&a| follower.total(a)).collect();
+        let settle_members = (0..4u8)
+            .map(|i| address_of(settle_key(i).verifying_key()))
+            .collect();
+        let wc = WindowController::new(cfg.window, 1).expect("valid window params");
+        Self {
+            rng: Lcg(cfg.seed ^ 0x9e37_79b9),
+            trader_keys: (0..=TRADERS).map(trader_key).collect(),
+            nonces: vec![0; TRADERS as usize + 1],
+            next_ref: vec![1; TRADERS as usize + 1],
+            held_until: vec![0; TRADERS as usize + 1],
+            resync: vec![false; TRADERS as usize + 1],
+            in_flight: vec![0; TRADERS as usize + 1],
+            nonce_rejects: 0,
+            outcomes: Default::default(),
+            delayed: VecDeque::new(),
+            missed: vec![Vec::new(); 4],
+            table: VerdictTable::new(1 << 10, 16, 8),
+            sup: Supervisor::default(),
+            firewall: FirewallCounters::default(),
+            recent_quarantine: VecDeque::new(),
+            follower,
+            follower_roots: Vec::new(),
+            genesis_root,
+            genesis_totals,
+            followed: 0,
+            checked_log: vec![0; 4],
+            checked_roots: vec![0; 4],
+            wc,
+            windows: Vec::new(),
+            pending_accept: VecDeque::new(),
+            accepted_upto: 0,
+            receipt_ptr: 0,
+            open_transitions: 0,
+            open_since: None,
+            settle_members,
+            verifier: [0x5e; 20],
+            violations: Violations::default(),
+            submitted: 0,
+            committed_requests: 0,
+            latencies_ns: Vec::new(),
+            elapsed_ms: 0,
+            started: std::time::Instant::now(),
+            rss_samples: Vec::new(),
+            sim,
+            cfg,
+        }
+    }
+
+    fn refresh_verdicts(&mut self, now: u64) {
+        for t in 1..=TRADERS {
+            // Traders 15–16 carry a CONFIRMED verdict, 13–14 WATCH, the rest CLEAR.
+            let (h, score) = match t {
+                15 | 16 => (Hysteresis::Confirmed, 60_000),
+                13 | 14 => (Hysteresis::Watch, 40_000),
+                _ => (Hysteresis::Clear, 4_000),
+            };
+            let _ = self.table.write(
+                &VerdictWrite {
+                    model_version: 3,
+                    key: t as u64,
+                    snapshot_time_ns: now,
+                    ttl_ns: 200 * MS,
+                    score_q16: score,
+                    conf_q16: 52_000,
+                    overlay: 0,
+                    label: 0,
+                    key_class: (t % 4) as u8,
+                    hysteresis: h,
+                },
+                now,
+            );
+        }
+    }
+
+    fn gen_request(&mut self, t: u32) -> SignedRequest {
+        let r = &mut self.rng;
+        let side = if r.next() % 2 == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let kind = match r.next() % 10 {
+            0..=2 => Kind::Cancel,
+            3 => Kind::Replace,
+            _ => Kind::New,
+        };
+        let ty = match r.next() % 6 {
+            0 => OrderType::Ioc,
+            1 => OrderType::PostOnly,
+            _ => OrderType::Limit,
+        };
+        let px = 1_100 + r.next() % 30 - 15 + if side == Side::Sell { 2 } else { 0 };
+        let req = Request {
+            trader_handle: t,
+            nonce: self.nonces[t as usize],
+            market_id: 0,
+            side,
+            order_type: ty,
+            kind,
+            price_ticks: px,
+            qty: 1 + r.next() % 40,
+            client_ref: if kind == Kind::New {
+                self.next_ref[t as usize]
+            } else {
+                self.next_ref[t as usize].saturating_sub(1 + r.next() % 4)
+            },
+        };
+        if kind == Kind::New {
+            self.next_ref[t as usize] += 1;
+        }
+        let mut s = SignedRequest::sign(req, &self.trader_keys[t as usize]);
+        if r.next() % 200 == 0 {
+            s.signature[5] ^= 1; // invalid signature: sequenced as Invalid, nonce unchanged
+        } else {
+            self.nonces[t as usize] += 1;
+        }
+        s
+    }
+
+    fn submit(&mut self, s: SignedRequest) {
+        for rep in &mut self.sim.replicas {
+            if self.sim.partitioned.contains(&rep.id) {
+                self.missed[rep.id as usize].push(s);
+            } else {
+                rep.submit(s);
+            }
+        }
+        if let Some(n) = self.in_flight.get_mut(s.req.trader_handle as usize) {
+            *n += 1;
+        }
+        self.submitted += 1;
+    }
+
+    /// Gateway retransmission to replicas that just left a partition (already-committed
+    /// requests are dropped by the replica's digest check).
+    fn heal(&mut self, before: &std::collections::BTreeSet<u32>) {
+        for &r in before {
+            if !self.sim.partitioned.contains(&r) {
+                for s in std::mem::take(&mut self.missed[r as usize]) {
+                    self.sim.replicas[r as usize].submit(s);
+                }
+            }
+        }
+    }
+
+    fn ingress_ms(&mut self, now: u64) {
+        while self.delayed.front().is_some_and(|(t, _)| *t <= now) {
+            let (_, s) = self.delayed.pop_front().expect("front");
+            self.submit(s);
+        }
+        for _ in 0..self.cfg.requests_per_ms {
+            let t = 1 + (self.rng.next() % TRADERS as u64) as u32;
+            let ti = t as usize;
+            if self.resync[ti] && self.in_flight[ti] == 0 {
+                self.nonces[ti] = self.follower.nonce(t);
+                self.resync[ti] = false;
+            }
+            if self.held_until[ti] > now || self.resync[ti] {
+                continue;
+            }
+            let s_pre = (self.rng.next() % 65_536) as u32;
+            let d = admit(
+                s_pre,
+                HARD_Q16,
+                SOFT_Q16,
+                &self.table,
+                &self.sup,
+                t as u64,
+                0,
+                now,
+            );
+            self.firewall.inspected += 1;
+            match d {
+                Disposition::Quarantine => {
+                    self.firewall.quarantine += 1;
+                    let breaker_open = self.sup.breaker_open.load(Ordering::Acquire);
+                    self.recent_quarantine.push_back(QuarantineEvent {
+                        time_ns: now,
+                        key_class: ["retail", "api", "mm", "unknown"][(t % 4) as usize],
+                        disposition: "QUARANTINE",
+                        score: format!("{}.{:04}", s_pre >> 16, ((s_pre & 0xffff) * 10_000) >> 16),
+                        hysteresis: if t >= 15 { "CONFIRMED" } else { "PRE-FILTER" },
+                        model_version: 3,
+                        breaker_open,
+                    });
+                    if self.recent_quarantine.len() > 50 {
+                        self.recent_quarantine.pop_front();
+                    }
+                }
+                Disposition::Delay => {
+                    self.firewall.delay += 1;
+                    let s = self.gen_request(t);
+                    self.held_until[t as usize] = now + 3 * MS;
+                    self.delayed.push_back((now + 3 * MS, s));
+                }
+                Disposition::Forward | Disposition::Fallback => {
+                    if d == Disposition::Forward {
+                        self.firewall.forward += 1;
+                    } else {
+                        self.firewall.fallback += 1;
+                    }
+                    let s = self.gen_request(t);
+                    self.submit(s);
+                }
+            }
+        }
+    }
+
+    fn faults(&mut self, ms: u64) {
+        let c = self.cfg.clone();
+        if c.partition_every_ms > 0 && ms >= c.partition_every_ms && ms < c.load_ms {
+            let k = ms / c.partition_every_ms;
+            let phase = ms % c.partition_every_ms;
+            let before = std::mem::take(&mut self.sim.partitioned);
+            if phase < c.partition_for_ms {
+                self.sim.partitioned.insert(1 + (k % 3) as u32);
+            }
+            self.heal(&before);
+        }
+        if c.breaker_every_ms > 0 && ms >= c.breaker_every_ms {
+            let open = ms % c.breaker_every_ms < c.breaker_for_ms;
+            let was = self.sup.breaker_open.swap(open, Ordering::AcqRel);
+            if open && !was {
+                self.firewall.breaker_trips += 1;
+            }
+        }
+    }
+
+    /// Replay newly committed batches from the publisher (replica 0) into the follower and feed
+    /// the window controller.
+    fn follow(&mut self, now: u64) {
+        let backlog = self.pending_accept.len() as u64;
+        loop {
+            let log = self.sim.replicas[0].log();
+            if self.followed >= log.len() {
+                break;
+            }
+            let (h, body, _) = &log[self.followed];
+            if h.batch_seq != self.followed as u64 + 1 {
+                self.violations.batch_seq_gap += 1;
+            }
+            for (r, &skip) in body.requests.iter().zip(&body.skipped) {
+                let v = if skip {
+                    Verdict::Skipped
+                } else if r.verify() {
+                    Verdict::Valid
+                } else {
+                    Verdict::Invalid
+                };
+                let o = self.follower.apply(&r.req, v);
+                let key = match o.status {
+                    Status::Rejected(why) => format!("{v:?}/Rejected({why:?})"),
+                    _ => format!("{v:?}/ok"),
+                };
+                *self.outcomes.entry(key).or_default() += 1;
+                if v == Verdict::Valid && o.status == Status::Rejected(RejectReason::Nonce) {
+                    self.nonce_rejects += 1;
+                    let t = r.req.trader_handle as usize;
+                    if t < self.resync.len() {
+                        self.resync[t] = true;
+                    }
+                }
+                if let Some(n) = self.in_flight.get_mut(r.req.trader_handle as usize) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            let p = self.follower.journal.producer_idx();
+            self.follower.journal.commit_to(p);
+            self.follower_roots.push(self.follower.state_root());
+            self.committed_requests += body.requests.len() as u64;
+            let (seq, count, bt) = (h.batch_seq, h.request_count as u64, h.batch_time_ns);
+            self.followed += 1;
+            for (i, &a) in ASSETS.iter().enumerate() {
+                if self.follower.total(a) != self.genesis_totals[i] {
+                    self.violations.conservation += 1;
+                }
+            }
+            self.open_transitions += count;
+            self.open_since.get_or_insert(bt);
+            if let Some(c) = self.wc.on_batch(seq, count, bt, None, backlog) {
+                self.close_window(c, now);
+            }
+        }
+        if let Some(c) = self.wc.on_tick(now) {
+            self.close_window(c, now);
+        }
+    }
+
+    fn close_window(&mut self, c: ClosedWindow, now: u64) {
+        self.open_transitions = 0;
+        self.open_since = None;
+        if c.closed_ns.saturating_sub(c.opened_ns) > self.cfg.window.t_max_ns + MS {
+            self.violations.window_over_t_max += 1;
+        }
+        let root_at = |s: u64| {
+            if s == 0 {
+                self.genesis_root
+            } else {
+                self.follower_roots[s as usize - 1]
+            }
+        };
+        let log = self.sim.replicas[0].log();
+        let last_header = &log[c.last_batch_seq as usize - 1].0;
+        let mut entries = Vec::new();
+        for a in 1..=TRADERS {
+            for &asset in &ASSETS {
+                let (avail, locked) = self.follower.balance(a, asset);
+                entries.push(ExitEntry {
+                    account: account_address(a),
+                    token: token_address(asset),
+                    domain: 1,
+                    available: avail as u128,
+                    locked: locked as u128,
+                });
+            }
+        }
+        let tree = ExitTree::build(entries.clone());
+        let sample = (c.window_id % TRADERS as u64) as u32 + 1;
+        let idx = tree
+            .find(&account_address(sample), &token_address(1), 1)
+            .expect("sampled account present");
+        let e = entries
+            .iter()
+            .find(|e| e.account == account_address(sample) && e.token == token_address(1))
+            .expect("entry");
+        if !exit_tree::verify(&tree.root(), leaf(e), &tree.proof(idx)) {
+            self.violations.exit_proof_failed += 1;
+        }
+        let pi = PublicInputs {
+            chain_id: CHAIN_ID,
+            verifier: self.verifier,
+            window_id: c.window_id,
+            first_batch_seq: c.first_batch_seq,
+            last_batch_seq: c.last_batch_seq,
+            sigma_prev: root_at(c.first_batch_seq - 1),
+            sigma_next: root_at(c.last_batch_seq),
+            batch_chain_commitment: last_header.batch_chain_commitment,
+            deposit_chain_head: [0; 32],
+            withdrawal_chain_head: [0; 32],
+            exit_root: tree.root(),
+            domain_totals: ASSETS.iter().map(|&a| self.follower.total(a)).collect(),
+            forced_covered: [0; 32],
+            forced_processed: 0,
+        };
+        // 2f+1 = 3 of 4 replicas sign; which three rotates with the window id.
+        let skip = (c.window_id % 4) as u8;
+        let sigs: Vec<[u8; 65]> = (0..4u8)
+            .filter(|&i| i != skip)
+            .map(|i| sign_window(&settle_key(i), &pi))
+            .collect();
+        let signers = match verify_cert(&pi, &sigs, &self.settle_members, 1) {
+            Ok(n) => n,
+            Err(_) => {
+                self.violations.cert_rejected += 1;
+                0
+            }
+        };
+        self.windows.push(WindowRow {
+            window_id: c.window_id,
+            reason: format!("{:?}", c.reason),
+            transitions: c.transitions,
+            first_batch_seq: c.first_batch_seq,
+            last_batch_seq: c.last_batch_seq,
+            opened_ns: c.opened_ns,
+            closed_ns: c.closed_ns,
+            pi_hash: hex(&pi.hash()),
+            exit_root: hex(&pi.exit_root),
+            cert_signers: signers,
+            accepted_ns: None,
+            l1_tx: None,
+        });
+        self.pending_accept
+            .push_back((now + self.cfg.l1_delay_ms * MS, self.windows.len() - 1));
+    }
+
+    fn accept_windows(&mut self, now: u64) {
+        while self.pending_accept.front().is_some_and(|(t, _)| *t <= now) {
+            let (_, i) = self.pending_accept.pop_front().expect("front");
+            let w = &mut self.windows[i];
+            let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
+            w.accepted_ns = Some(now);
+            w.l1_tx = Some(hex(&tx));
+            self.accepted_upto = w.last_batch_seq;
+            let g = Global {
+                l1_chain_id: CHAIN_ID,
+                l1_tx_hash: tx,
+                proof_window_id: w.window_id,
+            };
+            let receipts = &mut self.sim.replicas[0].receipts;
+            while self.receipt_ptr < receipts.len()
+                && receipts[self.receipt_ptr].batch_seq <= self.accepted_upto
+            {
+                receipts[self.receipt_ptr].upgrade(g);
+                self.receipt_ptr += 1;
+            }
+        }
+        // No receipt may be globally final beyond the last accepted window.
+        let receipts = &self.sim.replicas[0].receipts;
+        if receipts
+            .get(self.receipt_ptr)
+            .is_some_and(|r| r.finality == Finality::GloballyFinal)
+        {
+            self.violations.premature_global_finality += 1;
+        }
+    }
+
+    /// Incremental safety checks: committed headers and state roots agree across replicas, and
+    /// the follower reaches the same roots.
+    fn check_safety(&mut self) {
+        let n = self.sim.replicas.len();
+        for r in 1..n {
+            let (l0, lr) = (self.sim.replicas[0].log(), self.sim.replicas[r].log());
+            let mut i = self.checked_log[r];
+            while i < lr.len() {
+                let seq = lr[i].0.batch_seq as usize;
+                if seq == 0 || seq > l0.len() {
+                    break;
+                }
+                if l0[seq - 1].0.hash() != lr[i].0.hash() {
+                    self.violations.log_divergence += 1;
+                }
+                i += 1;
+            }
+            self.checked_log[r] = i;
+        }
+        for r in 0..n {
+            let roots = &self.sim.replicas[r].roots;
+            let mut i = self.checked_roots[r];
+            while i < roots.len() {
+                let (seq, root) = roots[i];
+                if seq as usize > self.follower_roots.len() {
+                    break;
+                }
+                let want = if seq == 0 {
+                    self.genesis_root
+                } else {
+                    self.follower_roots[seq as usize - 1]
+                };
+                if root != want {
+                    if r == 0 {
+                        self.violations.follower_root_mismatch += 1;
+                    } else {
+                        self.violations.root_divergence += 1;
+                    }
+                }
+                i += 1;
+            }
+            self.checked_roots[r] = i;
+            self.violations.revert_root_mismatch = self
+                .sim
+                .replicas
+                .iter()
+                .map(|r| r.revert_root_mismatches)
+                .sum();
+        }
+    }
+
+    /// Advance one virtual millisecond.
+    pub fn step(&mut self) {
+        let ms = self.elapsed_ms;
+        let now = self.sim.now;
+        self.faults(ms);
+        if ms % 50 == 0 {
+            self.refresh_verdicts(now);
+        }
+        if ms < self.cfg.load_ms {
+            self.ingress_ms(now);
+        } else if ms == self.cfg.load_ms {
+            // Drain: release held requests now so the mempool can empty.
+            while let Some((_, s)) = self.delayed.pop_front() {
+                self.submit(s);
+            }
+            let before = std::mem::take(&mut self.sim.partitioned);
+            self.heal(&before);
+        }
+        self.sim.run_until(now + MS, 250_000);
+        let now = self.sim.now;
+        self.follow(now);
+        self.accept_windows(now);
+        if ms % 100 == 0 {
+            self.check_safety();
+        }
+        if ms % 1_000 == 0 {
+            if let Some(rss) = rss_bytes() {
+                self.rss_samples.push((ms, rss));
+            }
+        }
+        self.elapsed_ms += 1;
+    }
+
+    pub fn done(&self) -> bool {
+        self.elapsed_ms >= self.cfg.load_ms + self.cfg.drain_ms
+    }
+
+    pub fn run(&mut self) -> Report {
+        while !self.done() {
+            self.step();
+        }
+        self.check_safety();
+        self.report()
+    }
+
+    fn commit_latencies(&mut self) -> (u64, u64, u64) {
+        let r = &self.sim.replicas[0];
+        self.latencies_ns = r
+            .log()
+            .iter()
+            .zip(
+                r.receipts
+                    .iter()
+                    .map(|x| (x.batch_seq, x.local_commit_time_ns))
+                    .fold(Vec::<(u64, u64)>::new(), |mut v, (s, t)| {
+                        if !matches!(v.last(), Some(l) if l.0 == s) {
+                            v.push((s, t));
+                        }
+                        v
+                    }),
+            )
+            .filter(|((h, _, _), (s, _))| h.batch_seq == *s)
+            .map(|((h, _, _), (_, t))| t.saturating_sub(h.batch_time_ns))
+            .collect();
+        self.latencies_ns.sort_unstable();
+        let l = &self.latencies_ns;
+        if l.is_empty() {
+            return (0, 0, 0);
+        }
+        let p = |q: usize| l[(l.len() * q).div_ceil(100).max(1) - 1];
+        (p(50), p(99), *l.last().expect("non-empty"))
+    }
+
+    pub fn report(&mut self) -> Report {
+        let (p50, p99, max) = self.commit_latencies();
+        let r0 = &self.sim.replicas[0];
+        let (mut local, mut global) = (0u64, 0u64);
+        for r in &r0.receipts {
+            match r.finality {
+                Finality::LocallyFinal => local += 1,
+                Finality::GloballyFinal => global += 1,
+            }
+        }
+        let mut reasons = [0u64; 4];
+        for w in &self.windows {
+            let i = match w.reason.as_str() {
+                "Count" => 0,
+                "Time" => 1,
+                "ForcedAge" => 2,
+                _ => 3,
+            };
+            reasons[i] += 1;
+        }
+        Report {
+            config: self.cfg.clone(),
+            wall_seconds_x1000: self.started.elapsed().as_millis() as u64,
+            virtual_ms: self.elapsed_ms,
+            submitted: self.submitted,
+            committed_requests: self.committed_requests,
+            mempool_left: self.sim.replicas.iter().map(|r| r.mempool_len()).collect(),
+            committed_batches: self
+                .sim
+                .replicas
+                .iter()
+                .map(|r| r.committed_seq())
+                .collect(),
+            epochs: self.sim.replicas.iter().map(|r| r.epoch).collect(),
+            state_transfers: self.sim.replicas.iter().map(|r| r.state_transfers).sum(),
+            reverts: self.sim.replicas.iter().map(|r| r.reverts).sum(),
+            messages_delivered: self.sim.delivered,
+            messages_dropped: self.sim.dropped,
+            firewall: self.firewall,
+            nonce_rejects: self.nonce_rejects,
+            outcomes: self.outcomes.clone(),
+            windows: self.windows.len() as u64,
+            windows_by_reason: WindowReasons {
+                count: reasons[0],
+                time: reasons[1],
+                forced_age: reasons[2],
+            },
+            windows_accepted: self
+                .windows
+                .iter()
+                .filter(|w| w.accepted_ns.is_some())
+                .count() as u64,
+            receipts_locally_final: local,
+            receipts_globally_final: global,
+            sim_commit_latency_us: [p50 / 1_000, p99 / 1_000, max / 1_000],
+            rss_bytes: self.rss_samples.clone(),
+            final_state_root: hex(&self.follower.state_root()),
+            violations: self.violations,
+        }
+    }
+
+    /// Console telemetry view. Never carries `[TS]` values: breaker ceiling, thresholds and
+    /// margins stay out; the control API also runs `ff_control::redact` over it.
+    pub fn snapshot(&self) -> Value {
+        let r0 = &self.sim.replicas[0];
+        let n = self.sim.replicas.len();
+        let healthy = n - self.sim.partitioned.len();
+        let now = self.sim.now;
+        let w = &self.cfg.window;
+        let open_age = self.open_since.map_or(0, |t| now.saturating_sub(t));
+        let fw = &self.firewall;
+        let qppm = (fw.quarantine * 1_000_000)
+            .checked_div(fw.inspected)
+            .unwrap_or(0);
+        let (mut local, mut global) = (0u64, 0u64);
+        for r in r0.receipts.iter().rev().take(5_000) {
+            match r.finality {
+                Finality::LocallyFinal => local += 1,
+                Finality::GloballyFinal => global += 1,
+            }
+        }
+        let recent: Vec<Value> = r0
+            .receipts
+            .iter()
+            .rev()
+            .take(12)
+            .map(|r| {
+                json!({
+                    "receipt_id": hex(&r.receipt_id[..8]),
+                    "account": r.account,
+                    "batch_seq": r.batch_seq,
+                    "status": format!("{:?}", r.status),
+                    "fills": r.fills.len(),
+                    "finality": match r.finality { Finality::LocallyFinal => "LOCALLY_FINAL", Finality::GloballyFinal => "GLOBALLY_FINAL" },
+                    "qc_hash": hex(&r.qc_hash[..8]),
+                    "l1_tx": r.global.map(|g| hex(&g.l1_tx_hash[..8])),
+                })
+            })
+            .collect();
+        let windows: Vec<Value> = self
+            .windows
+            .iter()
+            .rev()
+            .take(10)
+            .map(|w| {
+                json!({
+                    "window_id": w.window_id,
+                    "state": if w.accepted_ns.is_some() { "GLOBALLY_FINAL" } else { "SUBMITTED" },
+                    "transitions": w.transitions,
+                    "batches": [w.first_batch_seq, w.last_batch_seq],
+                    "age_ms": (w.closed_ns - w.opened_ns) / MS,
+                    "close_reason": w.reason,
+                    "pi_hash": w.pi_hash,
+                    "exit_root": w.exit_root,
+                    "cert": format!("{}/4", w.cert_signers),
+                    "l1_tx": w.l1_tx,
+                })
+            })
+            .collect();
+        json!({
+            "as_of_ms": self.elapsed_ms,
+            "environment": "dev (private local simulation, chain id 31337)",
+            "neighborhood": {
+                "n": n, "f": 1,
+                "replicas_healthy": healthy,
+                "partitioned": self.sim.partitioned.iter().collect::<Vec<_>>(),
+                "epoch": r0.epoch,
+                "committed_batch": r0.committed_seq(),
+                "mempool": r0.mempool_len(),
+                "state_transfers": self.sim.replicas.iter().map(|r| r.state_transfers).sum::<u64>(),
+                "messages_dropped": self.sim.dropped,
+                "nonce_rejects": self.nonce_rejects,
+                "commit_latency_label": "simulated network (20–100 µs one-way), not a hardware measurement",
+            },
+            "firewall": {
+                "inspected": fw.inspected,
+                "forward": fw.forward,
+                "fallback": fw.fallback,
+                "delay": fw.delay,
+                "quarantine": fw.quarantine,
+                "quarantine_fraction_ppm": qppm,
+                "breaker": if self.sup.breaker_open.load(Ordering::Acquire) { "OPEN" } else { "CLOSED" },
+                "breaker_trips": fw.breaker_trips,
+                "model_version": 3,
+                "classifier_rtt": null,
+                "ece": null,
+                "recent_quarantine": self.recent_quarantine.iter().rev().take(15).collect::<Vec<_>>(),
+            },
+            "settlement": {
+                "params": {
+                    "n_max": w.n_max,
+                    "t_max_ms": w.t_max_ns / MS,
+                    "a_max_ms": w.a_max_ns / MS,
+                    "t_force_ms": w.t_force_ns / MS,
+                    "backlog_bound": w.backlog_bound,
+                },
+                "open_window": {
+                    "transitions": self.open_transitions,
+                    "age_ms": open_age / MS,
+                },
+                "backlog": self.pending_accept.len(),
+                "oldest_withdrawal_age_ms": null,
+                "forced_queue_depth": 0,
+                "exit_mode": false,
+                "proof_mode": "commitment-only (circuit, folding and compression wait on A9)",
+                "windows": windows,
+            },
+            "receipts": {
+                "recent_locally_final": local,
+                "recent_globally_final": global,
+                "recent": recent,
+            },
+            "violations": self.violations,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowReasons {
+    pub count: u64,
+    pub time: u64,
+    pub forced_age: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub config: SoakConfig,
+    /// Wall-clock milliseconds for the whole run on this machine.
+    pub wall_seconds_x1000: u64,
+    pub virtual_ms: u64,
+    pub submitted: u64,
+    pub committed_requests: u64,
+    pub mempool_left: Vec<usize>,
+    pub committed_batches: Vec<u64>,
+    pub epochs: Vec<u64>,
+    pub state_transfers: u64,
+    pub reverts: u64,
+    pub messages_delivered: u64,
+    pub messages_dropped: u64,
+    pub firewall: FirewallCounters,
+    /// Committed requests rejected for a stale nonce (each triggers a client resync).
+    pub nonce_rejects: u64,
+    /// Committed outcomes by sequencer verdict and engine result.
+    pub outcomes: std::collections::BTreeMap<String, u64>,
+    pub windows: u64,
+    pub windows_by_reason: WindowReasons,
+    pub windows_accepted: u64,
+    pub receipts_locally_final: u64,
+    pub receipts_globally_final: u64,
+    /// p50, p99, max in µs of simulated network time.
+    pub sim_commit_latency_us: [u64; 3],
+    /// (virtual ms, resident bytes) samples.
+    pub rss_bytes: Vec<(u64, u64)>,
+    pub final_state_root: String,
+    pub violations: Violations,
+}
+
+/// Resident set size from /proc (Linux only).
+pub fn rss_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096)
+}
+
+pub fn close_reason_name(r: CloseReason) -> &'static str {
+    match r {
+        CloseReason::Count => "Count",
+        CloseReason::Time => "Time",
+        CloseReason::ForcedAge => "ForcedAge",
+    }
+}
