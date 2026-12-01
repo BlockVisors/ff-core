@@ -1,0 +1,24 @@
+[package]
+name = "ff-crucible-portal"
+description = "Crucible portal API: submission, developer sandbox on public segments, credential views (Arch §6.7, A.2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-attestor = { workspace = true }
+ff-crucible-harness = { workspace = true }
+ff-crucible-score = { workspace = true }
+ff-sealed-config = { workspace = true }
+ff-wasm-runtime = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+sha2 = { workspace = true }
+wat = "1"

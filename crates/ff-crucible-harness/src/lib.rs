@@ -8,13 +8,14 @@
 pub mod corpus;
 pub mod payload;
 pub mod reference;
+pub mod strategy_corpus;
 
 use corpus::{Corpus, CorpusRecord};
 use ff_crucible_score::{ece_ppm, lec, oim, Prediction, ScoringParams};
 use ff_types::ScoreQ;
 use ff_wasm_runtime::{
-    admit, engine, host_interface_id, module_hash, CostModel, Invocation, RunResult, RuntimeError,
-    Status,
+    admit_with, engine, module_hash, CostModel, HostInterface, Invocation, RunResult, RuntimeError,
+    Status, ORDER_LEN,
 };
 use payload::{AttestationPayload, ExecutionTier};
 
@@ -70,8 +71,17 @@ fn invocations(records: &[CorpusRecord]) -> Vec<Invocation<'_>> {
 
 /// Runs once in a brand-new engine (no shared compiled code or caches between the two runs).
 pub fn run_fresh(wasm: &[u8], corpus: &Corpus, cost: CostModel) -> Result<RunResult, RuntimeError> {
+    run_fresh_with(wasm, corpus, cost, HostInterface::CrucibleV1)
+}
+
+pub fn run_fresh_with(
+    wasm: &[u8],
+    corpus: &Corpus,
+    cost: CostModel,
+    iface: HostInterface,
+) -> Result<RunResult, RuntimeError> {
     let e = engine()?;
-    admit(&e, wasm, cost)?.run(&corpus.seed, &invocations(&corpus.records))
+    admit_with(&e, wasm, cost, iface)?.run(&corpus.seed, &invocations(&corpus.records))
 }
 
 /// Nearest-rank p99 (integer, deterministic).
@@ -82,6 +92,29 @@ pub fn p99(mut xs: Vec<u64>) -> u64 {
     xs.sort_unstable();
     let rank = (xs.len() * 99).div_ceil(100);
     xs[rank.max(1) - 1]
+}
+
+/// Strategy-interface expectations carried in the corpus label.
+pub mod strategy_label {
+    /// The module must emit no order (halted market, malformed context, adversarial flow).
+    pub const NO_ORDERS: u8 = 0;
+    /// The module must emit at least one order.
+    pub const SOME_ORDERS: u8 = 1;
+    /// Either is acceptable; only schema and traps are checked.
+    pub const ANY: u8 = 2;
+}
+
+/// Strategy output: a whole number of orders. Returns the pass/fail of the label expectation.
+fn strategy_check(out: &[u8], label: u8) -> Option<bool> {
+    if !out.len().is_multiple_of(ORDER_LEN) {
+        return None;
+    }
+    let n = out.len() / ORDER_LEN;
+    Some(match label {
+        strategy_label::NO_ORDERS => n == 0,
+        strategy_label::SOME_ORDERS => n > 0,
+        _ => true,
+    })
 }
 
 /// Decodes `[label u8, conf_q16 u16 BE]` (prob outputs) or `[label u8]`.
@@ -100,8 +133,25 @@ pub fn evaluate(
     base: Baseline,
     cost: CostModel,
 ) -> Result<Evaluation, RuntimeError> {
-    let a = run_fresh(sub.wasm, corpus, cost)?;
-    let b = run_fresh(sub.wasm, corpus, cost)?;
+    evaluate_with(sub, corpus, params, base, cost, HostInterface::CrucibleV1)
+}
+
+/// [`evaluate`] for a given host interface. Strategy modules are checked against the
+/// [`strategy_label`] expectations and never carry probabilistic outputs.
+pub fn evaluate_with(
+    sub: Submission<'_>,
+    corpus: &Corpus,
+    params: &ScoringParams,
+    base: Baseline,
+    cost: CostModel,
+    iface: HostInterface,
+) -> Result<Evaluation, RuntimeError> {
+    let sub = Submission {
+        has_prob_outputs: sub.has_prob_outputs && iface == HostInterface::CrucibleV1,
+        ..sub
+    };
+    let a = run_fresh_with(sub.wasm, corpus, cost, iface)?;
+    let b = run_fresh_with(sub.wasm, corpus, cost, iface)?;
     let mut critical = Vec::new();
     if a != b {
         critical.push(CriticalReason::DoubleRunDivergence);
@@ -115,6 +165,17 @@ pub fn evaluate(
                 record_id: r.id,
                 status: o.status as u8,
             });
+            continue;
+        }
+        if iface == HostInterface::StrategyV1 {
+            match strategy_check(&o.output, r.label) {
+                None => {
+                    if r.critical {
+                        critical.push(CriticalReason::SchemaViolation { record_id: r.id });
+                    }
+                }
+                Some(ok) => n_pass += ok as u32,
+            }
             continue;
         }
         match decode_output(&o.output, sub.has_prob_outputs) {
@@ -155,7 +216,7 @@ pub fn evaluate(
     let payload = AttestationPayload {
         module_hash: module_hash(sub.wasm),
         cost_model_id: cost.id(),
-        host_interface_id: host_interface_id(),
+        host_interface_id: iface.id(),
         corpus_version: corpus.version,
         corpus_root: corpus.root(),
         integrity_q: o.to_payload_hundredths(),

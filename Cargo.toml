@@ -27,6 +27,12 @@ ff-ingress = { path = "crates/ff-ingress" }
 ff-hardgate = { path = "crates/ff-hardgate" }
 ff-replica = { path = "crates/ff-replica" }
 ff-judgment-api = { path = "crates/ff-judgment-api" }
+ff-crucible-harness = { path = "crates/ff-crucible-harness" }
+ff-attestor = { path = "crates/ff-attestor" }
+ff-strategy = { path = "crates/ff-strategy" }
+ff-crucible-portal = { path = "crates/ff-crucible-portal" }
+ff-p3-gates = { path = "crates/ff-p3-gates" }
+sha3 = "0.10"
 arc-swap = "1"
 ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
