@@ -4,7 +4,7 @@
  * min ‖ max) (sorted pair); nullifier = keccak("ff-exit-nullifier/v1" ‖ account ‖ token ‖
  * domain(4) ‖ exitEpoch(8)). The contract recomputes the nullifier on-chain.
  */
-import { be, compare, concat, type Bytes } from "./bytes.ts";
+import { be, compare, concat, fromHex, type Bytes } from "./bytes.ts";
 import { keccak, type Address } from "./eth.ts";
 
 export interface ExitEntry {
@@ -96,4 +96,66 @@ export function buildClaim(tree: ExitTree, account: Address, token: Address, dom
   const exitRoot = tree.root();
   if (!verifyExitProof(exitRoot, exitLeaf(entry), proof)) throw new Error("proof mismatch");
   return { entry, proof, exitRoot, exitEpoch, nullifier: exitNullifier(account, token, domain, exitEpoch) };
+}
+
+/** One account's exit path as served by a node (`GET /api/v1/exit/path`, DA mode 1). */
+export interface ExitPath {
+  windowId: bigint;
+  lastBatchSeq: bigint;
+  piHash: Bytes;
+  l1Tx: Bytes;
+  exitRoot: Bytes;
+  entry: ExitEntry;
+  leaf: Bytes;
+  proof: Bytes[];
+}
+
+/** Parse the node's JSON. Throws on malformed input; does not verify (see `verifyExitPath`). */
+export function parseExitPath(json: any): ExitPath {
+  const h = (x: unknown, len: number, what: string): Bytes => {
+    if (typeof x !== "string") throw new Error(`${what}: expected hex string`);
+    const b = fromHex(x);
+    if (b.length !== len) throw new Error(`${what}: expected ${len} bytes`);
+    return b;
+  };
+  if (json?.finality !== "GLOBALLY_FINAL") throw new Error("path is not from a GLOBALLY_FINAL window");
+  const e = json.entry ?? {};
+  return {
+    windowId: BigInt(json.window_id),
+    lastBatchSeq: BigInt(json.last_batch_seq),
+    piHash: h(json.pi_hash, 32, "pi_hash"),
+    l1Tx: h(json.l1_tx, 32, "l1_tx"),
+    exitRoot: h(json.exit_root, 32, "exit_root"),
+    entry: {
+      account: h(e.account, 20, "entry.account"),
+      token: h(e.token, 20, "entry.token"),
+      domain: Number(e.domain),
+      available: BigInt(e.available),
+      locked: BigInt(e.locked),
+    },
+    leaf: h(json.leaf, 32, "leaf"),
+    proof: (json.proof as unknown[]).map((x, i) => h(x, 32, `proof[${i}]`)),
+  };
+}
+
+/**
+ * Check a served path locally: the leaf is this entry's leaf and the proof reaches the exit
+ * root. The caller must still check that `exitRoot` is the root accepted on L1 for `windowId`
+ * (the contract does this at claim time) before relying on it.
+ */
+export function verifyExitPath(p: ExitPath): boolean {
+  return compare(exitLeaf(p.entry), p.leaf) === 0 && verifyExitProof(p.exitRoot, p.leaf, p.proof);
+}
+
+/** Turn a verified, cached path into an Exit Mode claim for `SettlementVerifier.exitWithdraw`. */
+export function claimFromPath(p: ExitPath, exitEpoch: bigint): ExitClaim {
+  if (!verifyExitPath(p)) throw new Error("proof mismatch");
+  const { account, token, domain } = p.entry;
+  return {
+    entry: p.entry,
+    proof: p.proof,
+    exitRoot: p.exitRoot,
+    exitEpoch,
+    nullifier: exitNullifier(account, token, domain, exitEpoch),
+  };
 }

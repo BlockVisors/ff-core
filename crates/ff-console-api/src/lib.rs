@@ -4,6 +4,8 @@
 //!   server-batched SSE stream;
 //! * control-plane reads and writes (`ff-control`): tenants, API keys, config proposals,
 //!   approvals and the verified audit chain;
+//! * DA mode 1 exit paths: one account's Merkle path from the latest GLOBALLY_FINAL window,
+//!   for the client to cache and use in Exit Mode (`/api/v1/exit/*`);
 //! * Crucible credential passports from the credential the Rust attestor network signed
 //!   (`contracts/test/golden/issuance.json`).
 //!
@@ -24,6 +26,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use ff_control::audit::AuditLog;
 use ff_control::governance::{ProposalKind, QuarantineDisposition, ThresholdProfile};
 use ff_control::{Control, ControlError, Role, User};
+use ff_settle::eth::hex;
+use ff_settle::exit_archive::{ExitArchive, PathError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -45,6 +49,8 @@ pub struct AppState {
     pub control: Mutex<Control>,
     /// Committed batches before the current soak run (the dev soak restarts periodically).
     pub batch_offset: Mutex<u64>,
+    /// Exit trees of recently accepted windows (DA mode 1).
+    pub exits: RwLock<ExitArchive>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -141,6 +147,7 @@ pub fn new_state() -> Shared {
         snapshot: RwLock::new(json!({"status": "starting"})),
         control: Mutex::new(dev_control()),
         batch_offset: Mutex::new(8),
+        exits: RwLock::new(ExitArchive::new(4)),
     })
 }
 
@@ -157,9 +164,11 @@ pub fn spawn_soak(state: Shared, restart_after_ms: u64) {
                 ..Default::default()
             });
             let mut last_batch = 0;
+            let mut published_exit = None;
             while !s.done() {
                 s.step();
                 if s.elapsed_ms % 100 == 0 {
+                    publish_exit(&state, &s, &mut published_exit);
                     let snap = s.snapshot();
                     let committed = snap["neighborhood"]["committed_batch"]
                         .as_u64()
@@ -178,6 +187,18 @@ pub fn spawn_soak(state: Shared, restart_after_ms: u64) {
             seed += 1;
         }
     });
+}
+
+/// Hand the soak's newest accepted exit tree to the API (when it changed).
+pub fn publish_exit(state: &AppState, s: &ff_soak::Soak, published: &mut Option<[u8; 32]>) {
+    if let Some(w) = s.exits.latest_accepted() {
+        if *published != Some(w.pi_hash) {
+            let mut ar = state.exits.write().expect("lock");
+            ar.closed(w.window_id, w.last_batch_seq, w.pi_hash, w.tree.clone());
+            ar.accepted(w.window_id, w.l1_tx.expect("accepted"));
+            *published = Some(w.pi_hash);
+        }
+    }
 }
 
 fn redacted(mut v: Value) -> Json<Value> {
@@ -432,6 +453,85 @@ async fn audit(State(s): State<Shared>, Query(q): Query<AuditQuery>) -> Json<Val
     }))
 }
 
+#[derive(Deserialize)]
+pub struct ExitPathQuery {
+    pub account: String,
+    pub token: String,
+    pub domain: Option<u32>,
+    pub window_id: Option<u64>,
+}
+
+fn parse_address(field: &str, s: &str) -> Result<[u8; 20], ApiError> {
+    let bad = || {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{field}: expected 0x + 40 hex digits"),
+        )
+    };
+    let h = s.strip_prefix("0x").ok_or_else(bad)?;
+    if h.len() != 40 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 20];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+/// Latest GLOBALLY_FINAL window this node serves exit paths from.
+async fn exit_latest(State(s): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let ar = s.exits.read().expect("lock");
+    let w = ar
+        .latest_accepted()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "NoAcceptedWindow".into()))?;
+    Ok(redacted(json!({
+        "window_id": w.window_id,
+        "last_batch_seq": w.last_batch_seq,
+        "pi_hash": hex(&w.pi_hash),
+        "l1_tx": w.l1_tx.map(|t| hex(&t)),
+        "exit_root": hex(&w.tree.root()),
+        "finality": "GLOBALLY_FINAL",
+    })))
+}
+
+/// DA mode 1: one account's exit path. Dev API: no per-account authentication yet (pilot:
+/// only the authenticated account owner may fetch its own path).
+async fn exit_path(
+    State(s): State<Shared>,
+    Query(q): Query<ExitPathQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let account = parse_address("account", &q.account)?;
+    let token = parse_address("token", &q.token)?;
+    let ar = s.exits.read().expect("lock");
+    let p = ar
+        .path(&account, &token, q.domain.unwrap_or(1), q.window_id)
+        .map_err(|e| {
+            let code = match e {
+                PathError::WindowNotAccepted => StatusCode::CONFLICT,
+                PathError::NoAcceptedWindow | PathError::NotInTree => StatusCode::NOT_FOUND,
+            };
+            ApiError(code, format!("{e:?}"))
+        })?;
+    Ok(redacted(json!({
+        "window_id": p.window_id,
+        "last_batch_seq": p.last_batch_seq,
+        "pi_hash": hex(&p.pi_hash),
+        "l1_tx": hex(&p.l1_tx),
+        "exit_root": hex(&p.exit_root),
+        "finality": "GLOBALLY_FINAL",
+        "entry": {
+            "account": hex(&p.entry.account),
+            "token": hex(&p.entry.token),
+            "domain": p.entry.domain,
+            "available": p.entry.available.to_string(),
+            "locked": p.entry.locked.to_string(),
+        },
+        "leaf": hex(&p.leaf),
+        "proof": p.proof.iter().map(|x| hex(x)).collect::<Vec<_>>(),
+    })))
+}
+
 /// Credential passport (App. A.2) from the attestor network's signed credential.
 async fn credentials() -> Json<Value> {
     let g = issuance();
@@ -476,5 +576,7 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/proposals/{id}/reject", post(reject))
         .route("/api/v1/audit", get(audit))
         .route("/api/v1/crucible/credentials", get(credentials))
+        .route("/api/v1/exit/latest", get(exit_latest))
+        .route("/api/v1/exit/path", get(exit_path))
         .with_state(state)
 }

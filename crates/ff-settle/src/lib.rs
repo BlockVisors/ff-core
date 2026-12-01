@@ -14,6 +14,7 @@
 
 pub mod chains;
 pub mod eth;
+pub mod exit_archive;
 pub mod exit_tree;
 pub mod pi;
 pub mod stitch;

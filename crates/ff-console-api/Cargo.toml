@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 ff-control = { workspace = true }
 ff-soak = { workspace = true }
+ff-settle = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -111,3 +111,87 @@ async fn credential_passport_and_redacted_snapshot() {
     assert_eq!(v["neighborhood"]["n"], 4);
     assert!(v["settlement"]["windows"].as_array().is_some());
 }
+
+/// S6 / DA mode 1: the node serves one account's exit path from the latest accepted window,
+/// and the path verifies against the window's exit root. The response is also the fixture the
+/// TypeScript SDK test replays (`sdk/golden/exit-path.json`; `FF_WRITE_GOLDEN=1` rewrites it).
+#[tokio::test]
+async fn exit_path_from_latest_accepted_window() {
+    let s = new_state();
+    let (st, _) = call(&s, "GET", "/api/v1/exit/latest", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "nothing accepted yet");
+
+    let mut soak = ff_soak::Soak::new(ff_soak::SoakConfig {
+        load_ms: 3_000,
+        drain_ms: 500,
+        l1_delay_ms: 200,
+        ..Default::default()
+    });
+    let mut published = None;
+    while !soak.done() {
+        soak.step();
+        ff_console_api::publish_exit(&s, &soak, &mut published);
+    }
+    let (st, latest) = call(&s, "GET", "/api/v1/exit/latest", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(latest["finality"], "GLOBALLY_FINAL");
+
+    let account = ff_settle::eth::hex(&ff_soak::Soak::account(3));
+    let token = ff_settle::eth::hex(&ff_soak::Soak::token(1));
+    let uri = format!("/api/v1/exit/path?account={account}&token={token}&domain=1");
+    let (st, p) = call(&s, "GET", &uri, None).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["window_id"], latest["window_id"]);
+    assert_eq!(p["exit_root"], latest["exit_root"]);
+    assert_eq!(p["entry"]["account"], account.as_str());
+
+    // Independent check with the settlement crate's verifier.
+    let unhex = |v: &Value| -> [u8; 32] {
+        let h = v.as_str().unwrap().trim_start_matches("0x");
+        let mut o = [0u8; 32];
+        for (i, b) in o.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+        }
+        o
+    };
+    let proof: Vec<[u8; 32]> = p["proof"].as_array().unwrap().iter().map(unhex).collect();
+    assert!(ff_settle::exit_tree::verify(
+        &unhex(&p["exit_root"]),
+        unhex(&p["leaf"]),
+        &proof
+    ));
+
+    // Errors: unknown account, malformed address.
+    let other = format!("0x{}", "ab".repeat(20));
+    let (st, _) = call(
+        &s,
+        "GET",
+        &format!("/api/v1/exit/path?account={other}&token={token}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, e) = call(
+        &s,
+        "GET",
+        &format!("/api/v1/exit/path?account=0x12&token={token}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(e["error"].as_str().unwrap().starts_with("account"));
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../sdk/golden/exit-path.json"
+    );
+    let pretty = serde_json::to_string_pretty(&p).unwrap() + "\n";
+    if std::env::var_os("FF_WRITE_GOLDEN").is_some() {
+        std::fs::write(path, &pretty).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        pretty,
+        "golden exit path drifted (rerun with FF_WRITE_GOLDEN=1 if intended)"
+    );
+}

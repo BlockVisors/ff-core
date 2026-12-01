@@ -1,4 +1,7 @@
 /** Typed client for the dev console API (`ff-console-api`, 127.0.0.1 only). */
+import { toHex } from "./bytes.ts";
+import type { Address } from "./eth.ts";
+import { parseExitPath, verifyExitPath, type ExitPath } from "./exit.ts";
 
 export interface ApiError {
   error: string;
@@ -45,6 +48,21 @@ export class ConsoleApi {
   }
   approve(actor: string, id: number) {
     return this.req<{ id: number; status: string }>("POST", `/api/v1/proposals/${id}/approve`, { actor });
+  }
+  /** Latest GLOBALLY_FINAL window the node serves exit paths from. */
+  exitLatest<T = unknown>() {
+    return this.req<T>("GET", "/api/v1/exit/latest");
+  }
+  /**
+   * DA mode 1: fetch, parse and locally verify this account's exit path. Cache the result: it
+   * is what the client claims with if the operators stop serving.
+   */
+  async exitPath(account: Address, token: Address, domain = 1, windowId?: bigint): Promise<ExitPath> {
+    const q = new URLSearchParams({ account: toHex(account), token: toHex(token), domain: String(domain) });
+    if (windowId !== undefined) q.set("window_id", windowId.toString());
+    const p = parseExitPath(await this.req<unknown>("GET", `/api/v1/exit/path?${q}`));
+    if (!verifyExitPath(p)) throw new Error("node served an exit path that does not verify");
+    return p;
   }
   reject(actor: string, id: number) {
     return this.req<{ id: number; status: string }>("POST", `/api/v1/proposals/${id}/reject`, { actor });

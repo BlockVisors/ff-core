@@ -240,6 +240,10 @@ impl Engine {
     pub fn nonce(&self, a: u32) -> u64 {
         self.accounts[a as usize].nonce
     }
+    /// `None` for an account handle outside the book.
+    pub fn try_nonce(&self, a: u32) -> Option<u64> {
+        self.accounts.get(a as usize).map(|x| x.nonce)
+    }
     pub fn open_orders(&self, a: u32) -> u32 {
         self.accounts[a as usize].open_orders
     }
@@ -256,6 +260,28 @@ impl Engine {
             .iter()
             .map(|a| a.bal[asset as usize].0 as u128 + a.bal[asset as usize].1 as u128)
             .sum()
+    }
+
+    /// Checkpoint image: the committed book without the journal ring. `None` while speculative
+    /// records are outstanding (checkpoints are only taken at commit boundaries).
+    pub fn checkpoint_image(&self) -> Option<Engine> {
+        let journal = self.journal.detached()?;
+        Some(Engine {
+            markets: self.markets.clone(),
+            accounts: self.accounts.clone(),
+            slab: self.slab.clone(),
+            free_head: self.free_head,
+            ids: self.ids.clone(),
+            journal,
+            fee_account: self.fee_account,
+        })
+    }
+
+    /// Restores a runnable engine from a checkpoint image, with a fresh ring of `journal_cap`.
+    pub fn from_image(image: &Engine, journal_cap: usize) -> Engine {
+        let mut e = image.clone();
+        e.journal = image.journal.reattached(journal_cap);
+        e
     }
 
     /// Canonical state root (for checkpoints and divergence checks). Iterates arrays in index order.
