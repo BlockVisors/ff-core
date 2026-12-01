@@ -647,6 +647,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ff-settle"
+version = "0.1.0"
+dependencies = [
+ "ff-accum",
+ "k256",
+ "serde_json",
+ "sha2",
+ "sha3",
+]
+
+[[package]]
 name = "ff-strategy"
 version = "0.1.0"
 dependencies = [

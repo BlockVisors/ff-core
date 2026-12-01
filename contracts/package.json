@@ -10,6 +10,7 @@
   "devDependencies": {
     "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",
     "@nomicfoundation/hardhat-ethers": "^3",
+    "@openzeppelin/contracts": "^5.6.1",
     "chai": "^4",
     "ethers": "^6",
     "hardhat": "^2.30.0",

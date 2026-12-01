@@ -1,0 +1,30 @@
+{
+  "boundary_vectors_ms": 549,
+  "host_cores": 4,
+  "rows": [
+    {
+      "ms": 410,
+      "speedup_permille": 1000,
+      "workers": 1
+    },
+    {
+      "ms": 293,
+      "speedup_permille": 1399,
+      "workers": 2
+    },
+    {
+      "ms": 157,
+      "speedup_permille": 2611,
+      "workers": 4
+    },
+    {
+      "ms": 161,
+      "speedup_permille": 2546,
+      "workers": 8
+    }
+  ],
+  "segment": 500,
+  "segments": 80,
+  "transitions": 40000,
+  "what": "native segment replay + stitch (not a prover)"
+}
