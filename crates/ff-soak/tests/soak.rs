@@ -27,7 +27,10 @@ fn short_soak_holds_every_invariant() {
     assert!(r.committed_requests > 50_000);
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
     // had in flight behind it. The client model resyncs; the share stays bounded.
-    assert!(r.nonce_rejects * 4 < r.committed_requests, "stale-nonce share bounded");
+    assert!(
+        r.nonce_rejects * 4 < r.committed_requests,
+        "stale-nonce share bounded"
+    );
     assert!(r.windows >= 4 && r.windows_accepted >= 3);
     assert!(r.receipts_globally_final > 0);
     assert!(r.receipts_globally_final < r.receipts_globally_final + r.receipts_locally_final);
