@@ -61,7 +61,7 @@ runtime refactor (same `state_digest` for the 20,000-record reference run).
 
 | # | Topic | What I did | Needs |
 | :-- | :--- | :--- | :--- |
-| R1 | **Registry on a public testnet** | Not deployed. Contract bytecode and calldata on Base Sepolia are public, and the source is Family 6 material. Tests run on a local Hardhat chain. | dg: deploy only after the Family 6 filing receipts exist (recommended), or name a date. Also needs a deployer key and the governance timelock/multisig addresses. |
+| R1 | **Registry on a public testnet** | Not deployed. Contract bytecode and calldata on Base Sepolia are public, and the source is Family 6 material. Tests run on a local Hardhat chain. | **Decided by dg (2026-12-01):** hold the public testnet deploy until the Family 6 filing receipts exist. The deploy then needs a deployer key and the governance timelock/multisig addresses. |
 | R2 | **Segment tree hashing** | Corpus segments sit under a sorted-pair SHA-256 tree (position-free proofs, which `revealCorpus(version, leaves, proofs)` needs). Unsegmented Phase 0 corpora keep their original flat root. | Cryptographer (A9) may change the hash; the Rust and Solidity sides change together. |
 | R3 | **Metering overhead** | Accepted fuel metering as the only budget (wall-clock or epoch interruption is not deterministic). | A `perf`-rig measurement on A13 hardware. |
 | R4 | **Strategy ABI** | Context arrives as the invocation input in a fixed encoding. Order intents are 32 bytes, little-endian. `read_param` exposes governance-set public params only. Family 3 output is not readable, because it stays in shadow mode. | Review with whoever writes the first production strategy. |
