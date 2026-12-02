@@ -103,6 +103,32 @@ pub fn ece_ppm(preds: &[Prediction], p: &ScoringParams) -> u32 {
     ece.min(PPM) as u32
 }
 
+/// Equal-count-bin ECE in ppm (rounded up) without the small-sample bound. Used for monitoring
+/// (warm-path calibration drift), where no Crucible parameters apply.
+pub fn ece_ppm_bins(preds: &[Prediction], bins: u32) -> u32 {
+    let n = preds.len() as u128;
+    if n == 0 {
+        return PPM as u32;
+    }
+    let mut idx: Vec<usize> = (0..preds.len()).collect();
+    idx.sort_by_key(|&i| (preds[i].conf_q16, i));
+    let m = (bins.max(1) as u128).min(n);
+    let (base, extra) = (n / m, n % m);
+    let mut num: u128 = 0;
+    let mut cursor = 0usize;
+    for b in 0..m {
+        let size = (base + u128::from(b < extra)) as usize;
+        let (mut correct, mut conf) = (0u128, 0u128);
+        for &i in &idx[cursor..cursor + size] {
+            correct += preds[i].correct as u128;
+            conf += preds[i].conf_q16.min(1 << 16) as u128;
+        }
+        num += (correct << 16).abs_diff(conf);
+        cursor += size;
+    }
+    ((num * PPM).div_ceil(n << 16)).min(PPM) as u32
+}
+
 /// Integer square root (floor).
 pub fn isqrt(x: u64) -> u64 {
     if x < 2 {

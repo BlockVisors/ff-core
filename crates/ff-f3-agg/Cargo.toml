@@ -1,0 +1,15 @@
+[package]
+name = "ff-f3-agg"
+description = "Family 3 aggregation service (shadow mode): report verification, k_min floor, fixed-point trimmed mean, asymmetric smoothing (Arch §6.11; Batch 2, gated)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-f3-terminal = { path = "../ff-f3-terminal" }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

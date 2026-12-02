@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = []
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +25,9 @@ ff-seq = { path = "crates/ff-seq" }
 ff-book = { path = "crates/ff-book" }
 ff-ingress = { path = "crates/ff-ingress" }
 ff-hardgate = { path = "crates/ff-hardgate" }
+ff-replica = { path = "crates/ff-replica" }
+ff-judgment-api = { path = "crates/ff-judgment-api" }
+arc-swap = "1"
 ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

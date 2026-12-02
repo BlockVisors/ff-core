@@ -53,8 +53,13 @@ pub const APPENDIX_MIRROR: &[(&str, &str)] = &[
 /// Crate-graph rules: (crate prefix that must NOT be depended on, crates allowed to depend on it).
 /// I1: deterministic crates never depend on judgment crates. D14/OD-6: nothing depends on economics.
 /// I2: the hard-limit gate and limiter are depended on by nothing that also pulls judgment code.
+/// I2 (Family 3): the limiter shares no code with aggregation or modulation; nothing in the
+/// platform consumes Family 3 output while it is in shadow mode.
 pub const FORBIDDEN_DEPS: &[(&str, &[&str])] = &[
-    ("ff-judgment", &[]),
+    ("ff-judgment", &["ff-judgment"]),
     ("ff-economics", &[]),
     ("ff-hardgate", &[]),
+    ("ff-f3-agg", &[]),
+    ("ff-f3-limiter", &[]),
+    ("ff-f3-terminal", &["ff-f3-agg"]),
 ];
