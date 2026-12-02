@@ -8,7 +8,10 @@ const config: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   async rewrites() {
-    return [{ source: "/api/v1/:path*", destination: `${api}/api/v1/:path*` }];
+    const routes = [{ source: "/api/v1/:path*", destination: `${api}/api/v1/:path*` }];
+    // Dev only: the API's synthetic identity provider. The pilot build signs in with the real one.
+    if (process.env.NEXT_PUBLIC_FF_AUTH_MODE !== "pilot") routes.push({ source: "/dev/idp/:path*", destination: `${api}/dev/idp/:path*` });
+    return routes;
   },
   async headers() {
     return [

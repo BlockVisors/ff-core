@@ -16,6 +16,7 @@ k256 = { workspace = true }
 
 [dev-dependencies]
 ff-book = { workspace = true }
+ff-auth = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 

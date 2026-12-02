@@ -3,6 +3,8 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use ed25519_dalek::Signer;
+use ff_auth::{b64, dev};
 use ff_console_api::{app, new_state};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -14,10 +16,24 @@ async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let req = Request::builder()
+    call_as(state, None, method, uri, body).await
+}
+
+async fn call_as(
+    state: &ff_console_api::Shared,
+    token: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
         .method(method)
         .uri(uri)
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let req = req
         .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
         .unwrap();
     let res = app(state.clone()).oneshot(req).await.unwrap();
@@ -26,10 +42,248 @@ async fn call(
     (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+const ORIGIN: &str = "http://localhost:3100";
+
+/// Full dev sign-in: OIDC through the dev provider, then the user's software passkey
+/// (registered on first use, asserted afterwards). Returns the session token.
+async fn sign_in(s: &ff_console_api::Shared, user: &str) -> String {
+    let (st, start) = call(s, "POST", "/api/v1/auth/oidc/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let nonce = start["nonce"].as_str().unwrap();
+    let (_, tok) = call(
+        s,
+        "GET",
+        &format!("/dev/idp/token?user={user}&nonce={nonce}"),
+        None,
+    )
+    .await;
+    let (st, fin) = call(
+        s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok["id_token"], "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fin}");
+    let t = fin["token"].as_str().unwrap().to_string();
+    let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+    let key = dev::dev_passkey(user);
+    // Before the passkey step the session is not usable.
+    let (st, _) = call_as(s, Some(&t), "GET", "/api/v1/tenants", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    if fin["registered"] == true {
+        let (cd, ad, sig) = dev::passkey_assert(&key, "localhost", ORIGIN, &ch, 0);
+        let id = fin["credential_ids"][0].as_str().unwrap();
+        let (st, r) = call_as(
+            s,
+            Some(&t),
+            "POST",
+            "/api/v1/auth/passkey/assert",
+            Some(json!({
+            "credential_id": id, "client_data_json": b64::encode(&cd),
+            "authenticator_data": b64::encode(&ad), "signature": b64::encode(&sig)})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    } else {
+        let (cd, ad, id, spki) = dev::passkey_register(&key, "localhost", ORIGIN, &ch);
+        let (st, r) = call_as(
+            s,
+            Some(&t),
+            "POST",
+            "/api/v1/auth/passkey/register",
+            Some(json!({
+            "client_data_json": b64::encode(&cd), "authenticator_data": b64::encode(&ad),
+            "credential_id": b64::encode(&id), "public_key": b64::encode(&spki)})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+    t
+}
+
+/// Exit-path session: sign the server's challenge with the account's settlement key.
+async fn account_session(s: &ff_console_api::Shared, key: &k256::ecdsa::SigningKey) -> String {
+    let account = ff_settle::eth::hex(&ff_settle::eth::address_of(key.verifying_key()));
+    let (st, ch) = call(
+        s,
+        "GET",
+        &format!("/api/v1/exit/challenge?account={account}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch}");
+    let d = hex32(ch["digest"].as_str().unwrap());
+    let sig = ff_settle::eth::sign_recoverable(key, &ff_settle::eth::eip191(&d));
+    let (st, r) = call(
+        s,
+        "POST",
+        "/api/v1/exit/session",
+        Some(json!({
+        "account": account, "nonce": ch["nonce"], "expires_s": ch["expires_s"],
+        "signature": ff_settle::eth::hex(&sig)})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    r["token"].as_str().unwrap().to_string()
+}
+
+/// Approver's wallet: sign the proposal digest the API lists (dev software wallet key).
+async fn wallet_sig(s: &ff_console_api::Shared, t: &str, id: u64, ops_key: u8) -> String {
+    let (_, ps) = call_as(s, Some(t), "GET", "/api/v1/proposals", None).await;
+    let p = ps["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap();
+    let d = hex32(p["digest"].as_str().unwrap());
+    let sig = ff_console_api::dev_ops_key(ops_key).sign(&d).to_bytes();
+    sig.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex32(h: &str) -> [u8; 32] {
+    let h = h.trim_start_matches("0x");
+    let mut o = [0u8; 32];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+    }
+    o
+}
+
+#[tokio::test]
+async fn control_plane_needs_a_signed_in_session() {
+    let s = new_state();
+    for (m, uri) in [
+        ("GET", "/api/v1/tenants"),
+        ("GET", "/api/v1/proposals"),
+        ("GET", "/api/v1/audit"),
+        ("GET", "/api/v1/auth/me"),
+    ] {
+        let (st, _) = call(&s, m, uri, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    let (st, _) = call_as(&s, Some(&"00".repeat(32)), "GET", "/api/v1/tenants", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "unknown token");
+    // A nonce is single use; a token for another audience or a forged one is refused.
+    let (_, start) = call(&s, "POST", "/api/v1/auth/oidc/start", None).await;
+    let nonce = start["nonce"].as_str().unwrap();
+    let forged = dev::sign_jwt(
+        &p256::ecdsa::SigningKey::from_slice(&[0x2e; 32]).unwrap(),
+        dev::DEV_KID,
+        &json!({"iss": dev::DEV_ISSUER, "aud": "ff-console-dev", "sub": "ops-admin", "nonce": nonce,
+                "iat": ff_console_api::auth::now_s(), "exp": ff_console_api::auth::now_s() + 60}),
+    );
+    let (st, e) = call(
+        &s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": forged, "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{e}");
+    let (_, tok) = call(
+        &s,
+        "GET",
+        &format!("/dev/idp/token?user=ops-admin&nonce={nonce}"),
+        None,
+    )
+    .await;
+    let (st, _) = call(
+        &s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok["id_token"], "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "nonce already used");
+    // Unknown identity.
+    let (_, start) = call(&s, "POST", "/api/v1/auth/oidc/start", None).await;
+    let nonce = start["nonce"].as_str().unwrap();
+    let (_, tok) = call(
+        &s,
+        "GET",
+        &format!("/dev/idp/token?user=stranger&nonce={nonce}"),
+        None,
+    )
+    .await;
+    let (st, _) = call(
+        &s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok["id_token"], "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Sign in twice: register, then assert with the same passkey.
+    let t = sign_in(&s, "approver-1").await;
+    let (st, me) = call_as(&s, Some(&t), "GET", "/api/v1/auth/me", None).await;
+    assert_eq!(
+        (st, me["user"]["id"].as_str()),
+        (StatusCode::OK, Some("approver-1"))
+    );
+    let t2 = sign_in(&s, "approver-1").await;
+    assert_ne!(t, t2);
+    // Someone with only the OIDC step cannot add a second passkey without an enrollment code.
+    let (_, start) = call(&s, "POST", "/api/v1/auth/oidc/start", None).await;
+    let nonce = start["nonce"].as_str().unwrap();
+    let (_, tok) = call(
+        &s,
+        "GET",
+        &format!("/dev/idp/token?user=approver-1&nonce={nonce}"),
+        None,
+    )
+    .await;
+    let (_, fin) = call(
+        &s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok["id_token"], "nonce": nonce})),
+    )
+    .await;
+    let pt = fin["token"].as_str().unwrap();
+    let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+    let rogue = p256::ecdsa::SigningKey::from_slice(&[0x44; 32]).unwrap();
+    let (cd, ad, id, spki) = dev::passkey_register(&rogue, "localhost", ORIGIN, &ch);
+    let (st, _) = call_as(
+        &s,
+        Some(pt),
+        "POST",
+        "/api/v1/auth/passkey/register",
+        Some(json!({
+        "client_data_json": b64::encode(&cd), "authenticator_data": b64::encode(&ad),
+        "credential_id": b64::encode(&id), "public_key": b64::encode(&spki)})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Logout ends the session.
+    let (st, _) = call_as(&s, Some(&t), "POST", "/api/v1/auth/logout", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call_as(&s, Some(&t), "GET", "/api/v1/tenants", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // Pilot mode serves no dev identity provider.
+    let pilot = ff_console_api::new_state_with(ff_console_api::auth::AuthConfig {
+        mode: ff_console_api::auth::Mode::Pilot,
+        ..ff_console_api::auth::AuthConfig::dev()
+    });
+    let (st, _) = call(
+        &pilot,
+        "GET",
+        &format!("/dev/idp/token?user=ops-admin&nonce={nonce}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn proposal_flow_and_audit() {
     let s = new_state();
-    let (st, t) = call(&s, "GET", "/api/v1/tenants", None).await;
+    let op = sign_in(&s, "operator-a").await;
+    let a1 = sign_in(&s, "approver-1").await;
+    let a3 = sign_in(&s, "approver-3").await;
+    let (st, t) = call_as(&s, Some(&op), "GET", "/api/v1/tenants", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(t["tenants"].as_array().unwrap().len(), 2);
     assert_eq!(t["family3"]["visible"], false);
@@ -38,44 +292,75 @@ async fn proposal_flow_and_audit() {
     // Keys are trade-only.
     assert_eq!(t["tenants"][0]["keys"][0]["scopes"], json!(["Trade"]));
 
-    let (st, p) = call(
+    // The proposer is whoever is signed in; an `actor` field in the body is ignored.
+    let (st, p) = call_as(
         &s,
+        Some(&op),
         "POST",
         "/api/v1/proposals",
-        Some(json!({"actor": "operator-a", "kind": {"type": "family1_profile", "tenant": 1, "profile": "Strict"}, "activate_in_batches": 10})),
+        Some(json!({"actor": "approver-2", "kind": {"type": "family1_profile", "tenant": 1, "profile": "Strict"}, "activate_in_batches": 10})),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{p}");
     let id = p["id"].as_u64().unwrap();
+    let (_, ps) = call_as(&s, Some(&op), "GET", "/api/v1/proposals", None).await;
+    assert_eq!(ps["proposals"][0]["proposer"], "operator-a");
     let uri = format!("/api/v1/proposals/{id}/approve");
-    let (st, _) = call(&s, "POST", &uri, Some(json!({"actor": "operator-a"}))).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    let (_, a) = call(&s, "POST", &uri, Some(json!({"actor": "approver-1"}))).await;
+    let sig = wallet_sig(&s, &op, id, 0).await;
+    let (st, _) = call(&s, "POST", &uri, Some(json!({"signature": sig}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "no session");
+    let (st, _) = call_as(&s, Some(&op), "POST", &uri, Some(json!({"signature": sig}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "operators cannot approve");
+    // approver-1 holds ops key 0; a signature from another wallet is refused.
+    let wrong = wallet_sig(&s, &a1, id, 1).await;
+    let (st, e) = call_as(
+        &s,
+        Some(&a1),
+        "POST",
+        &uri,
+        Some(json!({"signature": wrong})),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("BadSignature"))
+    );
+    let (_, a) = call_as(&s, Some(&a1), "POST", &uri, Some(json!({"signature": sig}))).await;
     assert_eq!(a["status"], "Pending");
-    let (_, a) = call(&s, "POST", &uri, Some(json!({"actor": "approver-3"}))).await;
+    let sig3 = wallet_sig(&s, &a3, id, 2).await;
+    let (_, a) = call_as(
+        &s,
+        Some(&a3),
+        "POST",
+        &uri,
+        Some(json!({"signature": sig3})),
+    )
+    .await;
     assert_eq!(a["status"], "Approved");
 
-    let (st, e) = call(
+    let (st, e) = call_as(
         &s,
+        Some(&op),
         "POST",
         "/api/v1/proposals",
-        Some(json!({"actor": "operator-a", "kind": {"type": "family3_params", "tenant": 1}, "activate_in_batches": 10})),
+        Some(json!({"kind": {"type": "family3_params", "tenant": 1}, "activate_in_batches": 10})),
     )
     .await;
     assert_eq!(
         (st, e["error"].as_str()),
         (StatusCode::CONFLICT, Some("Family3ShadowMode"))
     );
-    let (st, _) = call(
+    let (st, _) = call_as(
         &s,
+        Some(&op),
         "POST",
         "/api/v1/proposals",
-        Some(json!({"actor": "operator-a", "kind": {"type": "family1_enable", "tenant": 1, "on": false}, "activate_in_batches": 2})),
+        Some(json!({"kind": {"type": "family1_enable", "tenant": 1, "on": false}, "activate_in_batches": 2})),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "activation lead enforced");
 
-    let (_, au) = call(&s, "GET", "/api/v1/audit?limit=5", None).await;
+    let (_, au) = call_as(&s, Some(&op), "GET", "/api/v1/audit?limit=5", None).await;
     assert_eq!(au["verified"], true);
     assert_eq!(au["entries"][0]["action"], "proposal.approve");
 }
@@ -158,8 +443,50 @@ async fn exit_path_from_latest_accepted_window() {
     let account = ff_settle::eth::hex(&ff_soak::Soak::account(3));
     let token = ff_settle::eth::hex(&ff_soak::Soak::token(1));
     let uri = format!("/api/v1/exit/path?account={account}&token={token}&domain=1");
-    let (st, p) = call(&s, "GET", &uri, None).await;
+    // H-2: no path without the account owner's session.
+    let (st, _) = call(&s, "GET", &uri, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let op = sign_in(&s, "operator-a").await;
+    let (st, _) = call_as(&s, Some(&op), "GET", &uri, None).await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "a console session is not an account session"
+    );
+    let key3 = ff_soak::account_key(3);
+    let t3 = account_session(&s, &key3).await;
+    let (st, p) = call_as(&s, Some(&t3), "GET", &uri, None).await;
     assert_eq!(st, StatusCode::OK, "{p}");
+    // The same session cannot read another account's path.
+    let account4 = ff_settle::eth::hex(&ff_soak::Soak::account(4));
+    let (st, _) = call_as(
+        &s,
+        Some(&t3),
+        "GET",
+        &format!("/api/v1/exit/path?account={account4}&token={token}&domain=1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // A signature by another key, or a replayed challenge, opens nothing.
+    let (_, ch) = call(
+        &s,
+        "GET",
+        &format!("/api/v1/exit/challenge?account={account}"),
+        None,
+    )
+    .await;
+    let d = hex32(ch["digest"].as_str().unwrap());
+    let other = k256::ecdsa::SigningKey::from_slice(&[0x55; 32]).unwrap();
+    let bad = ff_settle::eth::sign_recoverable(&other, &ff_settle::eth::eip191(&d));
+    let body = |sig: &[u8; 65]| json!({"account": account, "nonce": ch["nonce"], "expires_s": ch["expires_s"], "signature": ff_settle::eth::hex(sig)});
+    let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&bad))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let good = ff_settle::eth::sign_recoverable(&key3, &ff_settle::eth::eip191(&d));
+    let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&good))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&good))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "challenge is single use");
     assert_eq!(p["window_id"], latest["window_id"]);
     assert_eq!(p["exit_root"], latest["exit_root"]);
     assert_eq!(p["entry"]["account"], account.as_str());
@@ -180,10 +507,13 @@ async fn exit_path_from_latest_accepted_window() {
         &proof
     ));
 
-    // Errors: unknown account, malformed address.
-    let other = format!("0x{}", "ab".repeat(20));
-    let (st, _) = call(
+    // Errors: an account not in the tree (its owner signed in), malformed address.
+    let stranger = k256::ecdsa::SigningKey::from_slice(&[0x56; 32]).unwrap();
+    let ts = account_session(&s, &stranger).await;
+    let other = ff_settle::eth::hex(&ff_settle::eth::address_of(stranger.verifying_key()));
+    let (st, _) = call_as(
         &s,
+        Some(&ts),
         "GET",
         &format!("/api/v1/exit/path?account={other}&token={token}"),
         None,

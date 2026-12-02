@@ -13,12 +13,17 @@
 //! Every response body passes through `ff_control::redact::redact` before it is written, so a
 //! `[TS]` name cannot reach the console even if a handler adds one by mistake.
 //!
-//! **Not production.** Identity is a plain `actor` field, and approvals are signed here with
-//! synthetic ops keys standing in for the approvers' hardware wallets. The pilot build puts
-//! SSO/OIDC + WebAuthn in front and moves signing to the approver's device.
+//! Access control (P5-6, H-2; see [`auth`]): control-plane routes need a console session
+//! (OIDC sign-in plus a passkey), and the acting user is taken from the session. Approvals carry
+//! a signature made in the approver's wallet; this API only verifies it. Exit paths need an
+//! account session opened with a wallet signature by that account's settlement key.
+//! Telemetry reads (snapshot, stream, metrics, credential passports) stay open on loopback in
+//! this step; see `docs/pilot-access-control-report.md`.
+
+pub mod auth;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -39,7 +44,7 @@ use tokio_stream::StreamExt;
 
 const ISSUANCE: &str = include_str!("../../../contracts/test/golden/issuance.json");
 
-// ff:synthetic-begin: synthetic dev ops keys standing in for approvers' hardware wallets.
+// ff:synthetic-begin: synthetic dev ops keys (the dev console's software wallet holds the same).
 pub fn dev_ops_key(i: u8) -> SigningKey {
     SigningKey::from_bytes(&[0x70 + i; 32])
 }
@@ -54,6 +59,8 @@ pub struct AppState {
     pub metrics: RwLock<String>,
     /// Exit trees of recently accepted windows (DA mode 1).
     pub exits: RwLock<ExitArchive>,
+    pub auth_cfg: auth::AuthConfig,
+    pub auth: Mutex<auth::AuthState>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -146,7 +153,13 @@ pub fn dev_control() -> Control {
 }
 
 pub fn new_state() -> Shared {
+    new_state_with(auth::AuthConfig::dev())
+}
+
+pub fn new_state_with(auth_cfg: auth::AuthConfig) -> Shared {
     Arc::new(AppState {
+        auth_cfg,
+        auth: Mutex::new(auth::AuthState::default()),
         snapshot: RwLock::new(json!({"status": "starting"})),
         control: Mutex::new(dev_control()),
         batch_offset: Mutex::new(8),
@@ -206,12 +219,12 @@ pub fn publish_exit(state: &AppState, s: &ff_soak::Soak, published: &mut Option<
     }
 }
 
-fn redacted(mut v: Value) -> Json<Value> {
+pub(crate) fn redacted(mut v: Value) -> Json<Value> {
     ff_control::redact::redact(&mut v);
     Json(v)
 }
 
-struct ApiError(StatusCode, String);
+pub struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -225,7 +238,8 @@ impl From<ControlError> for ApiError {
             ControlError::Forbidden
             | ControlError::HardwareKeyRequired
             | ControlError::SelfApproval
-            | ControlError::WrongOpsKey => StatusCode::FORBIDDEN,
+            | ControlError::WrongOpsKey
+            | ControlError::BadSignature => StatusCode::FORBIDDEN,
             ControlError::UnknownUser
             | ControlError::UnknownTenant
             | ControlError::UnknownKey
@@ -270,7 +284,8 @@ async fn stream(State(s): State<Shared>) -> impl IntoResponse {
     )
 }
 
-async fn tenants(State(s): State<Shared>) -> Json<Value> {
+async fn tenants(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
     let c = s.control.lock().expect("lock");
     let ts: Vec<Value> = c
         .tenants()
@@ -280,25 +295,34 @@ async fn tenants(State(s): State<Shared>) -> Json<Value> {
             v
         })
         .collect();
-    redacted(json!({
+    Ok(redacted(json!({
         "tenancy": "shared neighborhood, logical tenants (OD-2 option A)",
         "committed_batch": c.committed_batch(),
         "family3": {"mode": "shadow", "visible": false, "reason": "privacy counsel sign-off pending"},
         "tenants": ts,
         "users": c.users().collect::<Vec<_>>(),
-    }))
+    })))
 }
 
-async fn proposals(State(s): State<Shared>) -> Json<Value> {
+async fn proposals(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
     let c = s.control.lock().expect("lock");
-    let mut ps: Vec<_> = c.proposals().collect();
+    // Each proposal with the digest an approver's wallet signs.
+    let mut ps: Vec<Value> = c
+        .proposals()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).expect("serializable");
+            v["digest"] = json!(hex(&p.digest()));
+            v
+        })
+        .collect();
     ps.reverse();
-    redacted(json!({
+    Ok(redacted(json!({
         "threshold": c.threshold,
         "min_lead_batches": c.min_lead_batches,
         "committed_batch": c.committed_batch(),
         "proposals": ps,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -390,7 +414,6 @@ impl KindReq {
 
 #[derive(Deserialize)]
 pub struct ProposeReq {
-    pub actor: String,
     pub kind: KindReq,
     /// Batches after the last committed batch; must be at least the minimum lead.
     pub activate_in_batches: u64,
@@ -398,51 +421,67 @@ pub struct ProposeReq {
 
 async fn propose(
     State(s): State<Shared>,
+    h: HeaderMap,
     Json(r): Json<ProposeReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let actor = auth::console_user(&s, &h)?;
     let kind = r.kind.into_kind()?;
     let mut c = s.control.lock().expect("lock");
     let at = c.committed_batch() + r.activate_in_batches;
     let now = c.committed_batch();
-    let id = c.propose(&r.actor, now, kind, at)?;
+    let id = c.propose(&actor, now, kind, at)?;
     Ok(redacted(json!({"id": id, "activate_at_batch": at})))
 }
 
 #[derive(Deserialize)]
-pub struct ActorReq {
-    pub actor: String,
+pub struct ApproveReq {
+    /// ed25519 signature over the proposal digest, made in the approver's wallet (hex).
+    pub signature: String,
 }
 
+/// The server never signs: it passes the wallet's signature to the control plane, which checks
+/// it against the approver's registered ops key.
 async fn approve(
     State(s): State<Shared>,
+    h: HeaderMap,
     Path(id): Path<u64>,
-    Json(r): Json<ActorReq>,
+    Json(r): Json<ApproveReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let actor = auth::console_user(&s, &h)?;
+    let sig = parse_sig(&r.signature)?;
     let mut c = s.control.lock().expect("lock");
-    let idx = c
-        .users()
-        .find(|u| u.id == r.actor)
-        .and_then(|u| u.ops_key_index)
-        .ok_or(ControlError::Forbidden)?;
-    let digest = c
-        .proposal(id)
-        .ok_or(ControlError::UnknownProposal)?
-        .digest();
-    // DEV ONLY: stands in for the approver's hardware wallet.
-    let sig = dev_ops_key(idx).sign(&digest).to_bytes();
     let now = c.committed_batch();
-    let st = c.approve(&r.actor, now, id, sig)?;
+    let st = c.approve(&actor, now, id, sig)?;
     Ok(redacted(json!({"id": id, "status": st})))
+}
+
+fn parse_sig(s: &str) -> Result<[u8; 64], ApiError> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    let bad = || {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "signature: expected 64 hex bytes".into(),
+        )
+    };
+    if h.len() != 128 {
+        return Err(bad());
+    }
+    let mut o = [0u8; 64];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(o)
 }
 
 async fn reject(
     State(s): State<Shared>,
+    h: HeaderMap,
     Path(id): Path<u64>,
-    Json(r): Json<ActorReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let actor = auth::console_user(&s, &h)?;
     let mut c = s.control.lock().expect("lock");
     let now = c.committed_batch();
-    c.reject(&r.actor, now, id)?;
+    c.reject(&actor, now, id)?;
     Ok(redacted(json!({"id": id, "status": "Rejected"})))
 }
 
@@ -451,18 +490,23 @@ pub struct AuditQuery {
     pub limit: Option<usize>,
 }
 
-async fn audit(State(s): State<Shared>, Query(q): Query<AuditQuery>) -> Json<Value> {
+async fn audit(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
     let c = s.control.lock().expect("lock");
     let entries = c.audit.entries();
     let verified = AuditLog::verify(entries).is_ok();
     let n = q.limit.unwrap_or(100).min(500);
     let tail: Vec<_> = entries.iter().rev().take(n).collect();
-    redacted(json!({
+    Ok(redacted(json!({
         "length": entries.len(),
         "head": format!("0x{}", entries.last().map(|e| e.hash.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default()),
         "verified": verified,
         "entries": tail,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -473,7 +517,7 @@ pub struct ExitPathQuery {
     pub window_id: Option<u64>,
 }
 
-fn parse_address(field: &str, s: &str) -> Result<[u8; 20], ApiError> {
+pub(crate) fn parse_address(field: &str, s: &str) -> Result<[u8; 20], ApiError> {
     let bad = || {
         ApiError(
             StatusCode::BAD_REQUEST,
@@ -507,13 +551,20 @@ async fn exit_latest(State(s): State<Shared>) -> Result<Json<Value>, ApiError> {
     })))
 }
 
-/// DA mode 1: one account's exit path. Dev API: no per-account authentication yet (pilot:
-/// only the authenticated account owner may fetch its own path).
+/// DA mode 1: one account's exit path, to that account's owner only (H-2): the request needs
+/// an account session opened with the account's settlement key (`/api/v1/exit/session`).
 async fn exit_path(
     State(s): State<Shared>,
+    h: HeaderMap,
     Query(q): Query<ExitPathQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let account = parse_address("account", &q.account)?;
+    if auth::account_session(&s, &h)? != account {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "session is for another account".into(),
+        ));
+    }
     let token = parse_address("token", &q.token)?;
     let ar = s.exits.read().expect("lock");
     let p = ar
@@ -591,5 +642,22 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/crucible/credentials", get(credentials))
         .route("/api/v1/exit/latest", get(exit_latest))
         .route("/api/v1/exit/path", get(exit_path))
+        .route("/api/v1/exit/challenge", get(auth::exit_challenge))
+        .route("/api/v1/exit/session", post(auth::exit_session))
+        .route("/api/v1/auth/oidc/start", post(auth::oidc_start))
+        .route("/api/v1/auth/oidc/finish", post(auth::oidc_finish))
+        .route(
+            "/api/v1/auth/passkey/challenge",
+            post(auth::passkey_challenge),
+        )
+        .route(
+            "/api/v1/auth/passkey/register",
+            post(auth::passkey_register),
+        )
+        .route("/api/v1/auth/passkey/assert", post(auth::passkey_assert))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/auth/enrollment", post(auth::enrollment))
+        .route("/dev/idp/token", get(auth::dev_idp_token))
         .with_state(state)
 }

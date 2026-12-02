@@ -142,6 +142,24 @@ fn vectors() -> Value {
             "eip191": hex(&eip191(&p.hash())),
             "signers": sigs,
         },
+        "account_session": account_session(),
+    })
+}
+
+/// Exit-path session challenge (H-2): the client recomputes this digest from the fields before
+/// it lets the wallet sign.
+fn account_session() -> Value {
+    // ff:synthetic-begin: synthetic account key.
+    let key = k256::ecdsa::SigningKey::from_slice(&[0x31; 32]).unwrap();
+    // ff:synthetic-end
+    let account = address_of(key.verifying_key());
+    let nonce = [0x5a; 32];
+    let (chain_id, origin, expires_s) = (31_337u64, "http://localhost:3100", 1_764_633_900u64);
+    let d = ff_auth::account::challenge_digest(chain_id, origin, &account, &nonce, expires_s);
+    json!({
+        "secret": hex(&key.to_bytes()), "account": hex(&account), "chain_id": chain_id,
+        "origin": origin, "nonce": hex(&nonce), "expires_s": expires_s,
+        "digest": hex(&d), "eip191": hex(&eip191(&d)),
     })
 }
 
