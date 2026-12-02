@@ -1,0 +1,106 @@
+//! Exit tree (mirrors `ExitMerkle.sol`): one leaf per (account, token, domain) with available and
+//! locked balances; keccak256, leaf tag 0x00, sorted-pair nodes tag 0x01, odd node promoted.
+//! The root is a public input of every proof window. In Exit Mode a client proves membership
+//! under the frozen root with the path it cached at its last GLOBALLY_FINAL snapshot.
+//!
+//! Exit nullifier: keccak256("ff-exit-nullifier/v1" ‖ account ‖ token ‖ domain ‖ exit_epoch).
+//! The verifier recomputes it, so one leaf can be claimed once per epoch. The circuit must emit
+//! the same derivation (cryptographer item, A9).
+
+use crate::eth::{keccak, u256, Address};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExitEntry {
+    pub account: Address,
+    pub token: Address,
+    pub domain: u32,
+    pub available: u128,
+    pub locked: u128,
+}
+
+pub fn leaf(e: &ExitEntry) -> [u8; 32] {
+    keccak(&[
+        &[0x00],
+        &e.account,
+        &e.token,
+        &e.domain.to_be_bytes(),
+        &u256(e.available),
+        &u256(e.locked),
+    ])
+}
+
+pub fn node(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    if a < b {
+        keccak(&[&[0x01], a, b])
+    } else {
+        keccak(&[&[0x01], b, a])
+    }
+}
+
+pub fn nullifier(account: &Address, token: &Address, domain: u32, exit_epoch: u64) -> [u8; 32] {
+    keccak(&[
+        b"ff-exit-nullifier/v1",
+        account,
+        token,
+        &domain.to_be_bytes(),
+        &exit_epoch.to_be_bytes(),
+    ])
+}
+
+/// Built over entries in sorted order (deterministic across replicas and clients).
+pub struct ExitTree {
+    pub entries: Vec<ExitEntry>,
+    levels: Vec<Vec<[u8; 32]>>,
+}
+
+pub const EMPTY_ROOT: [u8; 32] = [0u8; 32];
+
+impl ExitTree {
+    pub fn build(mut entries: Vec<ExitEntry>) -> Self {
+        entries.sort();
+        let mut levels = vec![entries.iter().map(leaf).collect::<Vec<_>>()];
+        while levels.last().map_or(0, |l| l.len()) > 1 {
+            let prev = levels.last().expect("level");
+            let next = prev
+                .chunks(2)
+                .map(|c| match c {
+                    [a, b] => node(a, b),
+                    [a] => *a,
+                    _ => unreachable!(),
+                })
+                .collect();
+            levels.push(next);
+        }
+        Self { entries, levels }
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        self.levels
+            .last()
+            .and_then(|l| l.first())
+            .copied()
+            .unwrap_or(EMPTY_ROOT)
+    }
+
+    pub fn proof(&self, mut idx: usize) -> Vec<[u8; 32]> {
+        let mut p = Vec::new();
+        for l in &self.levels[..self.levels.len().saturating_sub(1)] {
+            let sib = idx ^ 1;
+            if sib < l.len() {
+                p.push(l[sib]);
+            }
+            idx /= 2;
+        }
+        p
+    }
+
+    pub fn find(&self, account: &Address, token: &Address, domain: u32) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| &e.account == account && &e.token == token && e.domain == domain)
+    }
+}
+
+pub fn verify(root: &[u8; 32], leaf_hash: [u8; 32], proof: &[[u8; 32]]) -> bool {
+    &proof.iter().fold(leaf_hash, |h, s| node(&h, s)) == root
+}

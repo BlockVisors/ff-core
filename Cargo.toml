@@ -32,6 +32,7 @@ ff-attestor = { path = "crates/ff-attestor" }
 ff-strategy = { path = "crates/ff-strategy" }
 ff-crucible-portal = { path = "crates/ff-crucible-portal" }
 ff-p3-gates = { path = "crates/ff-p3-gates" }
+ff-settle = { path = "crates/ff-settle" }
 sha3 = "0.10"
 arc-swap = "1"
 ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
