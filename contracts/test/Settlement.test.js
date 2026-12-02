@@ -60,14 +60,15 @@ function withdrawalNext(head, w) {
   return keccak256(solidityPacked(["bytes1", "bytes32", "address", "address", "uint32", "uint256"],
     ["0x11", head, w.account, w.asset, w.domain, w.amount]));
 }
-function forcedNext(head, d) {
-  return keccak256(solidityPacked(["bytes1", "bytes32", "bytes32"], ["0x12", head, d]));
+// Forced-coverage chain: each covered entry carries the window's verdict (0 applied, 1 invalid).
+function forcedNext(head, d, verdict = 0) {
+  return keccak256(solidityPacked(["bytes1", "bytes32", "bytes32", "uint8"], ["0x12", head, d, verdict]));
 }
 const sigma = (n) => keccak256(ethers.toUtf8Bytes(`sigma-${n}`)); // stand-in Σ values (native Σ uses A9 hash)
 const bcc = (n) => keccak256(ethers.toUtf8Bytes(`bcc-${n}`));
 
 async function deployAll(opts = {}) {
-  const [gov, alice, bob, carol, dave] = await ethers.getSigners();
+  const [gov, alice, bob, carol, dave, feeReserve] = await ethers.getSigners();
   const replicas = G.replica_secrets.map((k) => new ethers.Wallet(k));
   const Reg = await ethers.getContractFactory("NeighborhoodRegistry");
   const registry = await Reg.deploy(gov.address, 86400, replicas.map((w) => w.address), 1);
@@ -82,7 +83,7 @@ async function deployAll(opts = {}) {
   await bridge.addDomain(1, await B.getAddress());
   const SV = await ethers.getContractFactory("SettlementVerifier");
   const v = await SV.deploy(await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(),
-    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600, BOND, 3);
+    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600, BOND, feeReserve.address);
   await bridge.setVerifier(await v.getAddress());
   for (const u of [alice, bob, carol, dave]) {
     await A.mint(u.address, 1_000_000n);
@@ -91,10 +92,11 @@ async function deployAll(opts = {}) {
     await B.connect(u).approve(await bridge.getAddress(), ethers.MaxUint256);
   }
   const st = { window: 0, batch: 0, sigma: sigma(0), wHead: ZeroHash, forcedCovered: [] };
-  return { gov, alice, bob, carol, dave, replicas, registry, bridge, dev, A, B, v, st };
+  return { gov, alice, bob, carol, dave, feeReserve, replicas, registry, bridge, dev, A, B, v, st };
 }
 
 /// Builds, signs (3 of 4 replicas by default) and submits the next window.
+/// `forced` entries are digests (verdict APPLIED) or { d, verdict }.
 async function window(ctx, { totals, exit, withdrawals = [], forced = [], signers, proofOverride, mutate, label } = {}) {
   const { v, bridge, st, replicas } = ctx;
   const windowId = st.window + 1;
@@ -103,12 +105,14 @@ async function window(ctx, { totals, exit, withdrawals = [], forced = [], signer
   let wh = st.wHead;
   for (const w of withdrawals) wh = withdrawalNext(wh, w);
   let covered = ZeroHash;
-  for (const d of forced) covered = forcedNext(covered, d);
+  const fx = forced.map((f) => (typeof f === "string" ? { d: f, verdict: 0 } : f));
+  for (const f of fx) covered = forcedNext(covered, f.d, f.verdict);
   const depHead = await bridge.depositHead();
   const s = {
     windowId, sigmaPrev: st.sigma, sigmaNext: sigma(windowId), batchChainCommitment: bcc(windowId),
     depositChainHead: depHead, withdrawalChainHead: wh, exitRoot: exit.root, domainTotals: totals,
     forcedProcessed: forced.length, proof: "0x", qcSigs: [], firstBatchSeq: first, lastBatchSeq: last,
+    forcedVerdicts: ethers.hexlify(Uint8Array.from(fx.map((f) => f.verdict))),
   };
   if (mutate) mutate(s);
   const pi = await v.computePiHash({
@@ -172,7 +176,7 @@ describe("Settlement (local chain)", function () {
         ["0x10", ZeroHash, d.id, d.account, d.token, d.domain, d.amount]))).to.equal(d.head);
       const w = G.chains.withdrawal;
       expect(withdrawalNext(ZeroHash, { account: w.account, asset: w.token, domain: w.domain, amount: w.amount })).to.equal(w.head);
-      expect(forcedNext(ZeroHash, G.chains.forced.digest)).to.equal(G.chains.forced.head);
+      expect(forcedNext(ZeroHash, G.chains.forced.digest, G.chains.forced.verdict)).to.equal(G.chains.forced.head);
     });
   });
 
@@ -325,12 +329,51 @@ describe("Settlement (local chain)", function () {
       await expect(c.v.connect(c.alice).claimRefund()).to.changeEtherBalance(c.alice, BOND);
     });
 
-    it("the per-account cap limits pending forced entries", async function () {
+    it("at most 2 active forced entries per address; covering one frees a slot", async function () {
       const c = await deployAll();
-      for (let i = 0; i < 3; i++) await c.v.connect(c.bob).enqueueForced(sigma(10 + i), 2, { value: BOND });
+      expect(await c.v.MAX_ACTIVE_FORCED()).to.equal(2n);
+      for (let i = 0; i < 2; i++) await c.v.connect(c.bob).enqueueForced(sigma(10 + i), 2, { value: BOND });
       await expect(c.v.connect(c.bob).enqueueForced(sigma(20), 2, { value: BOND })).to.be.revertedWithCustomError(c.v, "TooManyPending");
       await c.v.connect(c.carol).enqueueForced(sigma(21), 2, { value: BOND });
-      expect(await c.v.pendingOf(c.bob.address)).to.equal(3n);
+      expect(await c.v.pendingOf(c.bob.address)).to.equal(2n);
+      await (await window(c, { totals: [0, 0], exit: buildExit([]), forced: [sigma(10)] })).commit();
+      expect(await c.v.pendingOf(c.bob.address)).to.equal(1n);
+      await c.v.connect(c.bob).enqueueForced(sigma(22), 1, { value: BOND });
+    });
+  });
+
+  describe("forced-queue anti-spam bond", function () {
+    it("refunds APPLIED entries, retains INVALID ones; verdicts are bound into the coverage chain", async function () {
+      const c = await deployAll();
+      const exit = buildExit([]);
+      const ok = keccak256(ethers.toUtf8Bytes("cancel bob 1"));
+      const spam = keccak256(ethers.toUtf8Bytes("withdraw bob 10^30"));
+      await c.v.connect(c.bob).enqueueForced(ok, 2, { value: BOND });
+      await c.v.connect(c.bob).enqueueForced(spam, 1, { value: BOND });
+      const forced = [{ d: ok, verdict: 0 }, { d: spam, verdict: 1 }];
+      // Verdicts must cover exactly the processed prefix and be 0 or 1.
+      const short = await window(c, { totals: [0, 0], exit, forced, mutate: (s) => { s.forcedVerdicts = "0x00"; } });
+      await expect(short.txp).to.be.revertedWithCustomError(c.v, "ForcedVerdictsLength");
+      const bad = await window(c, { totals: [0, 0], exit, forced, mutate: (s) => { s.forcedVerdicts = "0x0002"; } });
+      await expect(bad.txp).to.be.revertedWithCustomError(c.v, "BadForcedVerdict");
+      // Flipping a verdict after the QC signed changes the PI hash: the quorum no longer matches.
+      const flip = await window(c, { totals: [0, 0], exit, forced, mutate: (s) => { s.forcedVerdicts = "0x0000"; } });
+      await expect(flip.txp).to.be.revertedWithCustomError(c.v, "QuorumNotMet");
+      const w = await window(c, { totals: [0, 0], exit, forced, label: "submitProof(2 forced, 1 invalid)" });
+      await expect(w.txp).to.emit(c.v, "ForcedBondForfeited").withArgs(spam, c.bob.address, BOND);
+      await w.commit();
+      expect(await c.v.pendingOf(c.bob.address)).to.equal(0n);
+      expect(await c.v.refundable(c.bob.address)).to.equal(BOND);
+      expect(await c.v.forfeitedBonds()).to.equal(BOND);
+      await expect(c.v.connect(c.bob).claimRefund()).to.changeEtherBalances([c.bob, c.v], [BOND, -BOND]);
+      expect(await ethers.provider.getBalance(await c.v.getAddress())).to.equal(BOND, "the forfeited bond is held until swept");
+      // Anyone may sweep; the bond goes only to the fee reserve fixed at deployment.
+      expect(await c.v.feeReserve()).to.equal(c.feeReserve.address);
+      const sweep = c.v.connect(c.carol).sweepForfeited();
+      await expect(sweep).to.emit(c.v, "ForfeitedBondsSwept").withArgs(c.feeReserve.address, BOND);
+      await expect(sweep).to.changeEtherBalances([c.feeReserve, c.v], [BOND, -BOND]);
+      expect(await c.v.forfeitedBonds()).to.equal(0n);
+      await expect(c.v.sweepForfeited()).to.be.revertedWithCustomError(c.v, "NothingToSweep");
     });
   });
 

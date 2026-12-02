@@ -19,6 +19,8 @@ contract SettlementVerifier is ISettlementVerifier {
     error TotalsLength();
     error ForcedOverrun();
     error BadForcedKind(uint8 kind);
+    error ForcedVerdictsLength();
+    error BadForcedVerdict(uint256 index);
     error ProofRejected();
     error AssetMismatch();
     error BadNullifier();
@@ -31,6 +33,8 @@ contract SettlementVerifier is ISettlementVerifier {
     error DepositConsumed(uint64 id);
     error DepositAlreadyReclaimed(uint64 id);
     error DepositNotFound();
+    error NothingToSweep();
+    error SweepFailed();
 
     uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -40,11 +44,16 @@ contract SettlementVerifier is ISettlementVerifier {
     uint64 public immutable tForce;
     uint64 public immutable tInc;
     uint64 public immutable aMax;
-    /// @notice Refundable bond per forced entry, returned once a proof covers the entry (or after
-    ///         Exit Mode activates). Makes flooding the queue to force Exit Mode costly.
+    /// @notice Refundable anti-spam bond per forced entry. Returned once a proof covers the entry
+    ///         with verdict APPLIED (or after Exit Mode activates: the operator, not the user,
+    ///         failed); forfeited when the covering window marks the entry INVALID. Makes flooding
+    ///         the queue to force Exit Mode costly.
     uint256 public immutable forcedBond;
-    /// @notice Maximum uncovered forced entries per account.
-    uint32 public immutable maxPendingPerAccount;
+    /// @notice Maximum active (enqueued, not yet covered) forced entries per address.
+    uint32 public constant MAX_ACTIVE_FORCED = 2;
+    /// @notice Per-entry verdicts a window reports for the forced prefix it covers.
+    uint8 public constant FORCED_APPLIED = 0;
+    uint8 public constant FORCED_INVALID = 1;
 
     bytes32 public sigma;
     bytes32 public exitRoot;
@@ -68,6 +77,10 @@ contract SettlementVerifier is ISettlementVerifier {
     uint256 public forcedFront;
     mapping(address => uint32) public pendingOf;
     mapping(address => uint256) public refundable;
+    /// @notice Bonds retained for entries a window marked INVALID, not yet swept.
+    uint256 public forfeitedBonds;
+    /// @notice Protocol fee reserve: the only recipient of forfeited bonds (dg, 2026-12-02).
+    address public immutable feeReserve;
 
     constructor(
         NeighborhoodRegistry registry_,
@@ -79,7 +92,7 @@ contract SettlementVerifier is ISettlementVerifier {
         uint64 tInc_,
         uint64 aMax_,
         uint256 forcedBond_,
-        uint32 maxPendingPerAccount_
+        address feeReserve_
     ) {
         registry = registry_;
         bridge = bridge_;
@@ -90,7 +103,7 @@ contract SettlementVerifier is ISettlementVerifier {
         tInc = tInc_;
         aMax = aMax_;
         forcedBond = forcedBond_;
-        maxPendingPerAccount = maxPendingPerAccount_;
+        feeReserve = feeReserve_;
         lastProofAt = uint64(block.timestamp);
     }
 
@@ -140,7 +153,7 @@ contract SettlementVerifier is ISettlementVerifier {
         if (exitMode) revert ExitModeActive();
         if (kind != 1 && kind != 2) revert BadForcedKind(kind);
         if (msg.value != forcedBond) revert WrongBond(forcedBond);
-        if (pendingOf[msg.sender] >= maxPendingPerAccount) revert TooManyPending(msg.sender);
+        if (pendingOf[msg.sender] >= MAX_ACTIVE_FORCED) revert TooManyPending(msg.sender);
         pendingOf[msg.sender] += 1;
         _forced.push(digest);
         _forcedAt.push(uint64(block.timestamp));
@@ -184,13 +197,17 @@ contract SettlementVerifier is ISettlementVerifier {
         }
         if (wh != s.withdrawalChainHead) revert WithdrawalChainMismatch();
 
-        // Forced inclusion: FIFO prefix covered by this window; nothing left older than T_inc.
+        // Forced inclusion: FIFO prefix covered by this window, each with the verdict the proof
+        // attests (bound into the chain); nothing left older than T_inc.
         bytes32 covered;
         {
             uint256 front = forcedFront;
             if (front + s.forcedProcessed > _forced.length) revert ForcedOverrun();
+            if (s.forcedVerdicts.length != s.forcedProcessed) revert ForcedVerdictsLength();
             for (uint256 i = 0; i < s.forcedProcessed; i++) {
-                covered = keccak256(abi.encodePacked(bytes1(0x12), covered, _forced[front + i]));
+                uint8 vd = uint8(s.forcedVerdicts[i]);
+                if (vd > FORCED_INVALID) revert BadForcedVerdict(i);
+                covered = keccak256(abi.encodePacked(bytes1(0x12), covered, _forced[front + i], vd));
             }
             front += s.forcedProcessed;
             if (front < _forced.length && _forcedAt[front] + tInc < block.timestamp) {
@@ -245,7 +262,12 @@ contract SettlementVerifier is ISettlementVerifier {
             for (uint256 i = 0; i < s.forcedProcessed; i++) {
                 address by = _forcedBy[front + i];
                 pendingOf[by] -= 1;
-                refundable[by] += forcedBond;
+                if (uint8(s.forcedVerdicts[i]) == FORCED_APPLIED) {
+                    refundable[by] += forcedBond;
+                } else {
+                    forfeitedBonds += forcedBond;
+                    emit ForcedBondForfeited(_forced[front + i], by, forcedBond);
+                }
             }
             forcedFront = front + s.forcedProcessed;
         }
@@ -294,6 +316,17 @@ contract SettlementVerifier is ISettlementVerifier {
         refundable[msg.sender] = 0;
         (bool ok,) = msg.sender.call{value: amt}("");
         if (!ok) revert RefundFailed();
+    }
+
+    /// @notice Send forfeited bonds to the protocol fee reserve. Anyone may call; the recipient is
+    ///         fixed at deployment. Refundable bonds are never touched.
+    function sweepForfeited() external {
+        uint256 amt = forfeitedBonds;
+        if (amt == 0) revert NothingToSweep();
+        forfeitedBonds = 0;
+        emit ForfeitedBondsSwept(feeReserve, amt);
+        (bool ok,) = feeReserve.call{value: amt}("");
+        if (!ok) revert SweepFailed();
     }
 
     // ------------------------------------------------------------------ Exit Mode

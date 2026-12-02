@@ -1,15 +1,22 @@
 /**
- * Order requests, encoded and signed exactly as ingress verifies them (`ff-wire`, format 1):
+ * Order requests, encoded and signed exactly as ingress verifies them (`ff-wire`, format 2):
  * format(1) ‖ trader_handle(4) ‖ nonce(8) ‖ market_id(4) ‖ side(1) ‖ order_type(1) ‖ kind(1) ‖
- * price_ticks(8) ‖ qty(8) ‖ client_ref(8), all big-endian; digest = sha256("ff-request/v1" ‖ enc).
+ * price_ticks(8) ‖ qty(8) ‖ client_ref(8) ‖ expires_at_ns(8), all big-endian;
+ * digest = sha256("ff-request/v2" ‖ enc).
+ *
+ * A request is valid only in batches with `batch_time_ns <= expires_at_ns`, and the sequencer
+ * rejects an expiry more than MAX_TTL_NS past the batch time. Retrying the same signed bytes is
+ * safe: the gateway answers DUPLICATE_COMMITTED with the original receipt until expiry.
  */
 import { ed25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha2";
 import { be, concat, type Bytes } from "./bytes.ts";
 
-export const REQUEST_FORMAT = 1;
-export const ENCODED_LEN = 44;
-const DOMAIN = new TextEncoder().encode("ff-request/v1");
+export const REQUEST_FORMAT = 2;
+export const ENCODED_LEN = 52;
+/** Longest accepted validity window past the batch time (60 s). */
+export const MAX_TTL_NS = 60_000_000_000n;
+const DOMAIN = new TextEncoder().encode("ff-request/v2");
 
 export const Side = { Buy: 0, Sell: 1 } as const;
 export const OrderType = { Limit: 0, Ioc: 1, PostOnly: 2 } as const;
@@ -26,6 +33,8 @@ export interface Request {
   priceTicks: bigint;
   qty: bigint;
   clientRef: bigint;
+  /** Signed expiry (unix ns). Not valid in any batch whose time is later. */
+  expiresAtNs: bigint;
 }
 
 export interface SignedRequest {
@@ -44,6 +53,7 @@ export function encodeRequest(r: Request): Bytes {
     be(r.priceTicks, 8),
     be(r.qty, 8),
     be(r.clientRef, 8),
+    be(r.expiresAtNs, 8),
   );
 }
 

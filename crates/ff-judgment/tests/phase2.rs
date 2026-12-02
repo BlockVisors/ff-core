@@ -440,6 +440,7 @@ fn shadow_execution_never_mutates_live_state() {
             price_ticks: 110,
             qty: 5,
             client_ref: 1,
+            expires_at_ns: u64::MAX,
         },
         ff_book::Verdict::Valid,
     );
@@ -454,6 +455,7 @@ fn shadow_execution_never_mutates_live_state() {
         price_ticks: 120,
         qty: 3,
         client_ref: 1,
+        expires_at_ns: u64::MAX,
     };
     let r = shadow_execute(&e, &[q]);
     assert_eq!(r[0].filled_qty, 3);

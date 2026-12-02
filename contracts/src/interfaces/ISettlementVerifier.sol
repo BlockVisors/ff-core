@@ -36,6 +36,7 @@ interface ISettlementVerifier {
         bytes[] qcSigs;                 // >= 2f+1 replica signatures from NeighborhoodRegistry epoch
         uint64  firstBatchSeq;
         uint64  lastBatchSeq;
+        bytes   forcedVerdicts;         // one byte per processed forced entry: 0 applied, 1 invalid
     }
 
     struct Withdrawal {
@@ -47,6 +48,8 @@ interface ISettlementVerifier {
 
     event ProofAccepted(uint64 indexed windowId, bytes32 sigmaNext, uint64 firstBatchSeq, uint64 lastBatchSeq);
     event ForcedInclusionQueued(bytes32 indexed digest, uint8 kind, uint64 queuedAt); // kind: 1 withdraw, 2 cancel
+    event ForcedBondForfeited(bytes32 indexed digest, address indexed by, uint256 amount);
+    event ForfeitedBondsSwept(address indexed feeReserve, uint256 amount);
     event ExitModeActivated(uint64 at, bytes32 frozenSigma);
     event ExitWithdrawal(address indexed account, address indexed asset, uint32 domain, bytes32 nullifier, uint256 amount);
     event DepositReclaimed(uint64 indexed id, address indexed account, uint32 domain, uint256 amount);

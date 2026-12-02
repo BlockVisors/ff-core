@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import {
-  ExitTree, buildClaim, encodeRequest, exitLeaf, exitNode, exitNullifier, fromHex, piHash, eip191,
+  ENCODED_LEN, ExitTree, buildClaim, encodeRequest, exitLeaf, exitNode, exitNullifier, fromHex, piHash, eip191,
   requestDigest, signRequest, toHex, verifyCert, verifyExitProof, verifyRequest, withdrawalUnlocked,
   addressOfPublicKey, type ExitEntry, type PublicInputs, type Request,
 } from "../src/index.ts";
@@ -24,6 +24,7 @@ test("requests: encoding, digest, ed25519 signature", () => {
       priceTicks: BigInt(x.request.price_ticks),
       qty: BigInt(x.request.qty),
       clientRef: BigInt(x.request.client_ref),
+      expiresAtNs: BigInt(x.request.expires_at_ns),
     };
     assert.equal(toHex(encodeRequest(r)), x.encoded);
     assert.equal(toHex(requestDigest(r)), x.digest);
@@ -33,6 +34,10 @@ test("requests: encoding, digest, ed25519 signature", () => {
     assert.ok(verifyRequest(s));
     const tampered = { ...s, request: { ...r, qty: r.qty + 1n } };
     assert.ok(!verifyRequest(tampered));
+    // The expiry is signed: extending it invalidates the signature.
+    const extended = { ...s, request: { ...r, expiresAtNs: r.expiresAtNs + 1n } };
+    assert.ok(!verifyRequest(extended));
+    assert.equal(encodeRequest(r).length, ENCODED_LEN);
   }
 });
 

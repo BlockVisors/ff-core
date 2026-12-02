@@ -73,6 +73,7 @@ fn vectors() -> Value {
                 price_ticks: 1_100 + i as u64,
                 qty: 5 + i as u64,
                 client_ref: 0xdead_0000 + i as u64,
+                expires_at_ns: 1_764_633_600_000_000_000 + i as u64 * 1_000_000_000,
             };
             let k = client_key(i);
             let s = sign(r, &k);
@@ -83,6 +84,7 @@ fn vectors() -> Value {
                     "trader_handle": r.trader_handle, "nonce": r.nonce.to_string(), "market_id": r.market_id,
                     "side": r.side as u8, "order_type": r.order_type as u8, "kind": r.kind as u8,
                     "price_ticks": r.price_ticks.to_string(), "qty": r.qty.to_string(), "client_ref": r.client_ref.to_string(),
+                    "expires_at_ns": r.expires_at_ns.to_string(),
                 },
                 "encoded": hex(&r.encode()),
                 "digest": hex(&r.digest()),
@@ -195,6 +197,7 @@ fn finality_rules() {
         qc_hash: [1; 32],
         local_commit_time_ns: 10,
         global: None,
+        expires_at_ns: 30_000_000_000,
     };
     assert!(tradable(&r) && !withdrawal_unlocked(&r));
     r.upgrade(Global {

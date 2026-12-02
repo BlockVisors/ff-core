@@ -3,7 +3,8 @@
 //! * [`ReorderBuffer`]: power-of-two ring of 64-byte slots. Each slot is the §7.1 `ReorderSlot`
 //!   stored as eight 64-bit atomic words (same bytes and offsets on little-endian targets), so the
 //!   publication protocol is expressed in safe Rust with no locks.
-//! * Cold signature ring: 128-byte slots (pubkey, digest, signature) referenced by `cold_index`.
+//! * Cold signature ring: 128-byte slots (pubkey, signed expiry, digest prefix, signature)
+//!   referenced by `cold_index` (request format v2; the hot line is unchanged).
 //!   Signature bytes never sit on the hot line.
 //! * Protocol: ingress writes hot and cold words (Relaxed) then Release-stores (ticket, PENDING).
 //!   Verify workers Acquire-load, verify, and CAS (ticket, PENDING) → (ticket, VALID|INVALID).
@@ -140,8 +141,9 @@ impl ReorderBuffer {
                 Relaxed,
             );
         }
-        for k in 0..4 {
-            c[4 + k].store(
+        c[4].store(req.expires_at_ns, Relaxed);
+        for k in 0..3 {
+            c[5 + k].store(
                 u64::from_le_bytes(digest[k * 8..k * 8 + 8].try_into().unwrap()),
                 Relaxed,
             );
@@ -170,6 +172,8 @@ impl ReorderBuffer {
             price_ticks: h[3].load(Relaxed),
             qty: h[4].load(Relaxed),
             client_ref: h[6].load(Relaxed),
+            // Signed expiry lives in the cold line (word 4) so the hot record stays 64 bytes.
+            expires_at_ns: self.cold[i].w[4].load(Relaxed),
         };
         Some(HotRecord {
             req,
@@ -178,16 +182,17 @@ impl ReorderBuffer {
         })
     }
 
-    fn read_cold(&self, i: usize) -> ([u8; 32], [u8; 32], [u8; 64]) {
+    /// (pubkey, digest prefix, signature). The expiry (word 4) is read with the hot record.
+    fn read_cold(&self, i: usize) -> ([u8; 32], [u8; 24], [u8; 64]) {
         let c = &self.cold[i].w;
         let mut pk = [0u8; 32];
-        let mut dg = [0u8; 32];
+        let mut dg = [0u8; 24];
         let mut sg = [0u8; 64];
         for k in 0..4 {
             pk[k * 8..k * 8 + 8].copy_from_slice(&c[k].load(Relaxed).to_le_bytes());
         }
-        for k in 0..4 {
-            dg[k * 8..k * 8 + 8].copy_from_slice(&c[4 + k].load(Relaxed).to_le_bytes());
+        for k in 0..3 {
+            dg[k * 8..k * 8 + 8].copy_from_slice(&c[5 + k].load(Relaxed).to_le_bytes());
         }
         for k in 0..8 {
             sg[k * 8..k * 8 + 8].copy_from_slice(&c[8 + k].load(Relaxed).to_le_bytes());
@@ -226,7 +231,7 @@ impl ReorderBuffer {
     }
 
     /// Cold material for followers, which re-verify every signature (D2).
-    pub fn cold_material(&self, ticket: u64) -> ([u8; 32], [u8; 32], [u8; 64]) {
+    pub fn cold_material(&self, ticket: u64) -> ([u8; 32], [u8; 24], [u8; 64]) {
         self.read_cold(self.idx(ticket))
     }
 }
@@ -352,6 +357,7 @@ mod tests {
             price_ticks: 100,
             qty: 1,
             client_ref: n,
+            expires_at_ns: 30_000_000_000,
         }
     }
 

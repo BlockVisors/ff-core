@@ -100,6 +100,10 @@ pub enum RejectReason {
     UnknownOrder,
     OrderCapacity,
     Overflow,
+    /// Batch time is past the request's signed expiry. The nonce is not consumed.
+    Expired,
+    /// The signed expiry is further ahead than the protocol's maximum lifetime.
+    ExpiryTooFar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,12 +129,15 @@ pub struct Outcome {
     pub fills: Vec<FillInfo>,
 }
 
-/// Signature verdict from the sequencer.
+/// Verdict from the sequencer: signature result, τ_v skip, or outside the request's signed
+/// validity window at the batch's time (request format v2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Valid,
     Invalid,
     Skipped,
+    Expired,
+    ExpiryTooFar,
 }
 
 #[derive(Clone)]
@@ -535,6 +542,8 @@ impl Engine {
         match verdict {
             Verdict::Invalid => return reject(self, RejectReason::InvalidSig),
             Verdict::Skipped => return reject(self, RejectReason::VerifyTimeout),
+            Verdict::Expired => return reject(self, RejectReason::Expired),
+            Verdict::ExpiryTooFar => return reject(self, RejectReason::ExpiryTooFar),
             Verdict::Valid => {}
         }
         let a = req.trader_handle;

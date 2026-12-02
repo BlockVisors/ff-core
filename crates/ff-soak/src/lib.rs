@@ -26,6 +26,7 @@ use ed25519_dalek::SigningKey as EdKey;
 use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
+use ff_replica::gateway::{Gateway, Reply};
 use ff_replica::msg::{BatchBody, BatchHeader, Qc};
 use ff_replica::receipt::{Finality, FinalityReceipt, Global};
 use ff_replica::replica::Config;
@@ -245,6 +246,8 @@ impl Violations {
 
 /// Default batches kept behind the stable checkpoint (8 checkpoint intervals).
 pub const RETAIN_BATCHES: u64 = 200;
+/// Lifetime clients sign into each request (request format v2).
+pub const CLIENT_TTL_NS: u64 = 5_000 * MS;
 /// A client gives up on in-flight requests after this long without progress.
 const CLIENT_TIMEOUT_NS: u64 = 2_000 * MS;
 /// Under load, going this long without a committed request counts as a liveness stall.
@@ -319,6 +322,13 @@ pub struct Soak {
     /// cancel, same nonce) is indistinguishable from a replay (open item H-1).
     progress_at: Vec<u64>,
     pub client_timeouts: u64,
+    /// Last request each client sent, whether it already retried it, and retries made.
+    last_sent: Vec<Option<SignedRequest>>,
+    retried: Vec<bool>,
+    pub client_retries: u64,
+    /// Gateway duplicate answers (DUPLICATE_COMMITTED with the cached receipt).
+    pub gateway: Gateway,
+    gateway_peak: usize,
     /// (virtual ms, committed requests) at the last observed commit progress.
     last_commit: (u64, u64),
     pub nonce_rejects: u64,
@@ -415,6 +425,11 @@ impl Soak {
             in_flight: vec![0; TRADERS as usize + 1],
             progress_at: vec![0; TRADERS as usize + 1],
             client_timeouts: 0,
+            last_sent: vec![None; TRADERS as usize + 1],
+            retried: vec![false; TRADERS as usize + 1],
+            client_retries: 0,
+            gateway: Gateway::default(),
+            gateway_peak: 0,
             last_commit: (0, 0),
             nonce_rejects: 0,
             outcomes: Default::default(),
@@ -499,6 +514,7 @@ impl Soak {
             price_ticks: it.price,
             qty: it.qty,
             client_ref: it.client_ref,
+            expires_at_ns: self.sim.now + CLIENT_TTL_NS,
         };
         let r = &mut self.rng;
         let mut s = SignedRequest::sign(req, &self.trader_keys[t as usize]);
@@ -511,14 +527,14 @@ impl Soak {
     }
 
     fn submit(&mut self, s: SignedRequest) {
-        for rep in &mut self.sim.replicas {
-            if self.sim.partitioned.contains(&rep.id) {
-                self.missed[rep.id as usize].push(s);
-            } else {
-                rep.submit(s);
-            }
-        }
         let t = s.req.trader_handle as usize;
+        if let Some(t) = self.last_sent.get_mut(t) {
+            *t = Some(s);
+        }
+        if !self.gateway_forward(&s) {
+            return;
+        }
+        self.forward(s);
         if let Some(n) = self.in_flight.get_mut(t) {
             if *n == 0 {
                 self.progress_at[t] = self.sim.now;
@@ -526,6 +542,38 @@ impl Soak {
             *n += 1;
         }
         self.submitted += 1;
+    }
+
+    /// Gateway check before forwarding. A byte-identical retry of a committed request gets the
+    /// earlier receipt back (DUPLICATE_COMMITTED) and the client acts on it; an expired one is
+    /// refused. Returns true when the request should go to the replicas.
+    fn gateway_forward(&mut self, s: &SignedRequest) -> bool {
+        let t = s.req.trader_handle as usize;
+        match self.gateway.check(&s.req.digest(), s.req.expires_at_ns) {
+            Reply::Forward => true,
+            Reply::DuplicateCommitted(rc) => {
+                self.progress_at[t] = self.sim.now;
+                self.retried[t] = false;
+                if rc.status == Status::Rejected(RejectReason::Nonce) {
+                    self.resync[t] = true;
+                }
+                false
+            }
+            Reply::Expired => {
+                self.resync[t] = true;
+                false
+            }
+        }
+    }
+
+    fn forward(&mut self, s: SignedRequest) {
+        for rep in &mut self.sim.replicas {
+            if self.sim.partitioned.contains(&rep.id) {
+                self.missed[rep.id as usize].push(s);
+            } else {
+                rep.submit(s);
+            }
+        }
     }
 
     /// Gateway retransmission to replicas that just left a partition (already-committed
@@ -551,9 +599,24 @@ impl Soak {
             if self.in_flight[ti] > 0
                 && now.saturating_sub(self.progress_at[ti]) > CLIENT_TIMEOUT_NS
             {
-                self.in_flight[ti] = 0;
-                self.resync[ti] = true;
-                self.client_timeouts += 1;
+                // First retry the last request byte-for-byte (the gateway may answer it as a
+                // duplicate); only then give up and resync.
+                match self.last_sent[ti] {
+                    Some(last) if !self.retried[ti] => {
+                        self.retried[ti] = true;
+                        self.client_retries += 1;
+                        self.progress_at[ti] = now;
+                        if self.gateway_forward(&last) {
+                            self.forward(last);
+                        }
+                    }
+                    _ => {
+                        self.in_flight[ti] = 0;
+                        self.resync[ti] = true;
+                        self.retried[ti] = false;
+                        self.client_timeouts += 1;
+                    }
+                }
             }
             if self.resync[ti] && self.in_flight[ti] == 0 {
                 self.nonces[ti] = self.follower.nonce(t);
@@ -654,12 +717,15 @@ impl Soak {
                     self.hot
                         .commit_latency_ns
                         .record(r.local_commit_time_ns.saturating_sub(h.batch_time_ns));
+                    self.gateway.on_batch_time(h.batch_time_ns);
                 }
             }
+            self.gateway.record(r);
             self.awaiting_global.push_back(r.clone());
             self.recent_receipts.push_back(r.clone());
         }
         self.receipts_taken = r0.receipts_released;
+        self.gateway_peak = self.gateway_peak.max(self.gateway.len());
         while self.recent_receipts.len() > RECENT_RECEIPTS {
             self.recent_receipts.pop_front();
         }
@@ -679,13 +745,7 @@ impl Soak {
                 .seq_skipped
                 .add(body.skipped.iter().filter(|&&k| k).count() as u64);
             for (r, &skip) in body.requests.iter().zip(&body.skipped) {
-                let v = if skip {
-                    Verdict::Skipped
-                } else if r.verify() {
-                    Verdict::Valid
-                } else {
-                    Verdict::Invalid
-                };
+                let v = ff_replica::replica::verdict(r, skip, h.batch_time_ns);
                 let o = self.follower.apply(&r.req, v);
                 self.clients.observe(&r.req, &o);
                 let key = match o.status {
@@ -704,6 +764,7 @@ impl Soak {
                 if let Some(n) = self.in_flight.get_mut(t) {
                     *n = n.saturating_sub(1);
                     self.progress_at[t] = self.sim.now;
+                    self.retried[t] = false;
                 }
             }
             let p = self.follower.journal.producer_idx();
@@ -863,6 +924,7 @@ impl Soak {
                 l1_tx_hash: tx,
                 proof_window_id: w.window_id,
             };
+            self.gateway.upgrade_through(w.last_batch_seq, g);
             while self
                 .awaiting_global
                 .front()
@@ -1040,6 +1102,10 @@ impl Soak {
             firewall: self.firewall,
             nonce_rejects: self.nonce_rejects,
             client_timeouts: self.client_timeouts,
+            client_retries: self.client_retries,
+            gateway_duplicates: self.gateway.duplicates_answered,
+            gateway_entries: self.gateway.len(),
+            gateway_peak: self.gateway_peak,
             outcomes: self.outcomes.clone(),
             windows: self.windows_total,
             windows_by_reason: WindowReasons {
@@ -1366,6 +1432,13 @@ pub struct Report {
     pub nonce_rejects: u64,
     /// Clients that gave up on in-flight requests after hearing nothing (see `progress_at`).
     pub client_timeouts: u64,
+    /// Timed-out clients that first re-sent their last request byte-for-byte.
+    pub client_retries: u64,
+    /// Retries the gateway answered DUPLICATE_COMMITTED with the cached receipt.
+    pub gateway_duplicates: u64,
+    /// Receipts the gateway held at the end, and at most (bounded by request expiry).
+    pub gateway_entries: usize,
+    pub gateway_peak: usize,
     /// Committed outcomes by sequencer verdict and engine result.
     pub outcomes: std::collections::BTreeMap<String, u64>,
     pub windows: u64,

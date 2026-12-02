@@ -122,6 +122,7 @@ fn client(b: &mut Book, a: u32, side: Side, px: u64, cref: u64) {
         price_ticks: px,
         qty: 5,
         client_ref: cref,
+        expires_at_ns: u64::MAX,
     };
     let o = b.apply(&r, ff_book::Verdict::Valid);
     assert!(!matches!(o.status, BookStatus::Rejected(_)), "{o:?}");
@@ -138,6 +139,7 @@ fn sweep(b: &mut Book, side: Side, px: u64, cref: u64) {
         price_ticks: px,
         qty: 100,
         client_ref: 1_000_000 + cref,
+        expires_at_ns: u64::MAX,
     };
     b.apply(&r, ff_book::Verdict::Valid);
 }
