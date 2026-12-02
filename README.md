@@ -1,11 +1,11 @@
-# ff-core — Phase 0 foundations
+# ff-core — Phase 0 foundations and Phase 1 execution core
 
 **Confidential. Internal only.** Contains Family 6 (Batch 1) and Family 4 (Batch 2) implementation
 detail. Do not publish, demo or circulate until the relevant USPTO filing receipts exist (Arch §12).
 Trade-secret (`[TS]`) values are never in this tree; they load at runtime from the sealed store.
 
 Build plan: `Future Flash Platform Build Architecture Plan (v1.1 build).md`, Phase 0 (§11.1).
-Gate status and open decisions: [`docs/phase-0-gate-report.md`](docs/phase-0-gate-report.md).
+Gate status and open decisions: [`docs/phase-0-gate-report.md`](docs/phase-0-gate-report.md), [`docs/phase-1-gate-report.md`](docs/phase-1-gate-report.md).
 
 ## Crates
 
@@ -18,13 +18,20 @@ Gate status and open decisions: [`docs/phase-0-gate-report.md`](docs/phase-0-gat
 | `ff-economics` | D5 multiplier, display/simulation only; nothing may depend on it (lint-enforced) | §6.8, OD-6, D14 | none (kept out of claims) |
 | `ff-accum` | Accounts + orders sparse Merkle trees, totals, Σ; exact sibling witnesses; differential harness; hash behind a trait (SHA-256 placeholder until A9) | §6.9 | Family 4 (Batch 2) |
 | `ff-sealed-config` | `[TS]` register (names only, `config/ts-schema.json`), sealed-bundle loader (integers only, no unknown or missing keys, redacted `Debug`), leak scanner | §3 I9, §12 | — |
+| `ff-wire` | Canonical v1 request encoding, Ed25519 request signatures, batch verification | §6.3, §6.12 | Family 2 |
+| `ff-seq` | Ticketed reorder buffer (64-byte slots as atomic words), cold signature ring, verify-worker CAS, bounded-wait sequencer with τ_v skip | §6.3, §7.1 | Family 2 (Claims 1, 15) |
+| `ff-book` | Integer price-time order book (ladder window + bitmaps, index-linked slab, open-addressed ID map), sequenced risk, fees, before-image undo journal in the 64-byte delta ring | §6.4, §7.3 | Family 2 (Claim 38) |
+| `ff-replica` | n = 3f+1 execute-then-agree BFT: D9 header with dual commitments, follower re-verification, two-phase QCs (secp256k1), view change with journal revert, checkpoints, state transfer, finality receipts; deterministic network simulator | §6.5, §7.4, §7.5 | Family 2 (Claims 39–40) |
+| `ff-ingress` | Rolling-counter pre-filter, lock-free seqlock verdict table, `admit()` disposition, quarantine ring (static verdicts in Phase 1) | §6.1, §7.2 | Family 1 |
+| `ff-hardgate` | Classifier-independent hard-limit gate (separate process; nothing may depend on it) | §6.1 item 5, I2 | Family 1 |
 | `ff-guardrail-lint` | CI gate: Appendix B copy rules, `[TS]` leaks, forbidden crate edges (judgment, economics, hard-gate) | §3 I1/I2/I10, App. B | — |
 
 ## Run
 
 ```sh
-cargo test --workspace                      # 40 tests
+cargo test --workspace --release            # 66 tests
 cargo test -p ff-accum --release            # 20,000-transition replay, 0 divergences
+cargo test -p ff-replica --release -- --nocapture   # BFT simulation: replay, Byzantine leaders, partitions
 cargo run -q -p ff-guardrail-lint -- .      # must print 0 findings
 cargo run --release -q -p ff-crucible-harness --bin ff-parity -- 20000 > parity-$(hostname).json
 python3 -I scripts/parity-compare.py parity-*.json    # Phase 0 cross-machine gate

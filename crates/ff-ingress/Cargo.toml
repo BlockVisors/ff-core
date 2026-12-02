@@ -1,0 +1,13 @@
+[package]
+name = "ff-ingress"
+description = "Ingress quarantine: constant-time pre-filter, lock-free 64-byte seqlock verdict table, admit() disposition, quarantine ring (Arch §6.1; Family 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+
+[lints]
+workspace = true

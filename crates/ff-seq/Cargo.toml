@@ -1,0 +1,18 @@
+[package]
+name = "ff-seq"
+description = "Ticketed reorder buffer, cold signature ring, off-path verify workers and bounded-wait sequencer (Arch §6.3; Family 2, D15)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+ff-wire = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+rand_core = { workspace = true }
+
+[lints]
+workspace = true

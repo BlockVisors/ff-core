@@ -1,0 +1,107 @@
+//! The 64-byte delta ring: results and before-images, reused as the undo journal.
+
+use ff_types::DeltaRecord;
+
+/// Result kinds (client-visible) use `DeltaKind` 0–4. Before-image kinds are internal.
+pub mod kind {
+    pub const REQUEST: u8 = 0;
+    pub const FILL: u8 = 1;
+    pub const REST: u8 = 2;
+    pub const CANCEL: u8 = 3;
+    pub const REJECT: u8 = 4;
+    pub const B_BALANCE: u8 = 16;
+    pub const B_ACCOUNT: u8 = 17;
+    pub const B_ORDER: u8 = 18;
+    pub const B_LEVEL: u8 = 19;
+    pub const B_FREE: u8 = 20;
+    pub const B_IDMAP: u8 = 21;
+    pub const B_MARKET: u8 = 22;
+    pub fn is_result(k: u8) -> bool {
+        k <= REJECT
+    }
+}
+
+pub fn rec(kind: u8) -> DeltaRecord {
+    DeltaRecord {
+        seq_no: 0,
+        kind,
+        _pad0: [0; 7],
+        target_slot: 0,
+        prev_neighbor: 0,
+        next_neighbor: 0,
+        _pad1: 0,
+        prior_remaining: 0,
+        fill_qty: 0,
+        fill_price: 0,
+        account_handle: 0,
+    }
+}
+
+/// Fixed-capacity ring. Logical positions grow forever; storage index = pos % capacity.
+#[derive(Clone)]
+pub struct Journal {
+    ring: Vec<DeltaRecord>,
+    commit_idx: u64,
+    producer_idx: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct JournalFull;
+
+impl Journal {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            ring: vec![rec(0); capacity],
+            commit_idx: 0,
+            producer_idx: 0,
+        }
+    }
+    pub fn commit_idx(&self) -> u64 {
+        self.commit_idx
+    }
+    pub fn producer_idx(&self) -> u64 {
+        self.producer_idx
+    }
+    pub fn free(&self) -> u64 {
+        self.ring.len() as u64 - (self.producer_idx - self.commit_idx)
+    }
+
+    pub fn push(&mut self, mut r: DeltaRecord) -> Result<(), JournalFull> {
+        if self.free() == 0 {
+            return Err(JournalFull);
+        }
+        r.seq_no = self.producer_idx;
+        let n = self.ring.len() as u64;
+        self.ring[(self.producer_idx % n) as usize] = r;
+        self.producer_idx += 1;
+        Ok(())
+    }
+
+    pub fn get(&self, pos: u64) -> &DeltaRecord {
+        assert!(pos >= self.commit_idx && pos < self.producer_idx);
+        &self.ring[(pos % self.ring.len() as u64) as usize]
+    }
+
+    /// Records in [from, to), oldest first.
+    pub fn range(&self, from: u64, to: u64) -> impl Iterator<Item = &DeltaRecord> {
+        (from..to).map(move |p| self.get(p))
+    }
+
+    /// Pops the newest record (used by revert).
+    pub fn pop(&mut self) -> Option<DeltaRecord> {
+        if self.producer_idx == self.commit_idx {
+            return None;
+        }
+        self.producer_idx -= 1;
+        Some(*self.get_unchecked(self.producer_idx))
+    }
+    fn get_unchecked(&self, pos: u64) -> &DeltaRecord {
+        &self.ring[(pos % self.ring.len() as u64) as usize]
+    }
+
+    /// QC reached: everything before `pos` is final and its space reusable.
+    pub fn commit_to(&mut self, pos: u64) {
+        assert!(pos >= self.commit_idx && pos <= self.producer_idx);
+        self.commit_idx = pos;
+    }
+}

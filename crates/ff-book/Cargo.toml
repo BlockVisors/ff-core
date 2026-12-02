@@ -1,0 +1,15 @@
+[package]
+name = "ff-book"
+description = "Deterministic integer state machine: price-time order book, sequenced risk, before-image undo journal (Arch §6.4; Family 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-types = { workspace = true }
+ff-wire = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

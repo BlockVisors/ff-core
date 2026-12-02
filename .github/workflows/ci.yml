@@ -9,12 +9,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 50 }
+        with:
+          fetch-depth: 50
       - run: rustup show   # installs the toolchain pinned in rust-toolchain.toml
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D clippy::float_arithmetic
-      - run: cargo test --workspace
-      - run: cargo test -p ff-accum --release   # long replay, 0% divergence gate
+      # Release mode: the gate tests (accumulator replay, sequencer races, BFT simulation) are
+      # timing- and volume-heavy; debug builds take ~17 minutes on hosted runners.
+      - run: cargo test --workspace --release
       - name: Guardrail lint (files, [TS] leaks, crate graph)
         run: cargo run -q -p ff-guardrail-lint -- .
       - name: Guardrail lint (commit messages)
@@ -23,14 +25,16 @@ jobs:
   parity:
     strategy:
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-14, windows-2022]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: cargo run --release -q -p ff-crucible-harness --bin ff-parity -- 20000 > parity-${{ matrix.runner }}.json
       - uses: actions/upload-artifact@v4
-        with: { name: parity-${{ matrix.runner }}, path: parity-${{ matrix.runner }}.json }
+        with:
+          name: parity-${{ matrix.runner }}
+          path: parity-${{ matrix.runner }}.json
 
   parity-gate:
     needs: parity
@@ -38,5 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { path: parity, merge-multiple: true }
+        with:
+          path: parity
+          merge-multiple: true
       - run: python3 -I scripts/parity-compare.py parity/*.json

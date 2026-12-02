@@ -19,6 +19,14 @@ ff-wasm-runtime = { path = "crates/ff-wasm-runtime" }
 ff-crucible-score = { path = "crates/ff-crucible-score" }
 ff-sealed-config = { path = "crates/ff-sealed-config" }
 ff-accum = { path = "crates/ff-accum" }
+ff-wire = { path = "crates/ff-wire" }
+ff-seq = { path = "crates/ff-seq" }
+ff-book = { path = "crates/ff-book" }
+ff-ingress = { path = "crates/ff-ingress" }
+ff-hardgate = { path = "crates/ff-hardgate" }
+ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
