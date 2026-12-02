@@ -62,14 +62,14 @@
       "name": "mu_f_q16",
       "unit": "Q16",
       "owner": "founder",
-      "used_by": "ff-wasm-runtime",
+      "used_by": "ff-strategy",
       "desc": "Runtime fuel budget margin"
     },
     {
       "name": "mu_m_q16",
       "unit": "Q16",
       "owner": "founder",
-      "used_by": "ff-wasm-runtime",
+      "used_by": "ff-strategy",
       "desc": "Runtime memory cap margin"
     },
     {
@@ -134,6 +134,20 @@
       "owner": "founder",
       "used_by": "ffd-f3-agg",
       "desc": "Minimum distinct terminals as tuned (5-50)"
+    },
+    {
+      "name": "envelope_violation_v",
+      "unit": "count",
+      "owner": "founder",
+      "used_by": "ff-strategy",
+      "desc": "Envelope breaches tolerated within the window before SUSPENDED (V)"
+    },
+    {
+      "name": "envelope_window",
+      "unit": "invocations",
+      "owner": "founder",
+      "used_by": "ff-strategy",
+      "desc": "Window length W over which envelope breaches are counted"
     }
   ]
 }

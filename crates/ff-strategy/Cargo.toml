@@ -1,0 +1,26 @@
+[package]
+name = "ff-strategy"
+description = "Strategy runtime: credential cache, fail-closed admission, envelope enforcement, module upgrade at batch boundaries (Arch §6.6, Family 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-wasm-runtime = { workspace = true }
+ff-sealed-config = { workspace = true }
+ff-book = { workspace = true }
+ff-wire = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+wat = "1"
+ff-crucible-harness = { workspace = true }
+ff-crucible-score = { workspace = true }
+ff-attestor = { workspace = true }
+rand_core = { workspace = true }

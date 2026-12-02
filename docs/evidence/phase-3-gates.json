@@ -1,0 +1,71 @@
+{
+  "attestor_agreement": {
+    "disagreeing_modules": [],
+    "disagreement_permille": 0,
+    "disagreements": 0,
+    "m": 5,
+    "modules_evaluated": 32,
+    "note": "in-process nodes with independent engines and corpus copies; cross-machine agreement is the CI parity matrix",
+    "pairwise_comparisons": 128
+  },
+  "elapsed_s": 41,
+  "false_suspension": {
+    "attested_fuel_p99": 2952,
+    "attested_peak_pages": 1,
+    "derived_fuel_budget": 4428,
+    "derived_mem_cap_pages": 2,
+    "envelope_violations": 0,
+    "events_per_replay": 25000,
+    "false_suspension_permille": 0,
+    "invocations": 500000,
+    "module": "reference_mm (honest)",
+    "replay_mix": {
+      "corpus_shock_tail_permille": 50,
+      "shock_tail_permille": 80
+    },
+    "replays": 20,
+    "suspended_replays": 0,
+    "violation_ppm": 0
+  },
+  "host": {
+    "arch": "x86_64",
+    "os": "linux"
+  },
+  "metering_overhead": {
+    "fuel_per_invocation": 540009,
+    "invocations": 2000,
+    "metered_median_ns": 37838,
+    "note": "dev VM wall clock; reference-hardware (A13) measurement pending",
+    "overhead_permille": 447,
+    "unmetered_median_ns": 26135,
+    "workload": "20,000-iteration integer/memory loop, no host calls"
+  },
+  "mutation_suite": [
+    {
+      "credential_binding": "every mutant has a different module_hash, so no mutant is admitted under the original credential",
+      "detected_by_outputs": 11,
+      "detected_by_state_digest": 18,
+      "digest_detection_permille_of_all": 947,
+      "likely_equivalent": 8,
+      "module": "reference_classifier",
+      "mutants_invalid_wat": 0,
+      "mutants_valid": 19,
+      "output_detection_permille_of_non_equivalent": 1000,
+      "survivors": []
+    },
+    {
+      "credential_binding": "every mutant has a different module_hash, so no mutant is admitted under the original credential",
+      "detected_by_outputs": 37,
+      "detected_by_state_digest": 39,
+      "digest_detection_permille_of_all": 735,
+      "likely_equivalent": 16,
+      "module": "reference_mm",
+      "mutants_invalid_wat": 0,
+      "mutants_valid": 53,
+      "output_detection_permille_of_non_equivalent": 1000,
+      "survivors": []
+    }
+  ],
+  "parameter_source": "synthetic",
+  "scale": 1
+}

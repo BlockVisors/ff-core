@@ -1,0 +1,51 @@
+;; Reference market-making module for the strategy host interface (synthetic, public).
+;; Quotes one tick inside a wide spread (PostOnly, qty 1); pauses when judgment question 7 holds
+;; a present negative value; spread offset comes from param 1 (default 1). A small integer loop
+;; proportional to the spread gives a realistic, input-dependent fuel profile.
+(module
+  (import "ff" "read_book" (func $book (param i32 i32) (result i32)))
+  (import "ff" "read_position" (func $pos (param i32 i32) (result i32)))
+  (import "ff" "read_param" (func $param (param i32) (result i64)))
+  (import "ff" "read_judgment" (func $judg (param i32) (result i64)))
+  (import "ff" "emit_order" (func $order (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $ref (mut i64) (i64.const 1))
+  (global $acc (mut i64) (i64.const 0))
+  (func $quote (param $side i32) (param $px i64) (param $qty i64)
+    (i64.store (i32.const 128) (i64.const 0))
+    (i32.store8 (i32.const 129) (local.get $side))
+    (i32.store8 (i32.const 130) (i32.const 1))
+    (i64.store (i32.const 136) (local.get $px))
+    (i64.store (i32.const 144) (local.get $qty))
+    (i64.store (i32.const 152) (global.get $ref))
+    (global.set $ref (i64.add (global.get $ref) (i64.const 1)))
+    (drop (call $order (i32.const 128) (i32.const 32))))
+  (func (export "process") (result i32)
+    (local $bid i64) (local $ask i64) (local $spread i64) (local $j i64) (local $n i64)
+    (if (i32.ne (call $book (i32.const 0) (i32.const 32)) (i32.const 32))
+      (then (return (i32.const 1))))
+    (drop (call $pos (i32.const 64) (i32.const 32)))
+    (local.set $bid (i64.load (i32.const 0)))
+    (local.set $ask (i64.load (i32.const 16)))
+    (if (i32.or (i64.eqz (local.get $bid)) (i64.eqz (local.get $ask)))
+      (then (return (i32.const 0))))
+    (local.set $j (call $judg (i32.const 7)))
+    (if (i32.and (i64.ne (local.get $j) (i64.const -9223372036854775808))
+                 (i64.lt_s (local.get $j) (i64.const 0)))
+      (then (return (i32.const 0))))
+    (local.set $spread (call $param (i32.const 1)))
+    (if (i64.eq (local.get $spread) (i64.const -9223372036854775808))
+      (then (local.set $spread (i64.const 1))))
+    ;; input-dependent work: (ask - bid) mod 256 iterations
+    (local.set $n (i64.rem_u (i64.sub (local.get $ask) (local.get $bid)) (i64.const 256)))
+    (block $done
+      (loop $l
+        (br_if $done (i64.eqz (local.get $n)))
+        (global.set $acc (i64.add (i64.mul (global.get $acc) (i64.const 31)) (local.get $n)))
+        (local.set $n (i64.sub (local.get $n) (i64.const 1)))
+        (br $l)))
+    (if (i64.gt_u (i64.sub (local.get $ask) (local.get $bid)) (i64.mul (local.get $spread) (i64.const 2)))
+      (then
+        (call $quote (i32.const 0) (i64.add (local.get $bid) (local.get $spread)) (i64.const 1))
+        (call $quote (i32.const 1) (i64.sub (local.get $ask) (local.get $spread)) (i64.const 1))))
+    (i32.const 0)))

@@ -1,0 +1,18 @@
+{
+  "name": "ff-contracts",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "Future Flash settlement-side contracts (testnet). BUSL-1.1 sources; internal and confidential until filing.",
+  "scripts": {
+    "build": "hardhat compile",
+    "test": "hardhat test"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",
+    "@nomicfoundation/hardhat-ethers": "^3",
+    "chai": "^4",
+    "ethers": "^6",
+    "hardhat": "^2.30.0",
+    "solc": "0.8.28"
+  }
+}

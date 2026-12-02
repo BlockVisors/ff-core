@@ -1,0 +1,23 @@
+[package]
+name = "ff-p3-gates"
+description = "Phase 3 gate measurements: metering overhead, mutation suite, false suspensions, attestor agreement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-attestor = { workspace = true }
+ff-crucible-harness = { workspace = true }
+ff-crucible-score = { workspace = true }
+ff-sealed-config = { workspace = true }
+ff-strategy = { workspace = true }
+ff-wasm-runtime = { workspace = true }
+wasmtime = { workspace = true }
+sha2 = { workspace = true }
+serde_json = { workspace = true }
+wat = "1"
+
+[lints]
+workspace = true

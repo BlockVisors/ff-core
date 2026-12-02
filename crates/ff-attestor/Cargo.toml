@@ -1,0 +1,24 @@
+[package]
+name = "ff-attestor"
+description = "Crucible attestor nodes, t-of-m issuance, corpus commit-reveal (Arch §6.7, Family 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-crucible-harness = { workspace = true }
+ff-crucible-score = { workspace = true }
+ff-wasm-runtime = { workspace = true }
+sha2 = { workspace = true }
+k256 = { workspace = true }
+sha3 = { workspace = true }
+chacha20poly1305 = "0.10"
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+wat = "1"
