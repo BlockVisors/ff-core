@@ -32,6 +32,9 @@ pub struct FinalityReceipt {
     pub qc_hash: [u8; 32],
     pub local_commit_time_ns: u64,
     pub global: Option<Global>,
+    /// The request's signed expiry (request format v2): the gateway keeps this receipt for
+    /// duplicate answers until then.
+    pub expires_at_ns: u64,
 }
 
 pub fn build(
@@ -58,6 +61,7 @@ pub fn build(
         qc_hash,
         local_commit_time_ns: commit_time_ns,
         global: None,
+        expires_at_ns: req.req.expires_at_ns,
     }
 }
 

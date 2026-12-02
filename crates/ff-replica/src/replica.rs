@@ -42,9 +42,69 @@ pub struct Checkpoint {
 /// Committed requests whose nonce the account has not yet consumed (they were rejected ahead
 /// of the account's nonce), keyed (trader, nonce, digest). Requests the engine executed, or
 /// whose nonce the account has passed, can never execute again, so these are the only ones a
-/// late replay could still land. The set shrinks as accounts advance; it is what lets the
-/// replica forget request digests behind the retained window without reopening replays.
-type Unspent = BTreeSet<(u32, u64, [u8; 32])>;
+/// late replay could still land. An entry leaves the set when the account's nonce passes it
+/// or when batch time passes its signed expiry (a replay after that is refused as expired),
+/// so the set is bounded by time as well as by account state (open item H-1).
+#[derive(Clone, Default)]
+struct Unspent {
+    by_key: BTreeMap<(u32, u64, [u8; 32]), u64>,
+    by_expiry: BTreeSet<(u64, u32, u64, [u8; 32])>,
+}
+
+impl Unspent {
+    fn insert(&mut self, t: u32, nonce: u64, d: [u8; 32], expires: u64) {
+        if self.by_key.insert((t, nonce, d), expires).is_none() {
+            self.by_expiry.insert((expires, t, nonce, d));
+        }
+    }
+    fn contains(&self, t: u32, nonce: u64, d: &[u8; 32]) -> bool {
+        self.by_key.contains_key(&(t, nonce, *d))
+    }
+    fn remove(&mut self, k: (u32, u64, [u8; 32])) {
+        if let Some(e) = self.by_key.remove(&k) {
+            self.by_expiry.remove(&(e, k.0, k.1, k.2));
+        }
+    }
+    /// Account `t` has consumed every nonce below `n`.
+    fn spend_below(&mut self, t: u32, n: u64) {
+        let spent: Vec<_> = self
+            .by_key
+            .range((t, 0, [0; 32])..(t, n, [0; 32]))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in spent {
+            self.remove(k);
+        }
+    }
+    /// Batch time reached `now`: anything that expired before it can no longer execute.
+    fn expire_before(&mut self, now: u64) {
+        while let Some(&(e, t, n, d)) = self.by_expiry.first() {
+            if e >= now {
+                break;
+            }
+            self.by_expiry.pop_first();
+            self.by_key.remove(&(t, n, d));
+        }
+    }
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+}
+
+const EVICT_EVERY_NS: u64 = 100_000_000;
+
+/// What the replica did with a submitted request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Queued,
+    /// Already waiting in the mempool.
+    DuplicatePending,
+    /// Byte-identical to a request this replica has committed (the gateway answers with the
+    /// earlier receipt: DUPLICATE_COMMITTED).
+    DuplicateCommitted,
+    /// Past its signed expiry by this replica's latest batch time.
+    Expired,
+}
 
 pub enum To {
     All,
@@ -86,6 +146,9 @@ pub struct Replica {
     arrivals: u64,
     committed_digests: BTreeSet<[u8; 32]>,
     unspent: Unspent,
+    /// Batch time of the last committed batch (the replica's only notion of "now" for expiry).
+    last_batch_time: u64,
+    next_evict_ns: u64,
     last_progress_ns: u64,
     vc_backoff: u64,
     pub behavior: Behavior,
@@ -106,6 +169,25 @@ pub struct Replica {
     pub check_reverts: bool,
     pub revert_root_mismatches: u64,
     genesis_root: [u8; 32],
+}
+
+/// Deterministic verdict for one sequenced request, from the batch's own time (never a local
+/// clock): skipped at τ_v, outside its signed validity window, bad signature, or valid. Every
+/// replica, follower and prover derives the same verdict from the same batch.
+pub fn verdict(r: &SignedRequest, skipped: bool, batch_time_ns: u64) -> Verdict {
+    if skipped {
+        return Verdict::Skipped;
+    }
+    match r.req.check_expiry(batch_time_ns) {
+        Err(ff_wire::ExpiryError::Expired) => return Verdict::Expired,
+        Err(ff_wire::ExpiryError::TooFar) => return Verdict::ExpiryTooFar,
+        Ok(()) => {}
+    }
+    if r.verify() {
+        Verdict::Valid
+    } else {
+        Verdict::Invalid
+    }
 }
 
 pub fn quorum(n: u32) -> usize {
@@ -154,7 +236,9 @@ impl Replica {
             mempool: BTreeMap::new(),
             arrivals: 0,
             committed_digests: BTreeSet::new(),
-            unspent: BTreeSet::new(),
+            unspent: Unspent::default(),
+            last_batch_time: 0,
+            next_evict_ns: 0,
             last_progress_ns: 0,
             vc_backoff: 1,
             behavior: Behavior::Honest,
@@ -233,18 +317,27 @@ impl Replica {
         &self.log
     }
 
-    pub fn submit(&mut self, r: SignedRequest) {
+    pub fn submit(&mut self, r: SignedRequest) -> Admission {
         let d = r.req.digest();
         if self.committed_digests.contains(&d)
-            || self.mempool.contains_key(&d)
-            || self
-                .unspent
-                .contains(&(r.req.trader_handle, r.req.nonce, d))
+            || self.unspent.contains(r.req.trader_handle, r.req.nonce, &d)
         {
-            return;
+            return Admission::DuplicateCommitted;
+        }
+        if self.mempool.contains_key(&d) {
+            return Admission::DuplicatePending;
+        }
+        if r.req.expires_at_ns < self.last_batch_time {
+            return Admission::Expired;
         }
         self.arrivals += 1;
         self.mempool.insert(d, (self.arrivals, r));
+        Admission::Queued
+    }
+
+    /// Drop mempool entries that expired before `now` (they could only be refused as expired).
+    fn evict_expired(&mut self, now: u64) {
+        self.mempool.retain(|_, (_, r)| r.req.expires_at_ns >= now);
     }
 
     /// Deterministic stand-in for the leader sequencer's τ_v decision.
@@ -252,20 +345,11 @@ impl Replica {
         r.req.digest()[0] % 97 == 0
     }
 
-    fn execute(&mut self, body: &BatchBody) -> Vec<Outcome> {
+    fn execute(&mut self, body: &BatchBody, batch_time_ns: u64) -> Vec<Outcome> {
         body.requests
             .iter()
             .zip(&body.skipped)
-            .map(|(r, &skip)| {
-                let v = if skip {
-                    Verdict::Skipped
-                } else if r.verify() {
-                    Verdict::Valid
-                } else {
-                    Verdict::Invalid
-                };
-                self.engine.apply(&r.req, v)
-            })
+            .map(|(r, &skip)| self.engine.apply(&r.req, verdict(r, skip, batch_time_ns)))
             .collect()
     }
 
@@ -285,6 +369,10 @@ impl Replica {
     // ------------------------------------------------------------------ timers
 
     pub fn tick(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
+        if now >= self.next_evict_ns {
+            self.evict_expired(now);
+            self.next_evict_ns = now + EVICT_EVERY_NS;
+        }
         if self.last_progress_ns == 0 || self.progress_mark {
             self.last_progress_ns = now;
             self.progress_mark = false;
@@ -349,7 +437,13 @@ impl Replica {
         let (body, batch_time) = match reuse {
             Some((h, b)) => (b, h.batch_time_ns),
             None => {
-                let mut items: Vec<(u64, SignedRequest)> = self.mempool.values().cloned().collect();
+                // Never propose what this batch would only refuse as expired.
+                let mut items: Vec<(u64, SignedRequest)> = self
+                    .mempool
+                    .values()
+                    .filter(|(_, r)| r.req.expires_at_ns >= now)
+                    .cloned()
+                    .collect();
                 items.sort_by_key(|x| x.0);
                 let reqs: Vec<SignedRequest> = items
                     .into_iter()
@@ -368,7 +462,7 @@ impl Replica {
         };
         let mark = self.engine.journal.producer_idx();
         let first_seq_no = mark;
-        let outcomes = self.execute(&body);
+        let outcomes = self.execute(&body, batch_time);
         let mut rc = self
             .engine
             .result_commitment(mark, self.engine.journal.producer_idx());
@@ -405,16 +499,7 @@ impl Replica {
             shadow.revert_to(mark);
             let m2 = shadow.journal.producer_idx();
             for (r, &s) in alt.requests.iter().zip(&alt.skipped) {
-                shadow.apply(
-                    &r.req,
-                    if s {
-                        Verdict::Skipped
-                    } else if r.verify() {
-                        Verdict::Valid
-                    } else {
-                        Verdict::Invalid
-                    },
-                );
+                shadow.apply(&r.req, verdict(r, s, batch_time));
             }
             let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
             let h2 = BatchHeader {
@@ -511,16 +596,7 @@ impl Replica {
         shadow.revert_to(s.mark);
         let m2 = shadow.journal.producer_idx();
         for (r, &k) in alt.requests.iter().zip(&alt.skipped) {
-            shadow.apply(
-                &r.req,
-                if k {
-                    Verdict::Skipped
-                } else if r.verify() {
-                    Verdict::Valid
-                } else {
-                    Verdict::Invalid
-                },
-            );
+            shadow.apply(&r.req, verdict(r, k, s.header.batch_time_ns));
         }
         let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
         let h2 = BatchHeader {
@@ -654,7 +730,7 @@ impl Replica {
             return bad(self, "neighbor_refs must be empty in v1");
         }
         let mark = self.engine.journal.producer_idx();
-        let outcomes = self.execute(&body); // re-verifies every signature (D2)
+        let outcomes = self.execute(&body, header.batch_time_ns); // re-verifies every signature (D2)
         let rc = self
             .engine
             .result_commitment(mark, self.engine.journal.producer_idx());
@@ -718,7 +794,7 @@ impl Replica {
             {
                 self.revert_spec();
                 let mark = self.engine.journal.producer_idx();
-                let outcomes = self.execute(&b);
+                let outcomes = self.execute(&b, h.batch_time_ns);
                 let rc = self
                     .engine
                     .result_commitment(mark, self.engine.journal.producer_idx());
@@ -811,21 +887,17 @@ impl Replica {
             let t = r.req.trader_handle;
             if let Some(n) = self.engine.try_nonce(t) {
                 if r.req.nonce >= n {
-                    self.unspent.insert((t, r.req.nonce, r.req.digest()));
+                    self.unspent
+                        .insert(t, r.req.nonce, r.req.digest(), r.req.expires_at_ns);
                 }
                 touched.insert((t, n));
             }
         }
         for (t, n) in touched {
-            let spent: Vec<_> = self
-                .unspent
-                .range((t, 0, [0; 32])..(t, n, [0; 32]))
-                .copied()
-                .collect();
-            for k in spent {
-                self.unspent.remove(&k);
-            }
+            self.unspent.spend_below(t, n);
         }
+        self.last_batch_time = self.last_batch_time.max(header.batch_time_ns);
+        self.unspent.expire_before(self.last_batch_time);
         let seq = header.batch_seq;
         self.log.push((header, body, qc));
         self.votes.retain(|(_, s, _), _| *s > seq);
@@ -1010,7 +1082,7 @@ impl Replica {
             }
             self.revert_spec();
             let mark = self.engine.journal.producer_idx();
-            let outs = self.execute(&b);
+            let outs = self.execute(&b, h.batch_time_ns);
             let rc = self
                 .engine
                 .result_commitment(mark, self.engine.journal.producer_idx());
@@ -1062,7 +1134,7 @@ impl Replica {
         self.mempool.retain(|d, (_, r)| {
             let t = r.req.trader_handle;
             engine.try_nonce(t).is_none_or(|n| r.req.nonce >= n)
-                && !unspent.contains(&(t, r.req.nonce, *d))
+                && !unspent.contains(t, r.req.nonce, d)
         });
         self.votes.clear();
         self.snapshots.retain(|s, _| *s > c.batch_seq);
@@ -1138,6 +1210,7 @@ mod tests {
             price_ticks: 1_100,
             qty: 1,
             client_ref: 1,
+            expires_at_ns: 30_000_000_000,
         };
         let ck = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         leader.submit(SignedRequest::sign(req, &ck));

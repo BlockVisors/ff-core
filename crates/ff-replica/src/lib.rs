@@ -20,6 +20,7 @@
 //! `batch_chain_commitment` uses a SHA-256 chain as a placeholder until the Poseidon-family
 //! permutation is fixed with the cryptographer (A9). Votes and QCs are secp256k1 ECDSA (OD-7).
 
+pub mod gateway;
 pub mod msg;
 pub mod receipt;
 pub mod replica;

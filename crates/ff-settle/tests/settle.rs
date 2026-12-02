@@ -270,7 +270,8 @@ fn golden_settlement_vectors() {
                          "amount": dep.amount.to_string(), "head": hex(&deposit_next(&[0; 32], &dep)) },
             "withdrawal": { "account": hex(&wd.account), "token": hex(&wd.token), "domain": wd.domain,
                             "amount": wd.amount.to_string(), "head": hex(&withdrawal_next(&[0; 32], &wd)) },
-            "forced": { "digest": hex(&[8u8; 32]), "head": hex(&forced_next(&[0; 32], &[8u8; 32])) },
+            "forced": { "digest": hex(&[8u8; 32]), "verdict": 1,
+                        "head": hex(&forced_next(&[0; 32], &[8u8; 32], 1)) },
         },
     });
     let text = serde_json::to_string_pretty(&j).unwrap() + "\n";

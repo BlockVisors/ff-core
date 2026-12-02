@@ -44,12 +44,14 @@ pub fn encode_intent(
     o
 }
 
-/// Converts a module's output into requests. Malformed intents are dropped and counted.
+/// Converts a module's output into requests. Malformed intents are dropped and counted. Every
+/// request carries the signed expiry the runner chose (request format v2).
 pub fn to_requests(
     output: &[u8],
     account: u32,
     market: u32,
     mut next_nonce: u64,
+    expires_at_ns: u64,
 ) -> (Vec<Request>, u32) {
     let mut reqs = Vec::new();
     let mut bad = 0;
@@ -66,6 +68,7 @@ pub fn to_requests(
                     price_ticks,
                     qty,
                     client_ref,
+                    expires_at_ns,
                 });
                 next_nonce += 1;
             }

@@ -46,8 +46,13 @@ pub fn withdrawal_next(head: &[u8; 32], w: &Withdrawal) -> [u8; 32] {
     ])
 }
 
-pub fn forced_next(head: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
-    keccak(&[&[0x12], head, digest])
+/// Per-entry verdict a window reports for a covered forced entry (bound into the chain; the
+/// contract refunds the bond for APPLIED and retains it for INVALID).
+pub const FORCED_APPLIED: u8 = 0;
+pub const FORCED_INVALID: u8 = 1;
+
+pub fn forced_next(head: &[u8; 32], digest: &[u8; 32], verdict: u8) -> [u8; 32] {
+    keccak(&[&[0x12], head, digest, &[verdict]])
 }
 
 pub fn fold<T>(start: [u8; 32], xs: &[T], f: impl Fn(&[u8; 32], &T) -> [u8; 32]) -> [u8; 32] {

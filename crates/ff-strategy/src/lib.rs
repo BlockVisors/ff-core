@@ -92,6 +92,8 @@ pub struct StrategyRuntime {
 }
 
 const NS_PER_S: u64 = 1_000_000_000;
+/// Lifetime of a module-generated request, from the batch that produced it (request format v2).
+pub const MODULE_INTENT_TTL_NS: u64 = 2 * NS_PER_S;
 
 impl StrategyRuntime {
     pub fn new(
@@ -313,8 +315,14 @@ impl StrategyRuntime {
             }
             return Vec::new();
         }
-        let (reqs, bad) =
-            intent::to_requests(&output, slot.account, market, book.nonce(slot.account));
+        let (reqs, bad) = intent::to_requests(
+            &output,
+            slot.account,
+            market,
+            book.nonce(slot.account),
+            // Module intents are sequenced at this batch; give them the minimum useful life.
+            batch_time_ns.saturating_add(MODULE_INTENT_TTL_NS),
+        );
         if bad > 0 {
             self.events.push(RuntimeEvent::MalformedIntents {
                 market,

@@ -80,12 +80,16 @@ impl ReorderSlot {
     }
 }
 
-/// ColdSignatureSlot (128 B v1). Separate ring. The 256 B dual-signature variant is reserved for Family 4.
+/// ColdSignatureSlot (128 B, request format v2). Separate ring. The 256 B dual-signature
+/// variant is reserved for Family 4. v2 keeps the size: the signed expiry takes 8 of the 32
+/// bytes v1 spent on a copy of the digest, which was never trusted (verifiers recompute it).
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct ColdSignatureSlot {
     pub pubkey: [u8; 32],
-    pub digest: [u8; 32],
+    pub expires_at_ns: u64,
+    /// First 24 bytes of the request digest: a lookup hint only, never trusted.
+    pub digest_prefix: [u8; 24],
     pub signature: [u8; 64],
 }
 const _: () = assert!(core::mem::size_of::<ColdSignatureSlot>() == 128);

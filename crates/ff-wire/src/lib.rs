@@ -1,16 +1,31 @@
-//! Canonical request encoding (v1) and client signatures.
+//! Canonical request encoding (v2) and client signatures.
 //!
-//! v1 requests carry only an Ed25519 signature over the canonical bytes (Arch §6.3). The
-//! circuit-friendly EdDSA key and second signature arrive with Family 4 as request format v2.
+//! v2 requests carry only an Ed25519 signature over the canonical bytes (Arch §6.3). v2 adds a
+//! signed `expires_at_ns` to v1 (dg decision 2026-12-02, open item H-1): every request is unique
+//! by (account, nonce, expiry, fields), the state machine refuses it once batch time passes the
+//! expiry, and nodes can forget it after that. The circuit-friendly EdDSA key and second
+//! signature arrive with Family 4 as request format v3.
 //! The gateway normalizes FIX/WebSocket input to this encoding and never alters signed fields.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ff_types::{ColdSignatureSlot, ReorderSlot};
 use sha2::{Digest, Sha256};
 
-pub const REQUEST_FORMAT: u8 = 1;
-pub const DOMAIN: &[u8] = b"ff-request/v1";
-pub const ENCODED_LEN: usize = 1 + 4 + 8 + 4 + 1 + 1 + 1 + 8 + 8 + 8; // 44
+pub const REQUEST_FORMAT: u8 = 2;
+pub const DOMAIN: &[u8] = b"ff-request/v2";
+pub const ENCODED_LEN: usize = 1 + 4 + 8 + 4 + 1 + 1 + 1 + 8 + 8 + 8 + 8; // 52
+/// Longest a request may stay valid, measured from the batch time that sequences it. Bounds how
+/// long any node must remember a request to refuse its replay.
+pub const MAX_TTL_NS: u64 = 60_000_000_000;
+
+/// Why a request is outside its validity window at a given batch time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiryError {
+    /// Batch time is past `expires_at_ns`.
+    Expired,
+    /// `expires_at_ns` is further than `MAX_TTL_NS` beyond the batch time.
+    TooFar,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -67,9 +82,22 @@ pub struct Request {
     pub price_ticks: u64,
     pub qty: u64,
     pub client_ref: u64,
+    /// Signed expiry (ns, same clock as batch time). Valid while `batch_time <= expires_at_ns`.
+    pub expires_at_ns: u64,
 }
 
 impl Request {
+    /// Deterministic validity check against a batch's time (never a local clock).
+    pub fn check_expiry(&self, batch_time_ns: u64) -> Result<(), ExpiryError> {
+        if batch_time_ns > self.expires_at_ns {
+            Err(ExpiryError::Expired)
+        } else if self.expires_at_ns - batch_time_ns > MAX_TTL_NS {
+            Err(ExpiryError::TooFar)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn encode(&self) -> [u8; ENCODED_LEN] {
         let mut o = [0u8; ENCODED_LEN];
         let mut i = 0;
@@ -85,6 +113,7 @@ impl Request {
         put(&self.price_ticks.to_be_bytes());
         put(&self.qty.to_be_bytes());
         put(&self.client_ref.to_be_bytes());
+        put(&self.expires_at_ns.to_be_bytes());
         o
     }
 
@@ -96,8 +125,9 @@ impl Request {
             .into()
     }
 
-    /// Hot image fields (everything except arrival time, cold index and state word).
-    pub fn from_slot(s: &ReorderSlot) -> Option<Self> {
+    /// Hot image fields (everything except arrival time, cold index and state word), plus the
+    /// expiry, which lives in the cold slot so the hot record stays one 64-byte line (D15).
+    pub fn from_slot(s: &ReorderSlot, c: &ColdSignatureSlot) -> Option<Self> {
         Some(Self {
             trader_handle: s.trader_handle,
             nonce: s.nonce,
@@ -108,6 +138,7 @@ impl Request {
             price_ticks: s.price_ticks,
             qty: s.qty,
             client_ref: s.client_ref,
+            expires_at_ns: c.expires_at_ns,
         })
     }
 }
@@ -130,9 +161,11 @@ impl SignedRequest {
         }
     }
     pub fn cold(&self) -> ColdSignatureSlot {
+        let d = self.req.digest();
         ColdSignatureSlot {
             pubkey: self.pubkey,
-            digest: self.req.digest(),
+            expires_at_ns: self.req.expires_at_ns,
+            digest_prefix: d[..24].try_into().expect("24 bytes"),
             signature: self.signature,
         }
     }
@@ -182,6 +215,7 @@ mod tests {
             price_ticks: 100,
             qty: 5,
             client_ref: 9,
+            expires_at_ns: 1_000,
         }
     }
     #[test]
@@ -201,8 +235,31 @@ mod tests {
     #[test]
     fn encoding_is_fixed() {
         let e = req().encode();
-        assert_eq!(e.len(), 44);
+        assert_eq!(e.len(), 52);
         assert_eq!(e[0], REQUEST_FORMAT);
         assert_eq!(&e[1..5], &7u32.to_be_bytes());
+        assert_eq!(&e[44..52], &1_000u64.to_be_bytes());
+    }
+
+    #[test]
+    fn expiry_changes_the_digest_and_bounds_validity() {
+        let a = req();
+        let b = Request {
+            expires_at_ns: 1_001,
+            ..a
+        };
+        assert_ne!(
+            a.digest(),
+            b.digest(),
+            "same intent, new expiry: a new request"
+        );
+        assert_eq!(a.check_expiry(1_000), Ok(()));
+        assert_eq!(a.check_expiry(1_001), Err(ExpiryError::Expired));
+        let far = Request {
+            expires_at_ns: 10 + MAX_TTL_NS + 1,
+            ..a
+        };
+        assert_eq!(far.check_expiry(10), Err(ExpiryError::TooFar));
+        assert_eq!(far.check_expiry(11), Ok(()));
     }
 }

@@ -56,6 +56,7 @@ impl Trader {
             price_ticks: px,
             qty,
             client_ref: cref,
+            expires_at_ns: u64::MAX,
         };
         self.nonce += 1;
         r
@@ -338,6 +339,7 @@ fn random_req(r: &mut Lcg, nonces: &mut [u64; 9]) -> (Request, Verdict) {
         price_ticks: px,
         qty: 1 + r.next() % 50,
         client_ref: r.next() % 40,
+        expires_at_ns: u64::MAX,
     };
     (req, verdict)
 }

@@ -119,6 +119,7 @@ fn workload(n: usize, seed: u64) -> Vec<SignedRequest> {
                 price_ticks: px,
                 qty: 1 + r.next() % 40,
                 client_ref: (i as u64) % 23,
+                expires_at_ns: 30_000_000_000,
             };
             let mut s = SignedRequest::sign(req, &keys[id]);
             if r.next() % 100 == 0 {
@@ -440,4 +441,130 @@ fn bounded_retention_with_checkpoint_catch_up() {
         assert!(receipts <= bound * 64 && digests <= bound * 64);
         assert!(votes <= 16 && snaps <= 4);
     }
+}
+
+/// H-1: the signed expiry bounds validity. A request whose expiry is behind the batch time is
+/// refused (or rejected Expired if a batch carried it), one signed too far ahead is rejected
+/// ExpiryTooFar, neither consumes the nonce, and a byte-identical retry of a committed request is
+/// reported as DUPLICATE_COMMITTED instead of re-entering the mempool.
+#[test]
+fn signed_expiry_bounds_validity_and_replays() {
+    use ff_replica::replica::Admission;
+    let key = EdKey::from_bytes(&[101; 32]);
+    let req = |nonce: u64, expires_at_ns: u64| {
+        SignedRequest::sign(
+            Request {
+                trader_handle: 1,
+                nonce,
+                market_id: 0,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                kind: Kind::New,
+                price_ticks: 1_000,
+                qty: 1,
+                client_ref: nonce,
+                expires_at_ns,
+            },
+            &key,
+        )
+    };
+    let mut s = sim(41, &[]);
+    let ok = req(0, 30_000_000_000);
+    for rep in &mut s.replicas {
+        assert_eq!(rep.submit(ok), Admission::Queued);
+    }
+    s.run_until(s.now + 50 * MS, 250_000);
+    // A retry of the committed request is a duplicate, not a second order.
+    for rep in &mut s.replicas {
+        assert_eq!(rep.submit(ok), Admission::DuplicateCommitted);
+    }
+    // Expired against the replicas' latest batch time: refused at admission.
+    let stale = req(1, 1);
+    for rep in &mut s.replicas {
+        assert_eq!(rep.submit(stale), Admission::Expired);
+    }
+    // Signed further ahead than MAX_TTL_NS: committed, rejected, nonce not consumed.
+    let far = req(1, s.now + ff_wire::MAX_TTL_NS + 10 * 1_000_000_000);
+    for rep in &mut s.replicas {
+        assert_eq!(rep.submit(far), Admission::Queued);
+    }
+    s.run_until(s.now + 50 * MS, 250_000);
+    let next = req(1, 30_000_000_000);
+    for rep in &mut s.replicas {
+        assert_eq!(rep.submit(next), Admission::Queued);
+    }
+    s.run_until(s.now + 50 * MS, 250_000);
+    let r = &s.replicas[1].receipts;
+    let by = |d: [u8; 32]| r.iter().find(|x| x.receipt_id == d).map(|x| x.status);
+    assert_eq!(by(ok.req.digest()), Some(ff_book::Status::Accepted));
+    assert_eq!(
+        by(far.req.digest()),
+        Some(ff_book::Status::Rejected(
+            ff_book::RejectReason::ExpiryTooFar
+        ))
+    );
+    assert_eq!(by(stale.req.digest()), None);
+    assert_eq!(
+        by(next.req.digest()),
+        Some(ff_book::Status::Accepted),
+        "nonce 1 was still free after the ExpiryTooFar reject"
+    );
+    assert_safety(&s);
+}
+
+/// The replay set is bounded by expiry: requests committed ahead of their account nonce sit in
+/// the unspent set only until their signed expiry passes the batch time.
+#[test]
+fn unspent_set_pruned_after_expiry() {
+    let key = EdKey::from_bytes(&[102; 32]);
+    let mut s = sim(43, &[]);
+    // Nonces 5..25 arrive before 0..4: committed but unspendable, expiring at 200 ms.
+    for n in 5..25u64 {
+        let r = SignedRequest::sign(
+            Request {
+                trader_handle: 2,
+                nonce: n,
+                market_id: 0,
+                side: Side::Sell,
+                order_type: OrderType::Limit,
+                kind: Kind::New,
+                price_ticks: 2_000,
+                qty: 1,
+                client_ref: n,
+                expires_at_ns: 200 * MS,
+            },
+            &key,
+        );
+        for rep in &mut s.replicas {
+            rep.submit(r);
+        }
+    }
+    s.run_until(s.now + 50 * MS, 250_000);
+    let held = s.replicas[1].retained()[6];
+    assert!(held > 0, "ahead-of-nonce requests are held as unspent");
+    s.run_until(400 * MS, 250_000);
+    // Batch time must advance past the expiry for pruning: submit an unrelated request.
+    let tick = SignedRequest::sign(
+        Request {
+            trader_handle: 3,
+            nonce: 0,
+            market_id: 0,
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            kind: Kind::New,
+            price_ticks: 1,
+            qty: 1,
+            client_ref: 0,
+            expires_at_ns: 30_000_000_000,
+        },
+        &EdKey::from_bytes(&[103; 32]),
+    );
+    for rep in &mut s.replicas {
+        rep.submit(tick);
+    }
+    s.run_until(s.now + 50 * MS, 250_000);
+    for rep in &s.replicas {
+        assert_eq!(rep.retained()[6], 0, "unspent entries dropped after expiry");
+    }
+    assert_safety(&s);
 }

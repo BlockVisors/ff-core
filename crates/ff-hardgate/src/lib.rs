@@ -105,6 +105,7 @@ mod tests {
             price_ticks: 100,
             qty,
             client_ref: 0,
+            expires_at_ns: u64::MAX,
         }
     }
     #[test]

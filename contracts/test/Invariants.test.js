@@ -53,7 +53,7 @@ function buildExit(entries) {
 }
 const wNext = (h, w) =>
   keccak256(solidityPacked(["bytes1", "bytes32", "address", "address", "uint32", "uint256"], ["0x11", h, w.account, w.asset, w.domain, w.amount]));
-const fNext = (h, d) => keccak256(solidityPacked(["bytes1", "bytes32", "bytes32"], ["0x12", h, d]));
+const fNext = (h, d, verdict) => keccak256(solidityPacked(["bytes1", "bytes32", "bytes32", "uint8"], ["0x12", h, d, verdict]));
 const dNext = (h, id, account, token, domain, amount) =>
   keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "address", "uint32", "uint256"], ["0x10", h, id, account, token, domain, amount]));
 const sigma = (n) => keccak256(ethers.toUtf8Bytes(`fuzz-sigma-${n}`));
@@ -68,7 +68,7 @@ async function deploy() {
   const toks = [await Tok.deploy("Asset A", "AA"), await Tok.deploy("Asset B", "BB")];
   for (const [d, t] of toks.entries()) await bridge.addDomain(d, await t.getAddress());
   const v = await (await ethers.getContractFactory("SettlementVerifier")).deploy(
-    await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(), sigma(0), ZeroHash, 6 * HOUR, HOUR, 600, BOND, 3);
+    await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(), sigma(0), ZeroHash, 6 * HOUR, HOUR, 600, BOND);
   await bridge.setVerifier(await v.getAddress());
   const us = users.slice(0, 4);
   for (const u of us) for (const t of toks) {
@@ -97,7 +97,8 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
       const deposits = []; // {id, prev, head, account, domain, amount}
       let consumed = 0; // deposits consumed by accepted windows
       let windowId = 0, batch = 0, sig = sigma(0), wHead = ZeroHash;
-      let forcedQ = []; // {digest, by}
+      let forcedQ = []; // {digest, by, verdict}
+      let forfeited = 0n;
       const pending = new Map(), refundable = new Map();
       let exit = buildExit([]);
       const stats = { windows: 0, deposits: 0, withdrawals: 0, forced: 0, refunds: 0, rejected: 0 };
@@ -114,12 +115,13 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
         let wh = wHead;
         for (const w of wds) wh = wNext(wh, w);
         let cov = ZeroHash;
-        for (const f of forcedQ.slice(0, forcedN)) cov = fNext(cov, f.digest);
+        for (const f of forcedQ.slice(0, forcedN)) cov = fNext(cov, f.digest, f.verdict);
         const depHead = consumedTarget === 0 ? ZeroHash : deposits[consumedTarget - 1].head;
         const s = {
           windowId: windowId + 1, sigmaPrev: sig, sigmaNext: sigma(windowId + 1), batchChainCommitment: sigma(1000 + windowId),
           depositChainHead: depHead, withdrawalChainHead: wh, exitRoot: nextExit.root, domainTotals: totals(),
           forcedProcessed: forcedN, proof: "0x", qcSigs: [], firstBatchSeq: batch + 1, lastBatchSeq: batch + 8,
+          forcedVerdicts: ethers.hexlify(Uint8Array.from(forcedQ.slice(0, forcedN).map((f) => f.verdict))),
         };
         if (mutate) mutate(s);
         const pi = await v.computePiHash({
@@ -145,7 +147,8 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
         }
         let owed = 0n;
         for (const u of us) owed += BigInt(pending.get(u.address) ?? 0) * BOND + (refundable.get(u.address) ?? 0n);
-        expect(await ethers.provider.getBalance(vAddr), `${where}: bonds held`).to.equal(owed);
+        expect(await ethers.provider.getBalance(vAddr), `${where}: bonds held`).to.equal(owed + forfeited);
+        expect(await v.forfeitedBonds(), `${where}: forfeited`).to.equal(forfeited);
         expect(await v.lastWindowId()).to.equal(BigInt(windowId));
         expect(await v.sigma()).to.equal(sig);
         expect(await v.depositsConsumed()).to.equal(BigInt(consumed));
@@ -163,10 +166,11 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
           stats.deposits++;
         } else if (r < 0.42) {
           const ui = Math.floor(R() * us.length);
-          if ((pending.get(us[ui].address) ?? 0) < 3) {
+          if ((pending.get(us[ui].address) ?? 0) < 2) {
             const digest = sigma(5000 + step);
             await (await v.connect(us[ui]).enqueueForced(digest, 1 + Math.floor(R() * 2), { value: BOND })).wait();
-            forcedQ.push({ digest, by: us[ui].address });
+            // About one in five forced entries turns out invalid (spam): its bond is retained.
+            forcedQ.push({ digest, by: us[ui].address, verdict: R() < 0.2 ? 1 : 0 });
             pending.set(us[ui].address, (pending.get(us[ui].address) ?? 0) + 1);
             stats.forced++;
           }
@@ -221,7 +225,8 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
           for (const w of wds) reserves[w.domain] -= w.amount;
           for (const f of forcedQ) {
             pending.set(f.by, pending.get(f.by) - 1);
-            refundable.set(f.by, (refundable.get(f.by) ?? 0n) + BOND);
+            if (f.verdict === 0) refundable.set(f.by, (refundable.get(f.by) ?? 0n) + BOND);
+            else forfeited += BOND;
           }
           forcedQ = [];
           stats.windows++;
@@ -260,13 +265,14 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
         expect(await bridge.reservesAt(d)).to.equal(0n);
         expect(reserves[d]).to.equal(0n);
       }
-      // Pending forced entries are refundable in Exit Mode; every bond comes back.
+      // Pending forced entries are refundable in Exit Mode; every bond comes back except the
+      // ones retained for invalid entries.
       for (const u of us) {
         const owed = BigInt(pending.get(u.address) ?? 0) * BOND + (refundable.get(u.address) ?? 0n);
         if (owed > 0n) await (await v.connect(u).claimRefund()).wait();
       }
-      expect(await ethers.provider.getBalance(vAddr)).to.equal(0n);
-      console.log(`      run ${run}: ${JSON.stringify(stats)}, unconsumed deposits reclaimed ${deposits.length - consumed}`);
+      expect(await ethers.provider.getBalance(vAddr)).to.equal(forfeited);
+      console.log(`      run ${run}: ${JSON.stringify(stats)}, forfeited bonds ${forfeited / BOND}, unconsumed deposits reclaimed ${deposits.length - consumed}`);
     });
   }
 
