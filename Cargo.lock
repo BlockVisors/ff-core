@@ -566,6 +566,7 @@ dependencies = [
  "axum",
  "ed25519-dalek",
  "ff-control",
+ "ff-settle",
  "ff-soak",
  "http-body-util",
  "serde",

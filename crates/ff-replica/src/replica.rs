@@ -36,7 +36,15 @@ pub struct Checkpoint {
     snapshot: Engine,
     chain: [u8; 32],
     header_hash: [u8; 32],
+    unspent: Unspent,
 }
+
+/// Committed requests whose nonce the account has not yet consumed (they were rejected ahead
+/// of the account's nonce), keyed (trader, nonce, digest). Requests the engine executed, or
+/// whose nonce the account has passed, can never execute again, so these are the only ones a
+/// late replay could still land. The set shrinks as accounts advance; it is what lets the
+/// replica forget request digests behind the retained window without reopening replays.
+type Unspent = BTreeSet<(u32, u64, [u8; 32])>;
 
 pub enum To {
     All,
@@ -49,6 +57,10 @@ pub struct Config {
     pub t_vc_ns: u64,
     pub max_skew_ns: u64,
     pub checkpoint_every: u64,
+    /// Batches kept behind the stable checkpoint for serving sync and audits. Older batches,
+    /// their receipts, roots and request digests are pruned; a peer that needs them gets the
+    /// checkpoint instead (state transfer). `u64::MAX` keeps everything.
+    pub retain_batches: u64,
 }
 
 pub struct Replica {
@@ -59,6 +71,8 @@ pub struct Replica {
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
+    /// batch_seq of the last pruned batch: `log[i]` holds batch `log_base + i + 1`.
+    log_base: u64,
     last_header_hash: [u8; 32],
     chain: [u8; 32],
     spec: Option<Spec>,
@@ -66,11 +80,12 @@ pub struct Replica {
     votes: BTreeMap<(u8, u64, [u8; 32]), BTreeMap<u32, Vote>>,
     view_changes: BTreeMap<u64, BTreeMap<u32, (Option<(Qc, BatchHeader, BatchBody)>, u64)>>,
     ckpt_votes: BTreeMap<(u64, [u8; 32]), BTreeMap<u32, CheckpointVote>>,
-    snapshots: BTreeMap<u64, (Engine, [u8; 32], [u8; 32])>,
+    snapshots: BTreeMap<u64, (Engine, [u8; 32], [u8; 32], Unspent)>,
     pub stable_checkpoint: Option<Checkpoint>,
     mempool: BTreeMap<[u8; 32], (u64, SignedRequest)>, // digest -> (arrival order, request)
     arrivals: u64,
     committed_digests: BTreeSet<[u8; 32]>,
+    unspent: Unspent,
     last_progress_ns: u64,
     vc_backoff: u64,
     pub behavior: Behavior,
@@ -84,6 +99,7 @@ pub struct Replica {
     awaiting_body: Option<Qc>,
     progress_mark: bool,
     pub pending_ckpt_for: Vec<(u32, u64)>,
+    pub checkpoint_installs: u64,
     /// Test instrumentation: compare the state root after every revert with the last committed root.
     pub receipts: Vec<crate::receipt::FinalityReceipt>,
     now_hint: u64,
@@ -125,6 +141,7 @@ impl Replica {
             engine,
             epoch: 0,
             log: Vec::new(),
+            log_base: 0,
             last_header_hash: [0; 32],
             chain: [0; 32],
             spec: None,
@@ -137,6 +154,7 @@ impl Replica {
             mempool: BTreeMap::new(),
             arrivals: 0,
             committed_digests: BTreeSet::new(),
+            unspent: BTreeSet::new(),
             last_progress_ns: 0,
             vc_backoff: 1,
             behavior: Behavior::Honest,
@@ -149,6 +167,7 @@ impl Replica {
             awaiting_body: None,
             progress_mark: false,
             pending_ckpt_for: Vec::new(),
+            checkpoint_installs: 0,
             receipts: Vec::new(),
             now_hint: 0,
             check_reverts: false,
@@ -164,7 +183,29 @@ impl Replica {
         self.leader_of(self.epoch) == self.id
     }
     pub fn committed_seq(&self) -> u64 {
-        self.log.len() as u64
+        self.log_base + self.log.len() as u64
+    }
+    /// batch_seq of the last pruned batch (0 when nothing has been pruned).
+    pub fn log_base(&self) -> u64 {
+        self.log_base
+    }
+    /// A retained committed batch by sequence number.
+    pub fn batch(&self, seq: u64) -> Option<&(BatchHeader, BatchBody, Qc)> {
+        let i = seq.checked_sub(self.log_base + 1)?;
+        self.log.get(usize::try_from(i).ok()?)
+    }
+    /// Retained-memory gauges: (log batches, receipts, digests, roots, votes, snapshots,
+    /// unspent).
+    pub fn retained(&self) -> [usize; 7] {
+        [
+            self.log.len(),
+            self.receipts.len(),
+            self.committed_digests.len(),
+            self.roots.len(),
+            self.votes.len() + self.ckpt_votes.len() + self.view_changes.len(),
+            self.snapshots.len(),
+            self.unspent.len(),
+        ]
     }
     pub fn header_hashes(&self) -> Vec<[u8; 32]> {
         self.log.iter().map(|b| b.0.hash()).collect()
@@ -187,13 +228,19 @@ impl Replica {
                 .collect::<Vec<_>>()
         )
     }
+    /// Retained committed batches, oldest first; the first is batch `log_base() + 1`.
     pub fn log(&self) -> &[(BatchHeader, BatchBody, Qc)] {
         &self.log
     }
 
     pub fn submit(&mut self, r: SignedRequest) {
         let d = r.req.digest();
-        if self.committed_digests.contains(&d) || self.mempool.contains_key(&d) {
+        if self.committed_digests.contains(&d)
+            || self.mempool.contains_key(&d)
+            || self
+                .unspent
+                .contains(&(r.req.trader_handle, r.req.nonce, d))
+        {
             return;
         }
         self.arrivals += 1;
@@ -409,7 +456,11 @@ impl Replica {
     }
 
     fn collect_vote(&mut self, v: Vote, out: &mut Vec<(To, Msg)>) {
-        if !self.is_leader() || v.epoch != self.epoch || !v.verify(&self.peers) {
+        if !self.is_leader()
+            || v.epoch != self.epoch
+            || v.batch_seq <= self.committed_seq()
+            || !v.verify(&self.peers)
+        {
             return;
         }
         let key = (v.phase as u8, v.batch_seq, v.header_hash);
@@ -755,8 +806,29 @@ impl Replica {
             ));
         }
         self.receipts_released += outcomes.len() as u64;
+        let mut touched = BTreeSet::new();
+        for r in &body.requests {
+            let t = r.req.trader_handle;
+            if let Some(n) = self.engine.try_nonce(t) {
+                if r.req.nonce >= n {
+                    self.unspent.insert((t, r.req.nonce, r.req.digest()));
+                }
+                touched.insert((t, n));
+            }
+        }
+        for (t, n) in touched {
+            let spent: Vec<_> = self
+                .unspent
+                .range((t, 0, [0; 32])..(t, n, [0; 32]))
+                .copied()
+                .collect();
+            for k in spent {
+                self.unspent.remove(&k);
+            }
+        }
         let seq = header.batch_seq;
         self.log.push((header, body, qc));
+        self.votes.retain(|(_, s, _), _| *s > seq);
         self.locked = None;
         self.pending_alt = None;
         self.vc_backoff = 1;
@@ -764,9 +836,18 @@ impl Replica {
         let root = self.engine.state_root();
         self.roots.push((seq, root));
         if seq % self.cfg.checkpoint_every == 0 {
+            let image = self
+                .engine
+                .checkpoint_image()
+                .expect("journal fully committed at a commit boundary");
             self.snapshots.insert(
                 seq,
-                (self.engine.clone(), self.chain, self.last_header_hash),
+                (
+                    image,
+                    self.chain,
+                    self.last_header_hash,
+                    self.unspent.clone(),
+                ),
             );
             let cv = CheckpointVote::sign(seq, root, self.id, &self.key);
             out.push((To::All, Msg::Checkpoint(cv.clone())));
@@ -775,7 +856,12 @@ impl Replica {
     }
 
     fn on_checkpoint(&mut self, cv: CheckpointVote) {
-        if !cv.verify(&self.peers) {
+        if self
+            .stable_checkpoint
+            .as_ref()
+            .is_some_and(|c| cv.batch_seq <= c.batch_seq)
+            || !cv.verify(&self.peers)
+        {
             return;
         }
         let set = self
@@ -789,7 +875,7 @@ impl Replica {
                 .as_ref()
                 .is_none_or(|c| c.batch_seq < cv.batch_seq)
         {
-            if let Some((snap, chain, hh)) = self.snapshots.get(&cv.batch_seq) {
+            if let Some((snap, chain, hh, unspent)) = self.snapshots.get(&cv.batch_seq) {
                 if snap.state_root() == cv.state_root {
                     let votes = set.values().cloned().collect();
                     self.stable_checkpoint = Some(Checkpoint {
@@ -799,11 +885,36 @@ impl Replica {
                         snapshot: snap.clone(),
                         chain: *chain,
                         header_hash: *hh,
+                        unspent: unspent.clone(),
                     });
                     self.snapshots.retain(|s, _| *s >= cv.batch_seq);
+                    self.ckpt_votes.retain(|(s, _), _| *s >= cv.batch_seq);
+                    self.prune(cv.batch_seq.saturating_sub(self.cfg.retain_batches));
                 }
             }
         }
+    }
+
+    /// Drops committed history up to and including batch `upto` (never past the stable
+    /// checkpoint, which the caller guarantees). Request digests of pruned batches leave the
+    /// duplicate filter; replays of those requests are still refused by the engine's nonce.
+    fn prune(&mut self, upto: u64) {
+        if upto <= self.log_base {
+            return;
+        }
+        let n = (upto - self.log_base) as usize;
+        for (_, b, _) in self.log.drain(..n) {
+            for r in &b.requests {
+                self.committed_digests.remove(&r.req.digest());
+            }
+        }
+        self.log_base = upto;
+        let k = self.roots.partition_point(|(s, _)| *s <= upto);
+        // Keep the newest root so revert checks still have a reference.
+        let k = k.min(self.roots.len().saturating_sub(1));
+        self.roots.drain(..k);
+        let k = self.receipts.partition_point(|r| r.batch_seq <= upto);
+        self.receipts.drain(..k);
     }
 
     fn on_view_change(
@@ -831,6 +942,7 @@ impl Replica {
             }
             self.epoch = new_epoch;
             self.last_progress_ns = now;
+            self.view_changes.retain(|e, _| *e >= new_epoch);
             if let Some(b) = best {
                 if b.0.batch_seq == self.committed_seq() + 1
                     && b.0.verify(&self.peers, quorum(self.cfg.n))
@@ -850,17 +962,20 @@ impl Replica {
     }
 
     fn on_sync_request(&mut self, from: u32, have_seq: u64, out: &mut Vec<(To, Msg)>) {
-        let batches = self
-            .log
-            .iter()
-            .skip(have_seq as usize)
-            .cloned()
-            .collect::<Vec<_>>();
-        if !batches.is_empty() {
-            out.push((To::One(from), Msg::SyncResponse { batches }));
+        if have_seq >= self.log_base {
+            let batches = self
+                .log
+                .iter()
+                .skip((have_seq - self.log_base) as usize)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !batches.is_empty() {
+                out.push((To::One(from), Msg::SyncResponse { batches }));
+            }
         }
         if let Some(c) = &self.stable_checkpoint {
-            if have_seq + self.cfg.checkpoint_every < c.batch_seq {
+            // Far behind, or behind what we still hold: ship the checkpoint (state transfer).
+            if have_seq + self.cfg.checkpoint_every < c.batch_seq || have_seq < self.log_base {
                 self.pending_ckpt_for.push((from, c.batch_seq));
             }
         }
@@ -904,12 +1019,9 @@ impl Replica {
         }
     }
 
-    /// State transfer from a 2f+1-signed checkpoint: restore the snapshot, then the log follows via sync.
-    pub fn install_checkpoint(
-        &mut self,
-        c: &Checkpoint,
-        log_prefix: &[(BatchHeader, BatchBody, Qc)],
-    ) -> bool {
+    /// State transfer from a 2f+1-signed checkpoint: restore the snapshot, then the log follows
+    /// via sync. History before the checkpoint is not copied; the replica's log starts after it.
+    pub fn install_checkpoint(&mut self, c: &Checkpoint) -> bool {
         let q = quorum(self.cfg.n);
         let ok_votes = c
             .votes
@@ -928,20 +1040,31 @@ impl Replica {
             return false;
         }
         self.spec = None;
-        self.engine = c.snapshot.clone();
+        self.engine = Engine::from_image(&c.snapshot, self.engine.journal.capacity());
         self.chain = c.chain;
         self.last_header_hash = c.header_hash;
-        self.log = log_prefix[..c.batch_seq as usize].to_vec();
-        for (_, b, _) in &self.log {
-            for r in &b.requests {
-                let d = r.req.digest();
-                self.committed_digests.insert(d);
-                self.mempool.remove(&d);
-            }
-        }
+        self.log.clear();
+        self.log_base = c.batch_seq;
+        self.committed_digests.clear();
+        self.receipts.clear();
+        self.unspent = c.unspent.clone();
+        // Requests the checkpoint already covers: executed ones by nonce, rejected-ahead ones by
+        // the unspent set.
+        let (engine, unspent) = (&self.engine, &self.unspent);
+        self.mempool.retain(|d, (_, r)| {
+            let t = r.req.trader_handle;
+            engine.try_nonce(t).is_none_or(|n| r.req.nonce >= n)
+                && !unspent.contains(&(t, r.req.nonce, *d))
+        });
+        self.votes.clear();
+        self.snapshots.retain(|s, _| *s > c.batch_seq);
         self.roots.push((c.batch_seq, c.state_root));
+        self.stable_checkpoint = Some(c.clone());
         self.locked = None;
+        self.pending_alt = None;
+        self.awaiting_body = None;
         self.state_transfers += 1;
+        self.checkpoint_installs += 1;
         true
     }
 }
@@ -992,6 +1115,7 @@ mod tests {
             t_vc_ns: 20_000_000,
             max_skew_ns: 50_000_000,
             checkpoint_every: 25,
+            retain_batches: u64::MAX,
         };
         let probe = Replica::new(0, cfg(), keys[0].clone(), peers.clone(), engine());
         let lid = probe.leader_of(0);

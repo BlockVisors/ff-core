@@ -2,7 +2,7 @@
 //! sim-time timers. Same seed => same run, so any failure replays exactly.
 
 use crate::msg::Msg;
-use crate::replica::{Replica, To};
+use crate::replica::{Checkpoint, Replica, To};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Sim {
@@ -17,6 +17,10 @@ pub struct Sim {
     pub partitioned: BTreeSet<u32>,
     pub delivered: u64,
     pub dropped: u64,
+    /// Bulk state transfers (checkpoint shipping) in flight: (due, target, checkpoint).
+    transfers: Vec<(u64, u32, Checkpoint)>,
+    pub checkpoint_transfer_ns: u64,
+    pub checkpoint_transfers: u64,
 }
 
 impl Sim {
@@ -33,6 +37,9 @@ impl Sim {
             partitioned: BTreeSet::new(),
             delivered: 0,
             dropped: 0,
+            transfers: Vec::new(),
+            checkpoint_transfer_ns: 2_000_000,
+            checkpoint_transfers: 0,
         }
     }
 
@@ -76,6 +83,46 @@ impl Sim {
         }
     }
 
+    /// Queue the checkpoints a replica decided to ship (a lagging peer asked for batches it no
+    /// longer holds, or is far behind). One transfer per target and checkpoint at a time.
+    fn ship_checkpoints(&mut self, from: u32) {
+        let asks = std::mem::take(&mut self.replicas[from as usize].pending_ckpt_for);
+        for (to, seq) in asks {
+            let Some(c) = self.replicas[from as usize].stable_checkpoint.as_ref() else {
+                continue;
+            };
+            if c.batch_seq != seq
+                || self.partitioned.contains(&from)
+                || self.partitioned.contains(&to)
+                || self
+                    .transfers
+                    .iter()
+                    .any(|(_, t, x)| *t == to && x.batch_seq >= seq)
+            {
+                continue;
+            }
+            let due = self.now + self.checkpoint_transfer_ns;
+            self.transfers.push((due, to, c.clone()));
+        }
+    }
+
+    fn deliver_checkpoints(&mut self) {
+        let now = self.now;
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.transfers)
+            .into_iter()
+            .partition(|(t, _, _)| *t <= now);
+        self.transfers = rest;
+        for (_, to, c) in due {
+            if self.partitioned.contains(&to) {
+                self.dropped += 1;
+                continue;
+            }
+            if self.replicas[to as usize].install_checkpoint(&c) {
+                self.checkpoint_transfers += 1;
+            }
+        }
+    }
+
     /// Advance sim time to `until`, ticking every replica every `tick_ns`.
     pub fn run_until(&mut self, until: u64, tick_ns: u64) {
         while self.now < until {
@@ -94,8 +141,10 @@ impl Sim {
                 self.replicas[to as usize].handle(self.now, from, msg, &mut out);
                 self.delivered += 1;
                 self.route(to, out);
+                self.ship_checkpoints(to);
             }
             self.now = next_tick;
+            self.deliver_checkpoints();
             for i in 0..self.replicas.len() {
                 if self.partitioned.contains(&(i as u32)) {
                     continue;

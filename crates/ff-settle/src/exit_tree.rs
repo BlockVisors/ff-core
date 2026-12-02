@@ -48,6 +48,7 @@ pub fn nullifier(account: &Address, token: &Address, domain: u32, exit_epoch: u6
 }
 
 /// Built over entries in sorted order (deterministic across replicas and clients).
+#[derive(Clone)]
 pub struct ExitTree {
     pub entries: Vec<ExitEntry>,
     levels: Vec<Vec<[u8; 32]>>,

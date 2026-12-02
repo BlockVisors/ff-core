@@ -13,6 +13,8 @@ fn short(seed: u64) -> SoakConfig {
         partition_for_ms: 800,
         breaker_every_ms: 3_000,
         breaker_for_ms: 600,
+        // Short partitions fall ~150 batches behind: keep less so catch-up needs a checkpoint.
+        retain_batches: 75,
         ..SoakConfig::default()
     }
 }
@@ -36,6 +38,18 @@ fn short_soak_holds_every_invariant() {
     assert!(r.receipts_globally_final < r.receipts_globally_final + r.receipts_locally_final);
     assert!(r.firewall.quarantine > 0 && r.firewall.delay > 0 && r.firewall.breaker_trips >= 2);
     assert!(r.messages_dropped > 0);
+    // Bounded retention: each replica holds at most the retained window plus the checkpoint
+    // intervals not yet stable, and partitioned replicas came back by checkpoint transfer.
+    let bound = (r.config.retain_batches + 2 * 25 + 2) as usize;
+    for (i, [log, receipts, digests, roots, votes, snaps, _]) in r.retained.iter().enumerate() {
+        assert!(*log <= bound, "replica {i} retains {log} batches");
+        assert!(*roots <= bound + 1 && *receipts <= bound * 64 && *digests <= bound * 64);
+        assert!(
+            *votes <= 16 && *snaps <= 4,
+            "replica {i}: {votes} vote sets, {snaps} snapshots"
+        );
+    }
+    assert!(r.checkpoint_transfers > 0);
     // Snapshot JSON never carries a [TS] name.
     let mut snap = s.snapshot();
     let text = snap.to_string();

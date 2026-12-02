@@ -40,6 +40,10 @@ fn engine() -> Engine {
 }
 
 fn sim(seed: u64, behaviors: &[Behavior]) -> Sim {
+    sim_retaining(seed, behaviors, u64::MAX)
+}
+
+fn sim_retaining(seed: u64, behaviors: &[Behavior], retain_batches: u64) -> Sim {
     let keys: Vec<SigningKey> = (0..4u8)
         .map(|i| SigningKey::from_slice(&[i + 1; 32]).unwrap())
         .collect();
@@ -54,6 +58,7 @@ fn sim(seed: u64, behaviors: &[Behavior]) -> Sim {
                     t_vc_ns: 20 * MS,
                     max_skew_ns: 50 * MS,
                     checkpoint_every: 25,
+                    retain_batches,
                 },
                 keys[i].clone(),
                 peers.clone(),
@@ -144,15 +149,21 @@ fn feed(s: &mut Sim, reqs: &[SignedRequest], per_ms: usize, until_ms: u64) {
 }
 
 fn assert_safety(s: &Sim) -> u64 {
-    let logs: Vec<Vec<[u8; 32]>> = s.replicas.iter().map(|r| r.header_hashes()).collect();
-    for a in 0..logs.len() {
-        for b in 0..logs.len() {
-            let n = logs[a].len().min(logs[b].len());
-            assert_eq!(
-                logs[a][..n],
-                logs[b][..n],
-                "committed logs of {a} and {b} diverge"
-            );
+    // Compare every batch_seq that both replicas still hold (logs may be pruned or start at an
+    // installed checkpoint).
+    for a in &s.replicas {
+        for b in &s.replicas {
+            let lo = a.log_base().max(b.log_base()) + 1;
+            let hi = a.committed_seq().min(b.committed_seq());
+            for seq in lo..=hi {
+                assert_eq!(
+                    a.batch(seq).map(|x| x.0.hash()),
+                    b.batch(seq).map(|x| x.0.hash()),
+                    "committed logs of {} and {} diverge at {seq}",
+                    a.id,
+                    b.id
+                );
+            }
         }
     }
     let mut divergences = 0;
@@ -284,8 +295,7 @@ fn partitioned_replica_recovers_via_checkpoint_and_log() {
         .stable_checkpoint
         .clone()
         .expect("stable checkpoint");
-    let donor_log = s.replicas[0].log().to_vec();
-    assert!(s.replicas[3].install_checkpoint(&donor_ckpt, &donor_log));
+    assert!(s.replicas[3].install_checkpoint(&donor_ckpt));
     feed(&mut s, &reqs[4_000..], 40, 80);
     s.run_until(s.now + 300 * MS, 250_000);
     assert_eq!(assert_safety(&s), 0);
@@ -382,4 +392,52 @@ fn receipts_only_for_committed_requests() {
         .collect();
     let n = a.len().min(b.len());
     assert_eq!(a[..n], b[..n]);
+}
+
+/// P5-1 / P5-3: history behind the stable checkpoint is pruned, and a replica that fell
+/// behind the retained window catches up by checkpoint transfer plus sync.
+#[test]
+fn bounded_retention_with_checkpoint_catch_up() {
+    const RETAIN: u64 = 25;
+    let reqs = workload(12_000, 41);
+    let mut s = sim_retaining(43, &[], RETAIN);
+    s.drop_per_million = 2_000;
+    s.partitioned.insert(3);
+    feed(&mut s, &reqs[..6_000], 40, 150);
+    s.run_until(s.now + 300 * MS, 250_000);
+    let behind = s.replicas[0].committed_seq();
+    eprintln!("ahead {behind} base {}", s.replicas[0].log_base());
+    assert!(
+        behind > 2 * RETAIN,
+        "the others ran well past the retained window"
+    );
+    assert!(s.replicas[0].log_base() > 0, "history was pruned");
+    s.partitioned.clear();
+    feed(&mut s, &reqs[6_000..], 40, 150);
+    s.run_until(s.now + 400 * MS, 250_000);
+    assert_eq!(assert_safety(&s), 0);
+    assert!(s.checkpoint_transfers > 0, "replica 3 needed a checkpoint");
+    assert!(s.replicas[3].checkpoint_installs > 0);
+    let c: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+    let max = *c.iter().max().unwrap();
+    assert!(c.iter().all(|&x| x + 2 >= max), "all caught up: {c:?}");
+    let root = s.replicas[0].engine.state_root();
+    for r in &s.replicas {
+        assert_eq!(r.mempool_len(), 0, "replica {} left requests", r.id);
+        if r.committed_seq() == max {
+            assert_eq!(r.engine.state_root(), root);
+        }
+        let [log, receipts, digests, roots, votes, snaps, unspent] = r.retained();
+        // Retained window plus at most two checkpoint intervals not yet stable.
+        let bound = (RETAIN + 2 * 25 + 2) as usize;
+        eprintln!(
+            "replica {}: base {} log {log} receipts {receipts} digests {digests} roots {roots} votes {votes} snapshots {snaps} unspent {unspent}",
+            r.id,
+            r.log_base()
+        );
+        assert!(log <= bound, "replica {} log {log}", r.id);
+        assert!(roots <= bound + 1);
+        assert!(receipts <= bound * 64 && digests <= bound * 64);
+        assert!(votes <= 16 && snaps <= 4);
+    }
 }

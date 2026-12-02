@@ -23,11 +23,13 @@ use ed25519_dalek::SigningKey as EdKey;
 use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
-use ff_replica::receipt::{Finality, Global};
+use ff_replica::msg::{BatchBody, BatchHeader, Qc};
+use ff_replica::receipt::{Finality, FinalityReceipt, Global};
 use ff_replica::replica::Config;
 use ff_replica::sim::Sim;
 use ff_replica::Replica;
 use ff_settle::eth::{address_of, hex, keccak, Address};
+use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
 use ff_settle::pi::{sign_window, verify_cert, PublicInputs};
 use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
@@ -76,6 +78,9 @@ pub struct SoakConfig {
     pub breaker_for_ms: u64,
     /// Modeled delay between a window certificate and L1 acceptance.
     pub l1_delay_ms: u64,
+    /// Batches each replica keeps behind its stable checkpoint. A replica that falls further
+    /// behind catches up by checkpoint transfer.
+    pub retain_batches: u64,
     #[serde(skip)]
     pub window: WindowParams,
 }
@@ -93,6 +98,7 @@ impl Default for SoakConfig {
             breaker_every_ms: 9_000,
             breaker_for_ms: 1_000,
             l1_delay_ms: 2_000,
+            retain_batches: RETAIN_BATCHES,
             window: WindowParams {
                 n_max: 20_000,
                 n_max_backlogged: 60_000,
@@ -210,6 +216,8 @@ pub struct Violations {
     pub window_over_t_max: u64,
     pub premature_global_finality: u64,
     pub batch_seq_gap: u64,
+    /// Publisher receipts pruned before the gateway took them.
+    pub receipts_lost: u64,
 }
 
 impl Violations {
@@ -224,8 +232,16 @@ impl Violations {
             + self.window_over_t_max
             + self.premature_global_finality
             + self.batch_seq_gap
+            + self.receipts_lost
     }
 }
+
+/// Default batches kept behind the stable checkpoint (8 checkpoint intervals).
+pub const RETAIN_BATCHES: u64 = 200;
+/// Exit trees kept for serving paths (the newest accepted one is always kept).
+const EXIT_WINDOWS_KEPT: usize = 8;
+/// Publisher-side receipts kept for the console's recent view.
+const RECENT_RECEIPTS: usize = 5_000;
 
 pub struct Soak {
     pub cfg: SoakConfig,
@@ -255,14 +271,22 @@ pub struct Soak {
     follower_roots: Vec<[u8; 32]>,
     genesis_root: [u8; 32],
     genesis_totals: Vec<u128>,
-    followed: usize,
-    checked_log: Vec<usize>,
-    checked_roots: Vec<usize>,
+    followed: u64,
+    /// Last batch_seq checked per replica (headers) and last root seq checked per replica.
+    checked_log: Vec<u64>,
+    checked_roots: Vec<u64>,
     wc: WindowController,
     pub windows: Vec<WindowRow>,
+    /// DA mode 1: exit trees of recent windows, paths served once accepted.
+    pub exits: ExitArchive,
     pending_accept: VecDeque<(u64, usize)>,
     accepted_upto: u64,
-    receipt_ptr: usize,
+    /// Publisher (replica 0) receipts handed to the gateway: how many were taken, those still
+    /// awaiting global finality, and a bounded recent tail for the console.
+    receipts_taken: u64,
+    awaiting_global: VecDeque<FinalityReceipt>,
+    recent_receipts: VecDeque<FinalityReceipt>,
+    receipts_global: u64,
     open_transitions: u64,
     open_since: Option<u64>,
     settle_members: Vec<Address>,
@@ -270,6 +294,9 @@ pub struct Soak {
     pub violations: Violations,
     pub submitted: u64,
     pub committed_requests: u64,
+    /// Batches a replica pruned or skipped (checkpoint install) before the cross-replica header
+    /// check reached them. Coverage gap, not a safety violation: state roots are still compared.
+    pub unchecked_batches: u64,
     latencies_ns: Vec<u64>,
     pub elapsed_ms: u64,
     started: std::time::Instant,
@@ -290,6 +317,7 @@ impl Soak {
                         t_vc_ns: 20 * MS,
                         max_skew_ns: 50 * MS,
                         checkpoint_every: 25,
+                        retain_batches: cfg.retain_batches,
                     },
                     keys[i].clone(),
                     peers.clone(),
@@ -333,9 +361,13 @@ impl Soak {
             checked_roots: vec![0; 4],
             wc,
             windows: Vec::new(),
+            exits: ExitArchive::new(EXIT_WINDOWS_KEPT),
             pending_accept: VecDeque::new(),
             accepted_upto: 0,
-            receipt_ptr: 0,
+            receipts_taken: 0,
+            awaiting_global: VecDeque::new(),
+            recent_receipts: VecDeque::new(),
+            receipts_global: 0,
             open_transitions: 0,
             open_since: None,
             settle_members,
@@ -343,6 +375,7 @@ impl Soak {
             violations: Violations::default(),
             submitted: 0,
             committed_requests: 0,
+            unchecked_batches: 0,
             latencies_ns: Vec::new(),
             elapsed_ms: 0,
             started: std::time::Instant::now(),
@@ -532,17 +565,47 @@ impl Soak {
         }
     }
 
+    /// Committed batch `seq` from the publisher, or from any replica that still holds it (the
+    /// publisher may itself have caught up by checkpoint and not hold every batch).
+    fn batch_any(sim: &Sim, seq: u64) -> Option<&(BatchHeader, BatchBody, Qc)> {
+        sim.replicas.iter().find_map(|r| r.batch(seq))
+    }
+
+    /// Gateway hand-off: take the publisher's new LOCALLY_FINAL receipts before the replica
+    /// prunes them, and record per-batch commit latency.
+    fn take_receipts(&mut self) {
+        let r0 = &self.sim.replicas[0];
+        let pruned = r0.receipts_released - r0.receipts.len() as u64;
+        if self.receipts_taken < pruned {
+            self.violations.receipts_lost += pruned - self.receipts_taken;
+            self.receipts_taken = pruned;
+        }
+        let start = (self.receipts_taken - pruned) as usize;
+        let mut last_seq = self.recent_receipts.back().map_or(0, |r| r.batch_seq);
+        for r in &r0.receipts[start..] {
+            if r.batch_seq != last_seq {
+                last_seq = r.batch_seq;
+                if let Some((h, _, _)) = r0.batch(r.batch_seq) {
+                    self.latencies_ns
+                        .push(r.local_commit_time_ns.saturating_sub(h.batch_time_ns));
+                }
+            }
+            self.awaiting_global.push_back(r.clone());
+            self.recent_receipts.push_back(r.clone());
+        }
+        self.receipts_taken = r0.receipts_released;
+        while self.recent_receipts.len() > RECENT_RECEIPTS {
+            self.recent_receipts.pop_front();
+        }
+    }
+
     /// Replay newly committed batches from the publisher (replica 0) into the follower and feed
     /// the window controller.
     fn follow(&mut self, now: u64) {
         let backlog = self.pending_accept.len() as u64;
-        loop {
-            let log = self.sim.replicas[0].log();
-            if self.followed >= log.len() {
-                break;
-            }
-            let (h, body, _) = &log[self.followed];
-            if h.batch_seq != self.followed as u64 + 1 {
+        self.take_receipts();
+        while let Some((h, body, _)) = Self::batch_any(&self.sim, self.followed + 1) {
+            if h.batch_seq != self.followed + 1 {
                 self.violations.batch_seq_gap += 1;
             }
             for (r, &skip) in body.requests.iter().zip(&body.skipped) {
@@ -575,7 +638,7 @@ impl Soak {
             self.follower_roots.push(self.follower.state_root());
             self.committed_requests += body.requests.len() as u64;
             let (seq, count, bt) = (h.batch_seq, h.request_count as u64, h.batch_time_ns);
-            self.followed += 1;
+            self.followed = seq;
             for (i, &a) in ASSETS.iter().enumerate() {
                 if self.follower.total(a) != self.genesis_totals[i] {
                     self.violations.conservation += 1;
@@ -605,8 +668,10 @@ impl Soak {
                 self.follower_roots[s as usize - 1]
             }
         };
-        let log = self.sim.replicas[0].log();
-        let last_header = &log[c.last_batch_seq as usize - 1].0;
+        let Some((last_header, _, _)) = Self::batch_any(&self.sim, c.last_batch_seq) else {
+            self.violations.batch_seq_gap += 1;
+            return;
+        };
         let mut entries = Vec::new();
         for a in 1..=TRADERS {
             for &asset in &ASSETS {
@@ -661,6 +726,8 @@ impl Soak {
                 0
             }
         };
+        self.exits
+            .closed(c.window_id, c.last_batch_seq, pi.hash(), tree);
         self.windows.push(WindowRow {
             window_id: c.window_id,
             reason: format!("{:?}", c.reason),
@@ -686,24 +753,37 @@ impl Soak {
             let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
             w.accepted_ns = Some(now);
             w.l1_tx = Some(hex(&tx));
+            self.exits.accepted(w.window_id, tx);
             self.accepted_upto = w.last_batch_seq;
             let g = Global {
                 l1_chain_id: CHAIN_ID,
                 l1_tx_hash: tx,
                 proof_window_id: w.window_id,
             };
-            let receipts = &mut self.sim.replicas[0].receipts;
-            while self.receipt_ptr < receipts.len()
-                && receipts[self.receipt_ptr].batch_seq <= self.accepted_upto
+            while self
+                .awaiting_global
+                .front()
+                .is_some_and(|r| r.batch_seq <= self.accepted_upto)
             {
-                receipts[self.receipt_ptr].upgrade(g);
-                self.receipt_ptr += 1;
+                let mut r = self.awaiting_global.pop_front().expect("front");
+                r.upgrade(g);
+                self.receipts_global += 1;
+            }
+            let upto = self.accepted_upto;
+            for r in self.recent_receipts.iter_mut().rev() {
+                if r.batch_seq > upto {
+                    continue;
+                }
+                if r.finality == Finality::GloballyFinal {
+                    break;
+                }
+                r.upgrade(g);
             }
         }
         // No receipt may be globally final beyond the last accepted window.
-        let receipts = &self.sim.replicas[0].receipts;
-        if receipts
-            .get(self.receipt_ptr)
+        if self
+            .awaiting_global
+            .front()
             .is_some_and(|r| r.finality == Finality::GloballyFinal)
         {
             self.violations.premature_global_finality += 1;
@@ -715,23 +795,29 @@ impl Soak {
     fn check_safety(&mut self) {
         let n = self.sim.replicas.len();
         for r in 1..n {
-            let (l0, lr) = (self.sim.replicas[0].log(), self.sim.replicas[r].log());
-            let mut i = self.checked_log[r];
-            while i < lr.len() {
-                let seq = lr[i].0.batch_seq as usize;
-                if seq == 0 || seq > l0.len() {
-                    break;
-                }
-                if l0[seq - 1].0.hash() != lr[i].0.hash() {
+            let (r0, rr) = (&self.sim.replicas[0], &self.sim.replicas[r]);
+            // Compare every batch both still hold; batches pruned on either side before they
+            // could be compared are counted, not silently skipped.
+            let from = self.checked_log[r] + 1;
+            let lo = from.max(r0.log_base() + 1).max(rr.log_base() + 1);
+            let hi = r0.committed_seq().min(rr.committed_seq());
+            if lo > from && hi >= lo {
+                self.unchecked_batches += lo - from;
+            }
+            for seq in lo..=hi {
+                let a = r0.batch(seq).map(|b| b.0.hash());
+                if a != rr.batch(seq).map(|b| b.0.hash()) {
                     self.violations.log_divergence += 1;
                 }
-                i += 1;
             }
-            self.checked_log[r] = i;
+            if hi >= lo {
+                self.checked_log[r] = hi;
+            }
         }
         for r in 0..n {
             let roots = &self.sim.replicas[r].roots;
-            let mut i = self.checked_roots[r];
+            let mut i = roots.partition_point(|(s, _)| *s <= self.checked_roots[r]);
+            let mut last = self.checked_roots[r];
             while i < roots.len() {
                 let (seq, root) = roots[i];
                 if seq as usize > self.follower_roots.len() {
@@ -749,9 +835,10 @@ impl Soak {
                         self.violations.root_divergence += 1;
                     }
                 }
+                last = seq;
                 i += 1;
             }
-            self.checked_roots[r] = i;
+            self.checked_roots[r] = last;
             self.violations.revert_root_mismatch = self
                 .sim
                 .replicas
@@ -806,27 +893,9 @@ impl Soak {
         self.report()
     }
 
-    fn commit_latencies(&mut self) -> (u64, u64, u64) {
-        let r = &self.sim.replicas[0];
-        self.latencies_ns = r
-            .log()
-            .iter()
-            .zip(
-                r.receipts
-                    .iter()
-                    .map(|x| (x.batch_seq, x.local_commit_time_ns))
-                    .fold(Vec::<(u64, u64)>::new(), |mut v, (s, t)| {
-                        if !matches!(v.last(), Some(l) if l.0 == s) {
-                            v.push((s, t));
-                        }
-                        v
-                    }),
-            )
-            .filter(|((h, _, _), (s, _))| h.batch_seq == *s)
-            .map(|((h, _, _), (_, t))| t.saturating_sub(h.batch_time_ns))
-            .collect();
-        self.latencies_ns.sort_unstable();
-        let l = &self.latencies_ns;
+    fn commit_latencies(&self) -> (u64, u64, u64) {
+        let mut l = self.latencies_ns.clone();
+        l.sort_unstable();
         if l.is_empty() {
             return (0, 0, 0);
         }
@@ -836,14 +905,9 @@ impl Soak {
 
     pub fn report(&mut self) -> Report {
         let (p50, p99, max) = self.commit_latencies();
-        let r0 = &self.sim.replicas[0];
-        let (mut local, mut global) = (0u64, 0u64);
-        for r in &r0.receipts {
-            match r.finality {
-                Finality::LocallyFinal => local += 1,
-                Finality::GloballyFinal => global += 1,
-            }
-        }
+        self.take_receipts();
+        let global = self.receipts_global;
+        let local = self.receipts_taken - global;
         let mut reasons = [0u64; 4];
         for w in &self.windows {
             let i = match w.reason.as_str() {
@@ -888,11 +952,39 @@ impl Soak {
                 .count() as u64,
             receipts_locally_final: local,
             receipts_globally_final: global,
+            checkpoint_transfers: self.sim.checkpoint_transfers,
+            checkpoint_installs: self
+                .sim
+                .replicas
+                .iter()
+                .map(|r| r.checkpoint_installs)
+                .collect(),
+            unchecked_batches: self.unchecked_batches,
+            retained: self.sim.replicas.iter().map(|r| r.retained()).collect(),
             sim_commit_latency_us: [p50 / 1_000, p99 / 1_000, max / 1_000],
             rss_bytes: self.rss_samples.clone(),
             final_state_root: hex(&self.follower.state_root()),
             violations: self.violations,
         }
+    }
+
+    /// Synthetic soak account and token addresses, for exit-path lookups in tests and the dev API.
+    pub fn account(a: u32) -> Address {
+        account_address(a)
+    }
+    pub fn token(asset: u8) -> Address {
+        token_address(asset)
+    }
+
+    /// DA mode 1 path for one account from the latest (or a given) accepted window.
+    pub fn exit_path(
+        &self,
+        account: &Address,
+        token: &Address,
+        domain: u32,
+        window_id: Option<u64>,
+    ) -> Result<ExitPath, PathError> {
+        self.exits.path(account, token, domain, window_id)
     }
 
     /// Console telemetry view. Never carries `[TS]` values: breaker ceiling, thresholds and
@@ -909,14 +1001,14 @@ impl Soak {
             .checked_div(fw.inspected)
             .unwrap_or(0);
         let (mut local, mut global) = (0u64, 0u64);
-        for r in r0.receipts.iter().rev().take(5_000) {
+        for r in self.recent_receipts.iter() {
             match r.finality {
                 Finality::LocallyFinal => local += 1,
                 Finality::GloballyFinal => global += 1,
             }
         }
-        let recent: Vec<Value> = r0
-            .receipts
+        let recent: Vec<Value> = self
+            .recent_receipts
             .iter()
             .rev()
             .take(12)
@@ -1043,6 +1135,14 @@ pub struct Report {
     pub windows_accepted: u64,
     pub receipts_locally_final: u64,
     pub receipts_globally_final: u64,
+    /// Checkpoints shipped to lagging replicas, and installs per replica.
+    pub checkpoint_transfers: u64,
+    pub checkpoint_installs: Vec<u64>,
+    /// Batches pruned before the cross-replica header check reached them (coverage, not safety).
+    pub unchecked_batches: u64,
+    /// Per replica at the end of the run: [log batches, receipts, request digests, roots,
+    /// vote sets, snapshots, unspent requests].
+    pub retained: Vec<[usize; 7]>,
     /// p50, p99, max in µs of simulated network time.
     pub sim_commit_latency_us: [u64; 3],
     /// (virtual ms, resident bytes) samples.

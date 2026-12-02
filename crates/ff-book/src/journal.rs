@@ -104,4 +104,33 @@ impl Journal {
         assert!(pos >= self.commit_idx && pos <= self.producer_idx);
         self.commit_idx = pos;
     }
+
+    pub fn capacity(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// Position-only copy for checkpoints. A fully committed journal holds no live records, so
+    /// the ring (the bulk of an engine's memory) is dead weight in a snapshot. Returns `None`
+    /// while speculative records are outstanding.
+    pub fn detached(&self) -> Option<Self> {
+        (self.commit_idx == self.producer_idx).then(|| Self {
+            ring: Vec::new(),
+            commit_idx: self.commit_idx,
+            producer_idx: self.producer_idx,
+        })
+    }
+
+    /// Re-allocates the ring of a detached journal. Positions carry over unchanged.
+    pub fn reattached(&self, capacity: usize) -> Self {
+        assert!(capacity > 0 && self.commit_idx == self.producer_idx);
+        Self {
+            ring: vec![rec(0); capacity],
+            commit_idx: self.commit_idx,
+            producer_idx: self.producer_idx,
+        }
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.ring.is_empty()
+    }
 }
