@@ -64,6 +64,21 @@ pub struct VerdictTable {
     mask: usize,
     max_probe: usize,
     max_retries: u32,
+    stats: VerdictStats,
+}
+
+/// Hot-path counters (Arch §6.14), each on its own cache line. `stale` counts lookups that found
+/// the key past its capture-anchored expiry; `torn` counts lookups that gave up on a line still
+/// under write after the bounded retries. Both fail closed (treated as expired).
+#[derive(Default)]
+pub struct VerdictStats {
+    pub reads: ff_telemetry::Counter,
+    pub fresh: ff_telemetry::Counter,
+    pub stale: ff_telemetry::Counter,
+    pub torn: ff_telemetry::Counter,
+    pub missing: ff_telemetry::Counter,
+    pub writes: ff_telemetry::Counter,
+    pub write_rejected: ff_telemetry::Counter,
 }
 
 fn mix(k: u64) -> u64 {
@@ -86,11 +101,25 @@ impl VerdictTable {
             mask: capacity - 1,
             max_probe,
             max_retries,
+            stats: VerdictStats::default(),
         }
+    }
+
+    pub fn stats(&self) -> &VerdictStats {
+        &self.stats
     }
 
     /// Single writer only. Capture-anchored expiry; rejects entries already expired on arrival.
     pub fn write(&self, v: &VerdictWrite, now_ns: u64) -> Result<(), WriteError> {
+        let r = self.write_inner(v, now_ns);
+        match r {
+            Ok(()) => self.stats.writes.inc(),
+            Err(_) => self.stats.write_rejected.inc(),
+        }
+        r
+    }
+
+    fn write_inner(&self, v: &VerdictWrite, now_ns: u64) -> Result<(), WriteError> {
         let expires = v.snapshot_time_ns.saturating_add(v.ttl_ns);
         if expires <= now_ns {
             return Err(WriteError::ExpiredOnArrival);
@@ -140,6 +169,19 @@ impl VerdictTable {
 
     /// Lock-free read: bounded probe, bounded seqlock retries, torn => Expired (fail closed).
     pub fn lookup(&self, key: u64, now_ns: u64) -> Lookup {
+        self.stats.reads.inc();
+        let r = self.lookup_inner(key, now_ns);
+        match r.0 {
+            Lookup::Fresh(_) => self.stats.fresh.inc(),
+            Lookup::Missing => self.stats.missing.inc(),
+            Lookup::Expired if r.1 => self.stats.torn.inc(),
+            Lookup::Expired => self.stats.stale.inc(),
+        }
+        r.0
+    }
+
+    /// (result, torn)
+    fn lookup_inner(&self, key: u64, now_ns: u64) -> (Lookup, bool) {
         let start = mix(key) as usize & self.mask;
         for i in 0..self.max_probe {
             let w = &self.t[(start + i) & self.mask].w;
@@ -157,13 +199,13 @@ impl VerdictTable {
                     continue;
                 }
                 if k == 0 {
-                    return Lookup::Missing;
+                    return (Lookup::Missing, false);
                 }
                 if k != key {
                     break;
                 } // stable read of another key: next probe
                 if now_ns >= exp || now_ns < snap {
-                    return Lookup::Expired;
+                    return (Lookup::Expired, false);
                 }
                 let flags = (w4 >> 56) as u8;
                 let h = match (flags >> 2) & 0b11 {
@@ -172,23 +214,26 @@ impl VerdictTable {
                     2 => Hysteresis::Confirmed,
                     _ => Hysteresis::Releasing,
                 };
-                return Lookup::Fresh(VerdictView {
-                    model_version: (s1 >> 32) as u32,
-                    key: k,
-                    snapshot_time_ns: snap,
-                    expires_at_ns: exp,
-                    score_q16: w4 as u16,
-                    conf_q16: (w4 >> 16) as u16,
-                    label: (w4 >> 48) as u8,
-                    hysteresis: h,
-                });
+                return (
+                    Lookup::Fresh(VerdictView {
+                        model_version: (s1 >> 32) as u32,
+                        key: k,
+                        snapshot_time_ns: snap,
+                        expires_at_ns: exp,
+                        score_q16: w4 as u16,
+                        conf_q16: (w4 >> 16) as u16,
+                        label: (w4 >> 48) as u8,
+                        hysteresis: h,
+                    }),
+                    false,
+                );
             }
             // Retries exhausted on a line under write: torn, treated as expired.
             if w[0].load(Relaxed) & 1 == 1 || w[1].load(Relaxed) == key {
-                return Lookup::Expired;
+                return (Lookup::Expired, true);
             }
         }
-        Lookup::Missing
+        (Lookup::Missing, false)
     }
 }
 
@@ -229,6 +274,31 @@ mod tests {
 
     /// Concurrent writer and readers: every successful read is one whole write (all fields carry
     /// the same tag), never a mix. Torn reads surface only as Expired.
+    #[test]
+    fn hot_path_counters_classify_every_lookup() {
+        let t = VerdictTable::new(64, 8, 4);
+        t.write(&vw(5, 1_000, 500, Hysteresis::Clear, 1), 1_100)
+            .unwrap();
+        assert!(t
+            .write(&vw(6, 1_000, 50, Hysteresis::Clear, 1), 1_100)
+            .is_err());
+        assert!(matches!(t.lookup(5, 1_200), Lookup::Fresh(_)));
+        assert_eq!(t.lookup(5, 1_600), Lookup::Expired);
+        assert_eq!(t.lookup(9, 1_200), Lookup::Missing);
+        let s = t.stats();
+        assert_eq!(
+            [
+                s.reads.get(),
+                s.fresh.get(),
+                s.stale.get(),
+                s.torn.get(),
+                s.missing.get()
+            ],
+            [3, 1, 1, 0, 1]
+        );
+        assert_eq!([s.writes.get(), s.write_rejected.get()], [1, 1]);
+    }
+
     #[test]
     fn no_mixed_reads_under_concurrent_writes() {
         let t = Arc::new(VerdictTable::new(16, 4, 2));
@@ -272,5 +342,13 @@ mod tests {
         writer.join().unwrap();
         // The property under test is the assert inside the loop (no mixed entry is ever returned).
         assert!(res.iter().map(|r| r.0).sum::<u64>() > 0);
+        // Every lookup is classified exactly once, concurrently.
+        let st = t.stats();
+        assert_eq!(
+            st.reads.get(),
+            st.fresh.get() + st.stale.get() + st.torn.get() + st.missing.get()
+        );
+        let expired: u64 = res.iter().map(|r| r.1).sum();
+        assert_eq!(st.stale.get() + st.torn.get(), expired);
     }
 }

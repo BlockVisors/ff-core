@@ -106,6 +106,25 @@ async fn credential_passport_and_redacted_snapshot() {
     snap["firewall"]["f_max_q16"] = json!(1);
     // ff:synthetic-end
     *s.snapshot.write().unwrap() = snap;
+    *s.metrics.write().unwrap() = soak.telemetry().prometheus();
+    let res = app(s.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(text.contains("# TYPE ff_verdict_stale_total counter"));
+    assert!(text.contains("ff_commit_latency_ns{quantile=\"0.99\"}"));
     let (_, v) = call(&s, "GET", "/api/v1/snapshot", None).await;
     assert!(v["firewall"].get("f_max_q16").is_none());
     assert_eq!(v["neighborhood"]["n"], 4);

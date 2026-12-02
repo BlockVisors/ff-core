@@ -35,7 +35,14 @@ fn short_soak_holds_every_invariant() {
     );
     assert!(r.windows >= 4 && r.windows_accepted >= 3);
     assert!(r.receipts_globally_final > 0);
-    assert!(r.receipts_globally_final < r.receipts_globally_final + r.receipts_locally_final);
+    // Every committed request has exactly one receipt; accepted windows made them global.
+    assert_eq!(
+        r.receipts_globally_final + r.receipts_locally_final,
+        r.committed_requests
+    );
+    // Realistic client mix (P5-4): most committed requests succeed.
+    let ok = r.outcomes.get("Valid/ok").copied().unwrap_or(0);
+    assert!(ok * 10 > r.committed_requests * 7, "{:?}", r.outcomes);
     assert!(r.firewall.quarantine > 0 && r.firewall.delay > 0 && r.firewall.breaker_trips >= 2);
     assert!(r.messages_dropped > 0);
     // Bounded retention: each replica holds at most the retained window plus the checkpoint
@@ -50,6 +57,24 @@ fn short_soak_holds_every_invariant() {
         );
     }
     assert!(r.checkpoint_transfers > 0);
+    // Exporter: every committed request counted, names in the ff_ namespace, no [TS] name.
+    let t = s.telemetry();
+    let get = |n: &str| match t.get(n) {
+        Some(ff_telemetry::export::Value::Counter(v) | ff_telemetry::export::Value::Gauge(v)) => *v,
+        other => panic!("{n}: {other:?}"),
+    };
+    assert_eq!(get("ff_seq_requests_total"), r.committed_requests);
+    assert!(get("ff_seq_skipped_total") > 0);
+    assert_eq!(
+        get("ff_verdict_reads_total"),
+        get("ff_verdict_fresh_total")
+            + get("ff_verdict_stale_total")
+            + get("ff_verdict_torn_total")
+            + get("ff_verdict_missing_total")
+    );
+    assert_eq!(get("ff_invariant_violations"), 0);
+    assert!(t.0.iter().all(|m| ff_telemetry::export::valid_name(m.name)));
+    assert_eq!(ff_control_names_absent(&t.prometheus()), Ok(()));
     // Snapshot JSON never carries a [TS] name.
     let mut snap = s.snapshot();
     let text = snap.to_string();
@@ -62,7 +87,7 @@ fn ff_control_names_absent(text: &str) -> Result<(), String> {
         serde_json::from_str(include_str!("../../../config/ts-schema.json")).unwrap();
     for k in schema["keys"].as_array().unwrap() {
         let n = k["name"].as_str().unwrap();
-        if text.contains(&format!("\"{n}\"")) {
+        if text.contains(&format!("\"{n}\"")) || text.contains(&format!("ff_{n}")) {
             return Err(n.to_string());
         }
     }

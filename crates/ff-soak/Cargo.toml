@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 ff-book = { workspace = true }
 ff-ingress = { workspace = true }
+ff-telemetry = { workspace = true }
 ff-replica = { workspace = true }
 ff-settle = { workspace = true }
 ff-wire = { workspace = true }

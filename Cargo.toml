@@ -24,6 +24,7 @@ ff-wire = { path = "crates/ff-wire" }
 ff-seq = { path = "crates/ff-seq" }
 ff-book = { path = "crates/ff-book" }
 ff-ingress = { path = "crates/ff-ingress" }
+ff-telemetry = { path = "crates/ff-telemetry" }
 ff-hardgate = { path = "crates/ff-hardgate" }
 ff-replica = { path = "crates/ff-replica" }
 ff-judgment-api = { path = "crates/ff-judgment-api" }

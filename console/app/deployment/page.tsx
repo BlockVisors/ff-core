@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Chip } from "@/components/FinalityBadge";
 import { Panel, Stat } from "@/components/Panel";
 import { useActor } from "@/components/Shell";
-import { dur, int, proposalLabel, shortHash } from "@/lib/format";
+import { dur, int, ppmPct, proposalLabel, shortHash } from "@/lib/format";
 import { fixtures, post, useApi, useSnapshot } from "@/lib/live";
 import type { AuditResp, CredentialsResp, Proposal, ProposalsResp, Tenant, TenantsResp } from "@/lib/types";
 
@@ -88,7 +88,11 @@ export default function Deployment() {
           <Stat label="Committed batch" value={int(n.committed_batch)} sub={`mempool ${int(n.mempool)}`} />
         </div>
         <div className="cell">
-          <Stat label="Local commit latency" value="—" sub="not measured on reference hardware" />
+          <Stat
+            label="Local commit latency"
+            value={n.commit_latency_us ? `p99 ${int(n.commit_latency_us.p99)} µs` : "—"}
+            sub={n.commit_latency_us ? `p50 ${int(n.commit_latency_us.p50)} µs · simulated network, not hardware` : "not measured on reference hardware"}
+          />
         </div>
         <div className="cell">
           <Stat
@@ -157,7 +161,7 @@ export default function Deployment() {
                 <div className="grid grid-cols-2 gap-3">
                   <Stat label="Neighborhood" value={`n=${n.n}, f=${n.f}`} />
                   <Stat label="Replica health" value={`${n.replicas_healthy}/${n.n}`} />
-                  <Stat label="τ_v skip rate" value="—" sub="sequencer counters not exported in dev" />
+                  <Stat label="τ_v skip rate" value={n.tau_v_skip_ppm == null ? "—" : ppmPct(n.tau_v_skip_ppm, 2)} sub="of committed requests" />
                   <Stat label="Dropped msgs" value={int(n.messages_dropped)} sub="sim network loss" />
                 </div>
               </Panel>

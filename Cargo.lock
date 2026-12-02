@@ -672,6 +672,7 @@ dependencies = [
 name = "ff-ingress"
 version = "0.1.0"
 dependencies = [
+ "ff-telemetry",
  "ff-types",
 ]
 
@@ -771,6 +772,7 @@ dependencies = [
  "ff-ingress",
  "ff-replica",
  "ff-settle",
+ "ff-telemetry",
  "ff-wire",
  "k256",
  "serde",
@@ -794,6 +796,10 @@ dependencies = [
  "sha2",
  "wat",
 ]
+
+[[package]]
+name = "ff-telemetry"
+version = "0.1.0"
 
 [[package]]
 name = "ff-types"

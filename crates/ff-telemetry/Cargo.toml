@@ -1,0 +1,12 @@
+[package]
+name = "ff-telemetry"
+description = "Hot-path counters and fixed-bucket histograms (lock-free, allocation-free on the hot path) and their exporter (Arch §6.14)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
