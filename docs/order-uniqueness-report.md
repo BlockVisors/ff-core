@@ -18,7 +18,7 @@ WITHDRAW and CANCEL, capped at two active entries per address, behind a refundab
 | **P5-2 Unspent-set growth** | **Closed.** Requests committed ahead of their account's nonce now leave the unspent set once batch time passes their expiry. Mempool entries past expiry are evicted every 100 ms. | `unspent_set_pruned_after_expiry`; soak gauges below |
 | **Gateway DUPLICATE_COMMITTED** | **Built.** The gateway keeps each released receipt by request digest until the request expires. A byte-identical retry gets that receipt back instead of a silent drop; a retry after expiry gets EXPIRED. Soak clients now re-send their last request once before giving up. | `crates/ff-replica/src/gateway.rs`; `duplicate_committed_until_expiry_then_expired` |
 | **Encoders and golden vectors** | **Updated.** Rust (`ff-wire`) and TypeScript (`sdk/ts/src/orders.ts`) encode the same 52 bytes under domain `ff-request/v2`; `sdk/golden/vectors.json` regenerated and checked by both. The TS test also checks that extending a signed expiry breaks the signature. | `ff-sdk` vectors test; 6 TS tests |
-| **Forced queue** | **Tightened.** WITHDRAW (1) and CANCEL (2) only, as before. The cap is now the constant `MAX_ACTIVE_FORCED = 2` (it was a constructor argument set to 3 in tests). Each proof window reports one verdict byte per covered entry, bound into the coverage chain: APPLIED refunds the bond, INVALID retains it. | `SettlementVerifier.sol`; 30 contract tests |
+| **Forced queue** | **Tightened.** WITHDRAW (1) and CANCEL (2) only, as before. The cap is now the constant `MAX_ACTIVE_FORCED = 2` (it was a constructor argument set to 3 in tests). Each proof window reports one verdict byte per covered entry, bound into the coverage chain: APPLIED refunds the bond, INVALID retains it for the protocol fee reserve. | `SettlementVerifier.sol`; 30 contract tests |
 
 ### Wire format v2
 
@@ -64,6 +64,7 @@ Item 3 is new to the cryptographer's list alongside S2 in the Phase 4 report.
 | At most 2 active (enqueued, not yet covered) entries per address | reverts `TooManyPending`; a covered entry frees its slot |
 | Covered with verdict APPLIED | bond added to `refundable`, claimed with `claimRefund` |
 | Covered with verdict INVALID | bond added to `forfeitedBonds`, event `ForcedBondForfeited` |
+| Forfeited bonds | `sweepForfeited()`, callable by anyone, sends them to `feeReserve`, an address fixed at deployment (dg, 2026-12-02); refundable bonds are never touched |
 | Not covered within `T_inc` | no window that skips it is accepted; anyone may activate Exit Mode, after which every pending bond is refundable (the operator failed, not the user) |
 | Verdict bytes | length must equal `forcedProcessed`, values 0 or 1, and they enter the coverage hash, so the QC and proof sign them |
 
@@ -73,7 +74,7 @@ The coverage chain is now `head_i = keccak256(0x12 ‖ head_{i-1} ‖ digest ‖
 An entry that a window covers after `T_inc` (possible only if nobody activated Exit Mode in time)
 still refunds on APPLIED. dg's rule ties the refund to settlement within `T_inc`; in this design a
 late settlement is the operator's failure, so withholding the user's bond would punish the wrong
-party. Say if you want late entries treated differently.
+party. dg confirmed this rule on 2026-12-02.
 
 ### Soak: 303 seconds, same seed, faults and window parameters as before
 
@@ -88,9 +89,9 @@ party. Say if you want late entries treated differently.
 | Unspent-set entries per replica at the end | not bounded by time | 4 |
 | Proof windows certified / accepted | 197 / 197 | 251 / 250 |
 | Checkpoint transfers | 42 | 42 |
-| Resident memory at 30 s / 150 s / 300 s | 59 / 64 / 66 MiB | 113 / 119 / 122 MiB |
+| Resident memory at 30 s / 150 s / 300 s | 59 / 64 / 66 MiB | 97 / 95 / 104 MiB |
 | Invariant violations | 0 of 12 | 0 of 12 |
-| Wall time on the dev VM | 33.0 min | 37.1 min |
+| Wall time on the dev VM | 33.0 min | 36.8 min |
 
 Time-outs fell from 677 to 62. A client that hears nothing now re-sends its last request once
 (187 times in the run), and the gateway answered 126 requests, retries and identical re-sends
@@ -101,12 +102,16 @@ five minutes.
 No request expired in the soak: clients sign a 5-second expiry and a request commits in well
 under a second, so the expiry path is covered by the replica tests, not by this run.
 
-Resident memory roughly doubled but stays flat after the first 30 seconds (110 to 123 MiB). The
-likely cause is the gateway cache: it holds every receipt until its request expires, about
-100,000 receipts at this load with a 5-second client expiry. That is an estimate from the
-counters, not a separate measurement. See G-1 below.
+Resident memory is higher than in the telemetry step and flat after the first 30 seconds (92 to
+108 MiB). Part of it is the gateway cache, which holds every receipt until its request expires:
+about 100,000 receipts at this load with a 5-second client expiry. The cache now stores only the
+per-request fields and keeps the batch QC hash, commit time and window transaction once per batch
+and per window (G-1). The same run with full cached receipts used 110 to 123 MiB; both runs end at
+the same state root with identical counters, so the compact cache changes memory only. The rest of
+the increase over the telemetry step is not separately measured; 28% more requests committed in
+the same five minutes.
 
-Totals: 152 Rust tests, 30 contract tests and 6 TypeScript SDK tests, all passing. fmt, clippy
+Totals: 152 Rust tests, 30 contract tests (the bond test now covers the sweep) and 6 TypeScript SDK tests, all passing. fmt, clippy
 (no float arithmetic) and the guardrail lint are clean. Golden vectors regenerated:
 `sdk/golden/vectors.json` (request encodings), `contracts/test/golden/settlement.json` (forced
 coverage chain) and `sdk/golden/exit-path.json` (the workload now signs expiries, so the exit
@@ -116,8 +121,6 @@ tree it produces changed).
 
 | # | Item | Detail | Next step |
 | :--- | :--- | :--- | :--- |
-| G-1 | **Gateway memory scales with load × expiry** | The cache holds a full receipt per committed request until expiry. At 60 s (the maximum TTL) and this load that would be about 1.2 million receipts. | Keep only a compact entry (digest, batch, status, fills reference) and rebuild the receipt from the retained log on a hit, or cap the gateway's accepted TTL below `MAX_TTL_NS`. |
-| F-1 | **Where forfeited bonds go** | They are held by the contract in `forfeitedBonds` with no withdrawal path. | dg: name the recipient (treasury, burn, or a reporter reward). |
-| F-2 | **Late but valid forced entries** | Refunded, as explained above. | dg: confirm, or ask for a different rule. |
+| G-1 | **Gateway memory scales with load × expiry** (reduced) | Entries are now compact, which saved 15 to 18 MiB in the soak. The cache still grows linearly with commit rate times client expiry: at the 60 s maximum and this load, about 1.2 million entries. | If clients use long expiries in production, cap the gateway's retention below `MAX_TTL_NS` and answer older duplicates with the receipt id only. |
 | A9 | Circuit expiry and forced-verdict constraints | Specified above; enforced natively only. | With the step circuit. |
 | H-2, T-1, T-2, P5-5, P5-6 | Earlier items | Unchanged. | As in the earlier reports. |
