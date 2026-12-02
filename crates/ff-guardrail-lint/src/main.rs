@@ -11,7 +11,14 @@ mod patterns;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", "artifacts", "cache"];
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    ".git",
+    "node_modules",
+    "artifacts",
+    "cache",
+    ".next",
+];
 const SELF_FILE: &str = "crates/ff-guardrail-lint/src/patterns.rs";
 const TEXT_EXT: &[&str] = &[
     "rs", "toml", "md", "json", "ts", "tsx", "js", "css", "html", "sol", "wat", "yml", "yaml",

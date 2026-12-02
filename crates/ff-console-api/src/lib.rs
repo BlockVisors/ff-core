@@ -1,0 +1,480 @@
+//! Dev-only console API (Arch §6.12–6.13). Binds to 127.0.0.1, serves the operator console:
+//!
+//! * telemetry from a continuously running soak pipeline (`ff-soak`), as a snapshot and as a
+//!   server-batched SSE stream;
+//! * control-plane reads and writes (`ff-control`): tenants, API keys, config proposals,
+//!   approvals and the verified audit chain;
+//! * Crucible credential passports from the credential the Rust attestor network signed
+//!   (`contracts/test/golden/issuance.json`).
+//!
+//! Every response body passes through `ff_control::redact::redact` before it is written, so a
+//! `[TS]` name cannot reach the console even if a handler adds one by mistake.
+//!
+//! **Not production.** Identity is a plain `actor` field, and approvals are signed here with
+//! synthetic ops keys standing in for the approvers' hardware wallets. The pilot build puts
+//! SSO/OIDC + WebAuthn in front and moves signing to the approver's device.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ed25519_dalek::{Signer, SigningKey};
+use ff_control::audit::AuditLog;
+use ff_control::governance::{ProposalKind, QuarantineDisposition, ThresholdProfile};
+use ff_control::{Control, ControlError, Role, User};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio_stream::wrappers::IntervalStream;
+use tokio_stream::StreamExt;
+
+const ISSUANCE: &str = include_str!("../../../contracts/test/golden/issuance.json");
+
+// ff:synthetic-begin: synthetic dev ops keys standing in for approvers' hardware wallets.
+pub fn dev_ops_key(i: u8) -> SigningKey {
+    SigningKey::from_bytes(&[0x70 + i; 32])
+}
+// ff:synthetic-end
+
+pub struct AppState {
+    pub snapshot: RwLock<Value>,
+    pub control: Mutex<Control>,
+    /// Committed batches before the current soak run (the dev soak restarts periodically).
+    pub batch_offset: Mutex<u64>,
+}
+
+pub type Shared = Arc<AppState>;
+
+fn user(id: &str, tenant: Option<u32>, role: Role, ops: Option<u8>) -> User {
+    User {
+        id: id.into(),
+        tenant,
+        role,
+        hardware_key: (role >= Role::Approver).then(|| format!("webauthn:dev:{id}")),
+        ops_key_index: ops,
+    }
+}
+
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn issuance() -> Value {
+    serde_json::from_str(ISSUANCE).expect("issuance.json parses")
+}
+
+/// Seed the dev control plane: two logical tenants (OD-2 option A), operators, three approvers,
+/// and the reference module admitted through a real proposal so the audit log shows the path.
+pub fn dev_control() -> Control {
+    let ops = (0..3).map(|i| dev_ops_key(i).verifying_key()).collect();
+    let mut c = Control::new(user("ops-admin", None, Role::Admin, None), ops, 2);
+    let t1 = c
+        .create_tenant("ops-admin", 1, "Desk A · vault market making", vec![0])
+        .expect("tenant");
+    let t2 = c
+        .create_tenant("ops-admin", 2, "Desk B · agency flow", vec![0])
+        .expect("tenant");
+    for (id, t) in [("operator-a", t1), ("operator-b", t2)] {
+        c.add_user("ops-admin", 3, user(id, Some(t), Role::Operator, None))
+            .expect("user");
+    }
+    for i in 0..3u8 {
+        c.add_user(
+            "ops-admin",
+            4,
+            user(
+                &format!("approver-{}", i + 1),
+                None,
+                Role::Approver,
+                Some(i),
+            ),
+        )
+        .expect("user");
+    }
+    c.add_user("ops-admin", 5, user("viewer", None, Role::Viewer, None))
+        .expect("user");
+    c.issue_key("operator-a", 6, t1, "mm-bot", &[])
+        .expect("key");
+    c.issue_key("operator-b", 6, t2, "agency-gateway", &[])
+        .expect("key");
+    let module_hash = issuance()["fields"]["module_hash"]
+        .as_str()
+        .and_then(hex_to_32)
+        .expect("module hash");
+    let pid = c
+        .propose(
+            "operator-a",
+            7,
+            ProposalKind::ModuleUpgrade {
+                tenant: t1,
+                market: 0,
+                module_hash,
+                account: 900,
+            },
+            8,
+        )
+        .expect("proposal");
+    for (who, i) in [("approver-1", 0u8), ("approver-2", 1)] {
+        let sig = dev_ops_key(i)
+            .sign(&c.proposal(pid).expect("p").digest())
+            .to_bytes();
+        c.approve(who, 8, pid, sig).expect("approve");
+    }
+    c.on_committed(9, 8);
+    c
+}
+
+pub fn new_state() -> Shared {
+    Arc::new(AppState {
+        snapshot: RwLock::new(json!({"status": "starting"})),
+        control: Mutex::new(dev_control()),
+        batch_offset: Mutex::new(8),
+    })
+}
+
+/// Run the soak pipeline forever on a std thread, publishing a snapshot every 100 virtual ms
+/// and restarting with the next seed every `restart_after_ms` (logs are kept in memory).
+pub fn spawn_soak(state: Shared, restart_after_ms: u64) {
+    std::thread::spawn(move || {
+        let mut seed = 0x5eed;
+        loop {
+            let mut s = ff_soak::Soak::new(ff_soak::SoakConfig {
+                seed,
+                load_ms: restart_after_ms,
+                drain_ms: 1_000,
+                ..Default::default()
+            });
+            let mut last_batch = 0;
+            while !s.done() {
+                s.step();
+                if s.elapsed_ms % 100 == 0 {
+                    let snap = s.snapshot();
+                    let committed = snap["neighborhood"]["committed_batch"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    last_batch = committed;
+                    let offset = *state.batch_offset.lock().expect("lock");
+                    state
+                        .control
+                        .lock()
+                        .expect("lock")
+                        .on_committed(s.elapsed_ms, offset + committed);
+                    *state.snapshot.write().expect("lock") = snap;
+                }
+            }
+            *state.batch_offset.lock().expect("lock") += last_batch;
+            seed += 1;
+        }
+    });
+}
+
+fn redacted(mut v: Value) -> Json<Value> {
+    ff_control::redact::redact(&mut v);
+    Json(v)
+}
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<ControlError> for ApiError {
+    fn from(e: ControlError) -> Self {
+        let code = match e {
+            ControlError::Forbidden
+            | ControlError::HardwareKeyRequired
+            | ControlError::SelfApproval
+            | ControlError::WrongOpsKey => StatusCode::FORBIDDEN,
+            ControlError::UnknownUser
+            | ControlError::UnknownTenant
+            | ControlError::UnknownKey
+            | ControlError::UnknownProposal => StatusCode::NOT_FOUND,
+            _ => StatusCode::CONFLICT,
+        };
+        ApiError(code, format!("{e:?}"))
+    }
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"ok": true, "mode": "dev", "bind": "127.0.0.1"}))
+}
+
+async fn snapshot(State(s): State<Shared>) -> Json<Value> {
+    redacted(s.snapshot.read().expect("lock").clone())
+}
+
+/// Server-side batching: one event every 500 ms carrying the latest snapshot. The client
+/// throttles rendering with requestAnimationFrame.
+async fn stream(State(s): State<Shared>) -> impl IntoResponse {
+    let ticks = IntervalStream::new(tokio::time::interval(Duration::from_millis(500)));
+    let st = ticks.map(move |_| {
+        let Json(v) = redacted(s.snapshot.read().expect("lock").clone());
+        Ok::<_, Infallible>(Event::default().event("snapshot").data(v.to_string()))
+    });
+    // no-transform: proxies (including the Next.js dev/prod server) must not compress, and so
+    // buffer, the event stream.
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Sse::new(st).keep_alive(KeepAlive::default()),
+    )
+}
+
+async fn tenants(State(s): State<Shared>) -> Json<Value> {
+    let c = s.control.lock().expect("lock");
+    let ts: Vec<Value> = c
+        .tenants()
+        .map(|t| {
+            let mut v = serde_json::to_value(t).expect("serializable");
+            v["keys"] = serde_json::to_value(c.keys(t.id).collect::<Vec<_>>()).expect("keys");
+            v
+        })
+        .collect();
+    redacted(json!({
+        "tenancy": "shared neighborhood, logical tenants (OD-2 option A)",
+        "committed_batch": c.committed_batch(),
+        "family3": {"mode": "shadow", "visible": false, "reason": "privacy counsel sign-off pending"},
+        "tenants": ts,
+        "users": c.users().collect::<Vec<_>>(),
+    }))
+}
+
+async fn proposals(State(s): State<Shared>) -> Json<Value> {
+    let c = s.control.lock().expect("lock");
+    let mut ps: Vec<_> = c.proposals().collect();
+    ps.reverse();
+    redacted(json!({
+        "threshold": c.threshold,
+        "min_lead_batches": c.min_lead_batches,
+        "committed_batch": c.committed_batch(),
+        "proposals": ps,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KindReq {
+    Family1Enable {
+        tenant: u32,
+        on: bool,
+    },
+    Family1Profile {
+        tenant: u32,
+        profile: String,
+    },
+    Family1Disposition {
+        tenant: u32,
+        disposition: String,
+    },
+    ModuleUpgrade {
+        tenant: u32,
+        market: u32,
+        module_hash: String,
+        account: u32,
+    },
+    ModuleRemove {
+        tenant: u32,
+        market: u32,
+    },
+    WithdrawScope {
+        tenant: u32,
+        key_id: u64,
+        enable: bool,
+    },
+    Family3Params {
+        tenant: u32,
+    },
+}
+
+impl KindReq {
+    fn into_kind(self) -> Result<ProposalKind, ApiError> {
+        let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.into());
+        Ok(match self {
+            Self::Family1Enable { tenant, on } => ProposalKind::Family1Enable { tenant, on },
+            Self::Family1Profile { tenant, profile } => ProposalKind::Family1Profile {
+                tenant,
+                profile: match profile.as_str() {
+                    "Conservative" => ThresholdProfile::Conservative,
+                    "Standard" => ThresholdProfile::Standard,
+                    "Strict" => ThresholdProfile::Strict,
+                    _ => return Err(bad("profile must be Conservative, Standard or Strict")),
+                },
+            },
+            Self::Family1Disposition {
+                tenant,
+                disposition,
+            } => ProposalKind::Family1Disposition {
+                tenant,
+                disposition: match disposition.as_str() {
+                    "Drop" => QuarantineDisposition::Drop,
+                    "DelayReinspect" => QuarantineDisposition::DelayReinspect,
+                    "ShadowExecute" => QuarantineDisposition::ShadowExecute,
+                    _ => return Err(bad("unknown disposition")),
+                },
+            },
+            Self::ModuleUpgrade {
+                tenant,
+                market,
+                module_hash,
+                account,
+            } => ProposalKind::ModuleUpgrade {
+                tenant,
+                market,
+                module_hash: hex_to_32(&module_hash).ok_or_else(|| bad("module_hash"))?,
+                account,
+            },
+            Self::ModuleRemove { tenant, market } => ProposalKind::ModuleRemove { tenant, market },
+            Self::WithdrawScope {
+                tenant,
+                key_id,
+                enable,
+            } => ProposalKind::WithdrawScope {
+                tenant,
+                key_id,
+                enable,
+            },
+            Self::Family3Params { tenant } => ProposalKind::Family3Params { tenant },
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProposeReq {
+    pub actor: String,
+    pub kind: KindReq,
+    /// Batches after the last committed batch; must be at least the minimum lead.
+    pub activate_in_batches: u64,
+}
+
+async fn propose(
+    State(s): State<Shared>,
+    Json(r): Json<ProposeReq>,
+) -> Result<Json<Value>, ApiError> {
+    let kind = r.kind.into_kind()?;
+    let mut c = s.control.lock().expect("lock");
+    let at = c.committed_batch() + r.activate_in_batches;
+    let now = c.committed_batch();
+    let id = c.propose(&r.actor, now, kind, at)?;
+    Ok(redacted(json!({"id": id, "activate_at_batch": at})))
+}
+
+#[derive(Deserialize)]
+pub struct ActorReq {
+    pub actor: String,
+}
+
+async fn approve(
+    State(s): State<Shared>,
+    Path(id): Path<u64>,
+    Json(r): Json<ActorReq>,
+) -> Result<Json<Value>, ApiError> {
+    let mut c = s.control.lock().expect("lock");
+    let idx = c
+        .users()
+        .find(|u| u.id == r.actor)
+        .and_then(|u| u.ops_key_index)
+        .ok_or(ControlError::Forbidden)?;
+    let digest = c
+        .proposal(id)
+        .ok_or(ControlError::UnknownProposal)?
+        .digest();
+    // DEV ONLY: stands in for the approver's hardware wallet.
+    let sig = dev_ops_key(idx).sign(&digest).to_bytes();
+    let now = c.committed_batch();
+    let st = c.approve(&r.actor, now, id, sig)?;
+    Ok(redacted(json!({"id": id, "status": st})))
+}
+
+async fn reject(
+    State(s): State<Shared>,
+    Path(id): Path<u64>,
+    Json(r): Json<ActorReq>,
+) -> Result<Json<Value>, ApiError> {
+    let mut c = s.control.lock().expect("lock");
+    let now = c.committed_batch();
+    c.reject(&r.actor, now, id)?;
+    Ok(redacted(json!({"id": id, "status": "Rejected"})))
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
+async fn audit(State(s): State<Shared>, Query(q): Query<AuditQuery>) -> Json<Value> {
+    let c = s.control.lock().expect("lock");
+    let entries = c.audit.entries();
+    let verified = AuditLog::verify(entries).is_ok();
+    let n = q.limit.unwrap_or(100).min(500);
+    let tail: Vec<_> = entries.iter().rev().take(n).collect();
+    redacted(json!({
+        "length": entries.len(),
+        "head": format!("0x{}", entries.last().map(|e| e.hash.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default()),
+        "verified": verified,
+        "entries": tail,
+    }))
+}
+
+/// Credential passport (App. A.2) from the attestor network's signed credential.
+async fn credentials() -> Json<Value> {
+    let g = issuance();
+    let f = &g["fields"];
+    let q = |k: &str| f[k].as_u64().unwrap_or(0);
+    let two_dp = |x: u64| format!("{}.{:02}", x / 100, x % 100);
+    redacted(json!({
+        "determinism_label": "Deterministic for the WebAssembly tier under a fixed engine and configuration.",
+        "source": "synthetic lab credential signed by the local attestor network",
+        "credentials": [{
+            "status": "CREDENTIAL ISSUED",
+            "module_hash": f["module_hash"],
+            "cost_model_id": f["cost_model_id"],
+            "host_interface_id": f["host_interface_id"],
+            "corpus_version": f["corpus_version"],
+            "corpus_root": f["corpus_root"],
+            "attestors": g["attestors"],
+            "signatures": g["sigs"].as_array().map_or(0, Vec::len),
+            "threshold": "3 of 5",
+            "submission_time": f["submission_time"],
+            "expiry": f["expiry"],
+            "oim": two_dp(q("integrity_q")),
+            "lec": two_dp(q("efficiency_q")),
+            "ece": format!("{}.{:06}", q("ece_q") / 1_000_000, q("ece_q") % 1_000_000),
+            "fuel_p99": f["fuel_p99"],
+            "peak_pages": f["peak_pages"],
+            "payload_digest": g["payload_digest"],
+            "public_segments_revealed": g["reveal"]["segment_ids"],
+            "wall_clock_note": "advisory, not attested",
+        }]
+    }))
+}
+
+pub fn app(state: Shared) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/snapshot", get(snapshot))
+        .route("/api/v1/stream", get(stream))
+        .route("/api/v1/tenants", get(tenants))
+        .route("/api/v1/proposals", get(proposals).post(propose))
+        .route("/api/v1/proposals/{id}/approve", post(approve))
+        .route("/api/v1/proposals/{id}/reject", post(reject))
+        .route("/api/v1/audit", get(audit))
+        .route("/api/v1/crucible/credentials", get(credentials))
+        .with_state(state)
+}

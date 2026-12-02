@@ -426,9 +426,14 @@ impl Replica {
             match v.phase {
                 Phase::Prepare => {
                     // Bundle the header/body that this QC certifies, so replicas that saw a different proposal can switch.
-                    let (h, b) = self.find_certified(&qc);
+                    // A late vote can complete the quorum after this leader dropped its speculative batch (a
+                    // commit/sync for that height arrived first, or it reverted while catching up). The QC is
+                    // still genuine, so broadcast it alone; replicas without the body fetch it via sync.
+                    let certified = self.find_certified(&qc);
                     out.push((To::All, Msg::PrepareQc(qc.clone())));
-                    out.push((To::All, Msg::Propose { header: h, body: b }));
+                    if let Some((h, b)) = certified {
+                        out.push((To::All, Msg::Propose { header: h, body: b }));
+                    }
                     self.on_prepare_qc(qc, out);
                 }
                 Phase::Commit => {
@@ -439,13 +444,13 @@ impl Replica {
         }
     }
 
-    fn find_certified(&self, qc: &Qc) -> (BatchHeader, BatchBody) {
+    fn find_certified(&self, qc: &Qc) -> Option<(BatchHeader, BatchBody)> {
         let s = self
             .spec
             .as_ref()
-            .expect("leader has a spec while collecting votes");
+            .filter(|s| s.header.batch_seq == qc.batch_seq && s.header.epoch == qc.epoch)?;
         if s.header.hash() == qc.header_hash {
-            return (s.header.clone(), s.body.clone());
+            return Some((s.header.clone(), s.body.clone()));
         }
         // Equivocating leader: rebuild the alternate (reversed) proposal.
         let mut alt = s.body.clone();
@@ -473,7 +478,7 @@ impl Replica {
             batch_chain_commitment: chain_commitment(&s.chain_before, &alt, &rc2),
             ..s.header.clone()
         };
-        (h2, alt)
+        (h2.hash() == qc.header_hash).then_some((h2, alt))
     }
 
     // ------------------------------------------------------------------ message handling
@@ -938,5 +943,91 @@ impl Replica {
         self.locked = None;
         self.state_transfers += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_book::{AccountLimits, MarketCfg};
+    use ff_wire::{Kind, OrderType, Request, Side};
+
+    fn engine() -> Engine {
+        let mut e = Engine::new(8, 64, 1 << 12, 0);
+        e.config_add_market(MarketCfg {
+            base: 0,
+            quote: 1,
+            window_lo: 1_000,
+            window: 256,
+            band_ticks: 0,
+            maker_bps: 2,
+            taker_bps: 5,
+            open: true,
+        });
+        e.config_account(
+            1,
+            AccountLimits {
+                max_order_qty: 100,
+                max_notional: u64::MAX / 4,
+                max_open_orders: 10,
+            },
+        );
+        e.config_credit(1, 1, 1_000_000);
+        e
+    }
+
+    /// Regression from the Phase 5 soak (seed 0x5eed, ~70 virtual seconds, rotating
+    /// partitions): a late Prepare vote completed the quorum after the leader had dropped its
+    /// speculative batch, and `find_certified` panicked. The leader must broadcast the genuine QC
+    /// without a body instead.
+    #[test]
+    fn late_prepare_quorum_after_spec_dropped_does_not_panic() {
+        let keys: Vec<SigningKey> = (0..4u8)
+            .map(|i| SigningKey::from_slice(&[i + 1; 32]).unwrap())
+            .collect();
+        let peers: Vec<_> = keys.iter().map(|k| *k.verifying_key()).collect();
+        let cfg = || Config {
+            n: 4,
+            batch_max: 8,
+            t_vc_ns: 20_000_000,
+            max_skew_ns: 50_000_000,
+            checkpoint_every: 25,
+        };
+        let probe = Replica::new(0, cfg(), keys[0].clone(), peers.clone(), engine());
+        let lid = probe.leader_of(0);
+        let mut leader = Replica::new(lid, cfg(), keys[lid as usize].clone(), peers, engine());
+        let req = Request {
+            trader_handle: 1,
+            nonce: 0,
+            market_id: 0,
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            kind: Kind::New,
+            price_ticks: 1_100,
+            qty: 1,
+            client_ref: 1,
+        };
+        let ck = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        leader.submit(SignedRequest::sign(req, &ck));
+        let mut out = Vec::new();
+        let mut t = 1_000_000;
+        while leader.spec.is_none() && t < 100_000_000 {
+            leader.tick(t, &mut out);
+            t += 1_000_000;
+        }
+        let header = leader
+            .spec
+            .as_ref()
+            .expect("leader proposed")
+            .header
+            .clone();
+        leader.revert_spec();
+        out.clear();
+        for i in (0..4u32).filter(|&i| i != lid).take(2) {
+            let v = Vote::sign(Phase::Prepare, &header, i, &keys[i as usize]);
+            leader.handle(t, i, Msg::Vote(v), &mut out);
+        }
+        assert!(out.iter().any(|(_, m)| matches!(m, Msg::PrepareQc(_))));
+        assert!(!out.iter().any(|(_, m)| matches!(m, Msg::Propose { .. })));
     }
 }

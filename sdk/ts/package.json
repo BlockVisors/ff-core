@@ -1,0 +1,22 @@
+{
+  "name": "@ff-internal/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Future Flash client SDK (TypeScript). Internal only until the filing receipts exist.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  },
+  "engines": { "node": ">=22.18" }
+}

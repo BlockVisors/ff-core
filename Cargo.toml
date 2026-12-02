@@ -33,6 +33,9 @@ ff-strategy = { path = "crates/ff-strategy" }
 ff-crucible-portal = { path = "crates/ff-crucible-portal" }
 ff-p3-gates = { path = "crates/ff-p3-gates" }
 ff-settle = { path = "crates/ff-settle" }
+ff-control = { path = "crates/ff-control" }
+ff-soak = { path = "crates/ff-soak" }
+ff-sdk = { path = "crates/ff-sdk" }
 sha3 = "0.10"
 arc-swap = "1"
 ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
