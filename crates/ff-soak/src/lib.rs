@@ -222,6 +222,8 @@ pub struct Violations {
     pub batch_seq_gap: u64,
     /// Publisher receipts pruned before the gateway took them.
     pub receipts_lost: u64,
+    /// Stretches of `STALL_MS` under load with no request committed (liveness).
+    pub liveness_stall: u64,
 }
 
 impl Violations {
@@ -237,11 +239,17 @@ impl Violations {
             + self.premature_global_finality
             + self.batch_seq_gap
             + self.receipts_lost
+            + self.liveness_stall
     }
 }
 
 /// Default batches kept behind the stable checkpoint (8 checkpoint intervals).
 pub const RETAIN_BATCHES: u64 = 200;
+/// A client gives up on in-flight requests after this long without progress.
+const CLIENT_TIMEOUT_NS: u64 = 2_000 * MS;
+/// Under load, going this long without a committed request counts as a liveness stall.
+const STALL_MS: u64 = 5_000;
+
 /// Window rows kept for the console and the report's recent view.
 const WINDOWS_KEPT: usize = 1_024;
 /// Follower state roots kept behind the newest batch (cross-replica root check margin).
@@ -304,6 +312,15 @@ pub struct Soak {
     /// the committed book (what a real client does on that reject).
     resync: Vec<bool>,
     in_flight: Vec<u64>,
+    /// Last time each client saw progress on its in-flight requests (sent the first, or one
+    /// committed). A client that hears nothing for `CLIENT_TIMEOUT_NS` gives up on them and
+    /// resyncs, as a real client times out. This matters when the network refuses a request as
+    /// a duplicate of one already committed: an identical re-send after a nonce resync (same
+    /// cancel, same nonce) is indistinguishable from a replay (open item H-1).
+    progress_at: Vec<u64>,
+    pub client_timeouts: u64,
+    /// (virtual ms, committed requests) at the last observed commit progress.
+    last_commit: (u64, u64),
     pub nonce_rejects: u64,
     pub outcomes: std::collections::BTreeMap<String, u64>,
     delayed: VecDeque<(u64, SignedRequest)>,
@@ -396,6 +413,9 @@ impl Soak {
             held_until: vec![0; TRADERS as usize + 1],
             resync: vec![false; TRADERS as usize + 1],
             in_flight: vec![0; TRADERS as usize + 1],
+            progress_at: vec![0; TRADERS as usize + 1],
+            client_timeouts: 0,
+            last_commit: (0, 0),
             nonce_rejects: 0,
             outcomes: Default::default(),
             delayed: VecDeque::new(),
@@ -498,7 +518,11 @@ impl Soak {
                 rep.submit(s);
             }
         }
-        if let Some(n) = self.in_flight.get_mut(s.req.trader_handle as usize) {
+        let t = s.req.trader_handle as usize;
+        if let Some(n) = self.in_flight.get_mut(t) {
+            if *n == 0 {
+                self.progress_at[t] = self.sim.now;
+            }
             *n += 1;
         }
         self.submitted += 1;
@@ -524,6 +548,13 @@ impl Soak {
         for _ in 0..self.cfg.requests_per_ms {
             let t = 1 + (self.rng.next() % TRADERS as u64) as u32;
             let ti = t as usize;
+            if self.in_flight[ti] > 0
+                && now.saturating_sub(self.progress_at[ti]) > CLIENT_TIMEOUT_NS
+            {
+                self.in_flight[ti] = 0;
+                self.resync[ti] = true;
+                self.client_timeouts += 1;
+            }
             if self.resync[ti] && self.in_flight[ti] == 0 {
                 self.nonces[ti] = self.follower.nonce(t);
                 self.resync[ti] = false;
@@ -669,8 +700,10 @@ impl Soak {
                         self.resync[t] = true;
                     }
                 }
-                if let Some(n) = self.in_flight.get_mut(r.req.trader_handle as usize) {
+                let t = r.req.trader_handle as usize;
+                if let Some(n) = self.in_flight.get_mut(t) {
                     *n = n.saturating_sub(1);
+                    self.progress_at[t] = self.sim.now;
                 }
             }
             let p = self.follower.journal.producer_idx();
@@ -949,6 +982,12 @@ impl Soak {
         if ms % 100 == 0 {
             self.check_safety();
         }
+        if self.committed_requests != self.last_commit.1 {
+            self.last_commit = (ms, self.committed_requests);
+        } else if ms < self.cfg.load_ms && ms - self.last_commit.0 >= STALL_MS {
+            self.violations.liveness_stall += 1;
+            self.last_commit.0 = ms;
+        }
         if ms % 1_000 == 0 {
             if let Some(rss) = rss_bytes() {
                 self.rss_samples.push((ms, rss));
@@ -1000,6 +1039,7 @@ impl Soak {
             messages_dropped: self.sim.dropped,
             firewall: self.firewall,
             nonce_rejects: self.nonce_rejects,
+            client_timeouts: self.client_timeouts,
             outcomes: self.outcomes.clone(),
             windows: self.windows_total,
             windows_by_reason: WindowReasons {
@@ -1324,6 +1364,8 @@ pub struct Report {
     pub firewall: FirewallCounters,
     /// Committed requests rejected for a stale nonce (each triggers a client resync).
     pub nonce_rejects: u64,
+    /// Clients that gave up on in-flight requests after hearing nothing (see `progress_at`).
+    pub client_timeouts: u64,
     /// Committed outcomes by sequencer verdict and engine result.
     pub outcomes: std::collections::BTreeMap<String, u64>,
     pub windows: u64,
