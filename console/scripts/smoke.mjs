@@ -1,5 +1,6 @@
-// Local smoke check: open every view, assert the mandatory elements render, fail on console
-// errors, and save screenshots (light and dark) to ./screenshots. Uses the machine's Playwright.
+// Local smoke check: sign in (dev SSO + software passkey), open every view, assert the mandatory
+// elements render, run one proposal through a wallet-signed approval, fail on console errors,
+// and save screenshots (light and dark) to ./screenshots. Uses the machine's Playwright.
 // Usage: node scripts/smoke.mjs [baseUrl] [scale]
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -23,8 +24,43 @@ for (const theme of ["light", "dark"]) {
   await ctx.addInitScript((t) => localStorage.setItem("ff-theme", t), theme);
   const page = await ctx.newPage();
   const errors = [];
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && errors.push(`${m.text()} @ ${m.location().url}:${m.location().lineNumber}`));
   page.on("pageerror", (e) => errors.push(String(e)));
+  const signIn = async (user) => {
+    await page.goto(`${base}/deployment`, { waitUntil: "networkidle" });
+    if (await page.getByRole("button", { name: "Sign out" }).count()) {
+      await page.getByRole("button", { name: "Sign out" }).click();
+    }
+    await page.getByLabel("Dev identity provider account").selectOption(user);
+    if (theme === "light" && user === "operator-a") await page.screenshot({ path: "screenshots/sign-in-light.png" });
+    await page.getByRole("button", { name: /Sign in with dev SSO/ }).click();
+    await page.getByTestId("signed-in-user").waitFor({ timeout: 10_000 });
+    const who = await page.getByTestId("signed-in-user").innerText();
+    if (!who.toLowerCase().startsWith(user)) {
+      console.error(`FAIL ${theme}: signed in as "${who}", expected ${user}`);
+      failed++;
+    }
+  };
+  // Signed out, a view shows the sign-in panel and no control-plane data.
+  await page.goto(`${base}/deployment`, { waitUntil: "networkidle" });
+  await page.getByRole("heading", { name: "Sign in" }).waitFor({ timeout: 10_000 }).catch(() => {});
+  if ((await page.getByText("Config proposals").count()) !== 0 || (await page.getByRole("heading", { name: "Sign in" }).count()) === 0) {
+    console.error(`FAIL ${theme}: control-plane view visible before sign-in`);
+    failed++;
+  }
+  await signIn("operator-a");
+  if (theme === "light") {
+    // One proposal end to end: operator proposes, approver signs in and approves from the wallet.
+    await page.getByRole("button", { name: "Propose removal" }).first().click();
+    await page.getByText("Proposal created").waitFor({ timeout: 10_000 });
+    await signIn("approver-1");
+    await page.getByRole("button", { name: "Approve" }).first().click();
+    await page.getByText(/signed in your wallet with ops key 0/).waitFor({ timeout: 10_000 }).catch(() => {
+      console.error("FAIL light: wallet-signed approval did not go through");
+      failed++;
+    });
+    await page.screenshot({ path: "screenshots/approved-in-wallet-light.png", fullPage: true });
+  }
   for (const [path, texts] of views) {
     await page.goto(`${base}/${path}`, { waitUntil: "networkidle" });
     await page.waitForTimeout(1500);

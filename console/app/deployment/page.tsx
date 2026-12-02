@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Chip } from "@/components/FinalityBadge";
 import { Panel, Stat } from "@/components/Panel";
 import { useActor } from "@/components/Shell";
+import { walletSign } from "@/lib/auth";
 import { dur, int, ppmPct, proposalLabel, shortHash } from "@/lib/format";
 import { fixtures, post, useApi, useSnapshot } from "@/lib/live";
 import type { AuditResp, CredentialsResp, Proposal, ProposalsResp, Tenant, TenantsResp } from "@/lib/types";
@@ -46,14 +47,13 @@ function statusTone(s: Proposal["status"]) {
 
 export default function Deployment() {
   const snap = useSnapshot();
-  const { actor } = useActor();
+  const { actor, me } = useActor();
   const { data: t, reload: reloadT } = useApi<TenantsResp>("/api/v1/tenants", fixtures.tenants);
   const { data: p, reload: reloadP } = useApi<ProposalsResp>("/api/v1/proposals", fixtures.proposals);
   const { data: a, reload: reloadA } = useApi<AuditResp>("/api/v1/audit?limit=12", fixtures.audit);
   const { data: cr } = useApi<CredentialsResp>("/api/v1/crucible/credentials", fixtures.credentials, 30_000);
   const [lead, setLead] = useState(100_000);
   const [msg, setMsg] = useState<string | null>(null);
-  const me = t.users.find((u) => u.id === actor);
   const n = snap.neighborhood;
 
   const act = async (fn: () => Promise<unknown>, ok: string) => {
@@ -68,7 +68,13 @@ export default function Deployment() {
     reloadA();
   };
   const propose = (kind: Record<string, unknown>) =>
-    act(() => post("/api/v1/proposals", { actor, kind, activate_in_batches: lead }), "Proposal created. It needs 2 of 3 approvals before its activation batch.");
+    act(() => post("/api/v1/proposals", { kind, activate_in_batches: lead }), "Proposal created. It needs 2 of 3 approvals before its activation batch.");
+  const approve = (x: Proposal) =>
+    act(async () => {
+      if (me?.ops_key_index == null || !x.digest) throw new Error("no ops key or digest");
+      const signature = await walletSign(me.ops_key_index, x.digest);
+      return post(`/api/v1/proposals/${x.id}/approve`, { signature });
+    }, `Approved #${x.id}: signed in your wallet with ops key ${me?.ops_key_index ?? "?"}.`);
 
   const credFor = (hash: string) => cr.credentials.find((c) => c.module_hash === hash);
 
@@ -233,7 +239,7 @@ export default function Deployment() {
                           <button
                             type="button"
                             disabled={!canApprove}
-                            onClick={() => act(() => post(`/api/v1/proposals/${x.id}/approve`, { actor }), `Approved #${x.id} with ops key ${me?.ops_key_index ?? "?"}.`)}
+                            onClick={() => approve(x)}
                             className="cmd px-2 py-1 text-[10px] text-white"
                             style={{ background: "var(--accent-cyan)" }}
                           >
@@ -242,7 +248,7 @@ export default function Deployment() {
                           <button
                             type="button"
                             disabled={me?.role !== "Approver" && me?.role !== "Admin"}
-                            onClick={() => act(() => post(`/api/v1/proposals/${x.id}/reject`, { actor }), `Rejected #${x.id}.`)}
+                            onClick={() => act(() => post(`/api/v1/proposals/${x.id}/reject`, {}), `Rejected #${x.id}.`)}
                             className="cmd hair px-2 py-1 text-[10px]"
                           >
                             Reject

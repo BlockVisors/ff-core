@@ -127,6 +127,8 @@ export interface Proposal {
   activate_at_batch: number;
   status: "Pending" | "Approved" | "Active" | "Rejected" | "Expired";
   approvals: { ops_key_index: number; approver: string }[];
+  /** What an approver's wallet signs (ed25519). */
+  digest?: string;
 }
 
 export interface ProposalsResp {

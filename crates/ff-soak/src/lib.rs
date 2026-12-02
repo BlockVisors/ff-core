@@ -60,6 +60,12 @@ fn settle_key(i: u8) -> SigningKey {
     let s: [u8; 32] = Sha256::digest(format!("ff-synthetic-replica-key/{i}")).into();
     SigningKey::from_bytes(&s.into()).expect("valid scalar")
 }
+/// Synthetic settlement key of trader account `a` (exit-path sessions in tests and the dev
+/// console).
+pub fn account_key(a: u32) -> SigningKey {
+    let s: [u8; 32] = Sha256::digest(format!("ff-synthetic-account-key/{a}")).into();
+    SigningKey::from_bytes(&s.into()).expect("valid scalar")
+}
 fn trader_key(i: u32) -> EdKey {
     EdKey::from_bytes(&[i as u8 + 100; 32])
 }
@@ -157,11 +163,10 @@ pub fn genesis_engine() -> Engine {
     e
 }
 
+/// Settlement address of trader account `a`: derived from a synthetic secp256k1 key, so the
+/// account owner can sign for its exit path (H-2).
 fn account_address(a: u32) -> Address {
-    let mut x = [0u8; 20];
-    x[0] = 0xac;
-    x[16..].copy_from_slice(&a.to_be_bytes());
-    x
+    address_of(account_key(a).verifying_key())
 }
 
 fn token_address(asset: u8) -> Address {

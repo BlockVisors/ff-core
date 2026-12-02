@@ -10,6 +10,7 @@ import proposalsFx from "./fixtures/proposals.json";
 import snapshotFx from "./fixtures/snapshot.json";
 import tenantsFx from "./fixtures/tenants.json";
 import type { AuditResp, CredentialsResp, ProposalsResp, Snapshot, TenantsResp } from "./types";
+import { authHeaders } from "./auth";
 
 export const fixtures = {
   snapshot: snapshotFx as unknown as Snapshot,
@@ -85,7 +86,7 @@ export function useApi<T>(path: string, fixture: T, refreshMs = 2000): { data: T
     let live = true;
     const load = async () => {
       try {
-        const r = await fetch(path, { cache: "no-store" });
+        const r = await fetch(path, { cache: "no-store", headers: authHeaders() });
         if (!r.ok) throw new Error(String(r.status));
         const j = (await r.json()) as T;
         if (live) setData(j);
@@ -106,7 +107,7 @@ export function useApi<T>(path: string, fixture: T, refreshMs = 2000): { data: T
 export async function post<T>(path: string, body: unknown): Promise<T> {
   const r = await fetch(path, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));

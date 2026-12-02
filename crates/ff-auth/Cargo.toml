@@ -1,0 +1,22 @@
+[package]
+name = "ff-auth"
+description = "Pilot access control: OIDC ID-token verification (ES256/RS256), WebAuthn passkey registration and assertion (ES256), sessions, and wallet-signed account sessions for exit paths."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-settle = { workspace = true }
+k256 = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rsa = { version = "0.9", default-features = false, features = ["sha2", "std"] }
+base64ct = { version = "1", features = ["alloc"] }
+
+[lints]
+workspace = true
