@@ -1,0 +1,123 @@
+# Order uniqueness and forced-queue report — 2026-12-02
+
+**Confidential. Internal only.** Per dg's decision of 2026-12-01, nothing is deployed to a public
+testnet before the Batch 1 filing receipts exist; every contract runs on the private local chain
+(Hardhat, chain id 31337). Timing and memory numbers come from the shared 4-core development VM
+and are regression baselines only, not reference-hardware measurements (A13).
+
+This step carries out dg's two decisions of 2026-12-02 (response to the H-1 / P5-2 numbering
+questions): per-account nonce plus a signed expiry instead of a standalone request id, with a
+gateway that answers exact retries with the earlier receipt; and a forced queue limited to
+WITHDRAW and CANCEL, capped at two active entries per address, behind a refundable bond.
+
+## Result
+
+| Item | Status | Evidence |
+| :--- | :--- | :--- |
+| **H-1 Request uniqueness** | **Closed.** Every request signs `expires_at_ns`. A request is valid only in a batch whose time is at or before its expiry, and at most `MAX_TTL_NS` (60 s) ahead of it. Two requests from the same account at the same nonce are distinct unless the client re-signs the same bytes, and those bytes stop being valid at expiry. | `ff-wire` format 2; `signed_expiry_bounds_validity_and_replays` |
+| **P5-2 Unspent-set growth** | **Closed.** Requests committed ahead of their account's nonce now leave the unspent set once batch time passes their expiry. Mempool entries past expiry are evicted every 100 ms. | `unspent_set_pruned_after_expiry`; soak gauges below |
+| **Gateway DUPLICATE_COMMITTED** | **Built.** The gateway keeps each released receipt by request digest until the request expires. A byte-identical retry gets that receipt back instead of a silent drop; a retry after expiry gets EXPIRED. Soak clients now re-send their last request once before giving up. | `crates/ff-replica/src/gateway.rs`; `duplicate_committed_until_expiry_then_expired` |
+| **Encoders and golden vectors** | **Updated.** Rust (`ff-wire`) and TypeScript (`sdk/ts/src/orders.ts`) encode the same 52 bytes under domain `ff-request/v2`; `sdk/golden/vectors.json` regenerated and checked by both. The TS test also checks that extending a signed expiry breaks the signature. | `ff-sdk` vectors test; 6 TS tests |
+| **Forced queue** | **Tightened.** WITHDRAW (1) and CANCEL (2) only, as before. The cap is now the constant `MAX_ACTIVE_FORCED = 2` (it was a constructor argument set to 3 in tests). Each proof window reports one verdict byte per covered entry, bound into the coverage chain: APPLIED refunds the bond, INVALID retains it. | `SettlementVerifier.sol`; 30 contract tests |
+
+### Wire format v2
+
+```
+format(1)=2 ‖ trader_handle(4) ‖ nonce(8) ‖ market_id(4) ‖ side(1) ‖ order_type(1) ‖ kind(1) ‖
+price_ticks(8) ‖ qty(8) ‖ client_ref(8) ‖ expires_at_ns(8)          52 bytes, big-endian
+digest = sha256("ff-request/v2" ‖ enc)
+```
+
+The hot `ReorderSlot` is unchanged at 64 bytes (D15). The cold signature slot stays 128 bytes:
+pubkey 32, expiry 8, a 24-byte digest prefix (was 32) and the signature 64. The sequencer reads
+the expiry from the cold slot, so the hot path gains no field.
+
+### Verdict rules (one function for leader, followers and the soak follower)
+
+`ff_replica::replica::verdict(request, skipped, batch_time_ns)` checks, in order: τ_v skip, then
+expiry, then signature. Expiry rejects come before the account and nonce checks in the engine, so
+an expired or too-far request never consumes a nonce and the client can re-sign at the same nonce.
+`RejectReason::Expired` and `RejectReason::ExpiryTooFar` are new receipt reasons.
+
+### Circuit constraint (to be built with the step circuit; blocked on A9)
+
+There is no step circuit yet, so the expiry check exists natively only. The circuit must enforce,
+for every request it applies in a batch with committed header time `batch_time_ns`:
+
+1. `batch_time_ns <= expires_at_ns <= batch_time_ns + MAX_TTL_NS`, with `expires_at_ns` taken
+   from the signed 52-byte encoding (the digest the signature covers), otherwise the request's
+   outcome is a reject that leaves the account nonce unchanged;
+2. `batch_time_ns` is non-decreasing across the batches of a window (already true of the header
+   chain the window commits to);
+3. for each forced entry the window covers, the verdict byte in the coverage chain is APPLIED only
+   if the entry's request was applied, and INVALID otherwise. The contract trusts the proof for
+   this, so the bond outcome is only as sound as the circuit.
+
+Item 3 is new to the cryptographer's list alongside S2 in the Phase 4 report.
+
+### Forced queue rules as built
+
+| Rule | Where |
+| :--- | :--- |
+| Only WITHDRAW (1) or CANCEL (2) | `enqueueForced` reverts `BadForcedKind` |
+| Exact bond in ETH | reverts `WrongBond` |
+| At most 2 active (enqueued, not yet covered) entries per address | reverts `TooManyPending`; a covered entry frees its slot |
+| Covered with verdict APPLIED | bond added to `refundable`, claimed with `claimRefund` |
+| Covered with verdict INVALID | bond added to `forfeitedBonds`, event `ForcedBondForfeited` |
+| Not covered within `T_inc` | no window that skips it is accepted; anyone may activate Exit Mode, after which every pending bond is refundable (the operator failed, not the user) |
+| Verdict bytes | length must equal `forcedProcessed`, values 0 or 1, and they enter the coverage hash, so the QC and proof sign them |
+
+The coverage chain is now `head_i = keccak256(0x12 ‖ head_{i-1} ‖ digest ‖ verdict)`, the same in
+`ff-settle` and the contract; the shared golden vector covers an INVALID entry.
+
+An entry that a window covers after `T_inc` (possible only if nobody activated Exit Mode in time)
+still refunds on APPLIED. dg's rule ties the refund to settlement within `T_inc`; in this design a
+late settlement is the operator's failure, so withholding the user's bond would punish the wrong
+party. Say if you want late entries treated differently.
+
+### Soak: 303 seconds, same seed, faults and window parameters as before
+
+| | Telemetry step (format 1) | This step (format 2) |
+| :--- | ---: | ---: |
+| Requests committed | 3,928,274 | 5,014,047 |
+| Committed requests that succeeded | 81.1% | 83.2% |
+| Rejected: stale nonce / unknown order / post-only would cross | 8.8% / 3.5% / 4.9% | 9.3% / 3.4% / 2.5% |
+| Client time-outs (gave up and resynced) | 677 | 62 |
+| Client retries of the same bytes / requests answered DUPLICATE_COMMITTED | — | 187 / 126 |
+| Receipts held by the gateway, peak / at the end | — | 103,222 / 95,307 |
+| Unspent-set entries per replica at the end | not bounded by time | 4 |
+| Proof windows certified / accepted | 197 / 197 | 251 / 250 |
+| Checkpoint transfers | 42 | 42 |
+| Resident memory at 30 s / 150 s / 300 s | 59 / 64 / 66 MiB | 113 / 119 / 122 MiB |
+| Invariant violations | 0 of 12 | 0 of 12 |
+| Wall time on the dev VM | 33.0 min | 37.1 min |
+
+Time-outs fell from 677 to 62. A client that hears nothing now re-sends its last request once
+(187 times in the run), and the gateway answered 126 requests, retries and identical re-sends
+together, with the receipt of the committed original instead of dropping them. Before, each of
+those cost the client a 2-second stall, which is also why more requests committed in the same
+five minutes.
+
+No request expired in the soak: clients sign a 5-second expiry and a request commits in well
+under a second, so the expiry path is covered by the replica tests, not by this run.
+
+Resident memory roughly doubled but stays flat after the first 30 seconds (110 to 123 MiB). The
+likely cause is the gateway cache: it holds every receipt until its request expires, about
+100,000 receipts at this load with a 5-second client expiry. That is an estimate from the
+counters, not a separate measurement. See G-1 below.
+
+Totals: 152 Rust tests, 30 contract tests and 6 TypeScript SDK tests, all passing. fmt, clippy
+(no float arithmetic) and the guardrail lint are clean. Golden vectors regenerated:
+`sdk/golden/vectors.json` (request encodings), `contracts/test/golden/settlement.json` (forced
+coverage chain) and `sdk/golden/exit-path.json` (the workload now signs expiries, so the exit
+tree it produces changed).
+
+## Open items
+
+| # | Item | Detail | Next step |
+| :--- | :--- | :--- | :--- |
+| G-1 | **Gateway memory scales with load × expiry** | The cache holds a full receipt per committed request until expiry. At 60 s (the maximum TTL) and this load that would be about 1.2 million receipts. | Keep only a compact entry (digest, batch, status, fills reference) and rebuild the receipt from the retained log on a hit, or cap the gateway's accepted TTL below `MAX_TTL_NS`. |
+| F-1 | **Where forfeited bonds go** | They are held by the contract in `forfeitedBonds` with no withdrawal path. | dg: name the recipient (treasury, burn, or a reporter reward). |
+| F-2 | **Late but valid forced entries** | Refunded, as explained above. | dg: confirm, or ask for a different rule. |
+| A9 | Circuit expiry and forced-verdict constraints | Specified above; enforced natively only. | With the step circuit. |
+| H-2, T-1, T-2, P5-5, P5-6 | Earlier items | Unchanged. | As in the earlier reports. |
