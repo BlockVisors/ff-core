@@ -67,11 +67,28 @@ Golden files changed:
 
 | # | Item | Detail | Next step |
 | :--- | :--- | :--- | :--- |
-| A-1 | **Telemetry reads are still open on loopback** | Snapshot, the event stream, metrics and credential passports need no session. The browser's EventSource cannot send a bearer header. | Move the console session to an HttpOnly, SameSite=Strict cookie and require it on every route; give the metrics scraper its own token. |
+| A-1 | **Closed (follow-up, below).** Telemetry reads need the session. | | |
 | A-2 | **OIDC authorization-code flow** | The API verifies an ID token the console hands it. The pilot should run the authorization-code flow with PKCE and exchange the code from the API's back channel. | Needs the pilot identity provider's endpoints and client credentials (dg / IT). |
-| A-3 | **Nothing is persisted** | Sessions, passkeys and enrollment codes live in memory; a restart signs everyone out and forgets the passkeys. | Durable credential store before the pilot. |
+| A-3 | **Closed (follow-up, below).** Auth state persists. | | |
 | A-4 | **Approver hardware wallet** | Approvals are ed25519 signatures by the ops keys; dev uses a software wallet. | Choose the device; integrate its signing in the console's `walletSign`. |
-| A-5 | **First admin in pilot mode** | Every registration needs a code from an admin, so the first admin needs a bootstrap code from configuration. | Add with A-3. |
+| A-5 | **Closed (follow-up, below).** Bootstrap code for the first admin. | | |
 | A-6 | **Readable wallet prompt for exit sessions** | The wallet signs a 32-byte digest with `personal_sign`, which most wallets show as hex. The SDK checks the digest, but the user cannot read it. | Switch to EIP-712 typed data. |
 | — | Dependency note | The `rsa` crate's timing advisory (RUSTSEC-2023-0071) concerns private-key operations. This code only verifies signatures with public keys. | None. |
 | H-1 follow-ups, T-1, T-2, P5-5, G-1 | Earlier items | Unchanged. | As in the earlier reports. |
+
+## Follow-up: A-1, A-3 and A-5 closed (2026-12-02)
+
+| Item | What changed | Evidence |
+| :--- | :--- | :--- |
+| **A-1 Every route behind the session** | After the passkey step the API sets the session as an HttpOnly, SameSite=Strict cookie (`Secure` in pilot mode). Page scripts cannot read it, and the browser's event stream carries it. Snapshot, the event stream and credential passports now need a session like the control plane. A state-changing request that relies on the cookie alone must carry the `x-ff-csrf` header, which a cross-site page cannot add. Metrics need the scraper's bearer token when one is configured; pilot mode without one serves no metrics. Exit-path sessions stay bearer-only and never use the cookie. | `cookie_session_csrf_metrics_and_persistence`; `credential_passport_and_redacted_snapshot`; smoke check (cookie not readable by page scripts) |
+| **A-3 Durable auth state** | Passkeys (with their signature counters), enrollment codes and complete sessions persist to the file named by `FF_AUTH_STATE`. Sessions are stored and looked up by SHA-256 of the token, and codes by SHA-256 of the code, so the file holds neither in clear. Writes are atomic (temporary file, fsync, rename) with mode 0600. Every change is written before the request succeeds. A damaged file stops the API from starting rather than silently forgetting every passkey. | Same test: a session and a passkey survive two restarts, the persisted counter refuses a replayed assertion, logout survives a restart, a damaged file is refused |
+| **A-5 First admin** | `FF_BOOTSTRAP_ENROLLMENT=user:code` (code of at least 32 characters) lets that user, and only that user, register a passkey once, while they have none. | `pilot_bootstrap_enrollment_for_the_first_admin` |
+| **Pilot configuration** | `FF_AUTH_MODE=pilot` reads `FF_OIDC_ISSUER`, `FF_OIDC_CLIENT_ID`, `FF_OIDC_JWKS_FILE`, `FF_OIDC_SUBJECTS_FILE` (provider subject to console user), `FF_RP_ID`, `FF_ORIGINS` (https only), `FF_AUTH_STATE`, and optionally `FF_METRICS_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT`. A missing or invalid value stops the API at start with a message naming the variable. An identity the subject map does not list is refused. | `AuthConfig::from_env`; pilot test |
+
+160 Rust tests (2 more), 8 TypeScript SDK tests and 1 console unit test pass. fmt, clippy, the
+guardrail lint, the console typecheck and the console build are clean, and the smoke check passes
+with the cookie session through the console's proxy.
+
+Still open before a pilot: A-2 (authorization-code exchange with the real provider), A-4
+(approver hardware wallet) and A-6 (readable EIP-712 prompt for exit sessions). A-2 and A-4
+need dg's or IT's input.

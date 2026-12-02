@@ -266,7 +266,8 @@ async fn control_plane_needs_a_signed_in_session() {
     let pilot = ff_console_api::new_state_with(ff_console_api::auth::AuthConfig {
         mode: ff_console_api::auth::Mode::Pilot,
         ..ff_console_api::auth::AuthConfig::dev()
-    });
+    })
+    .unwrap();
     let (st, _) = call(
         &pilot,
         "GET",
@@ -368,7 +369,18 @@ async fn proposal_flow_and_audit() {
 #[tokio::test]
 async fn credential_passport_and_redacted_snapshot() {
     let s = new_state();
-    let (_, c) = call(&s, "GET", "/api/v1/crucible/credentials", None).await;
+    let (st, _) = call(&s, "GET", "/api/v1/crucible/credentials", None).await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "telemetry reads need a session too"
+    );
+    let (st, _) = call(&s, "GET", "/api/v1/snapshot", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = call(&s, "GET", "/api/v1/stream", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let v = sign_in(&s, "viewer").await;
+    let (_, c) = call_as(&s, Some(&v), "GET", "/api/v1/crucible/credentials", None).await;
     let cred = &c["credentials"][0];
     assert_eq!(cred["status"], "CREDENTIAL ISSUED");
     assert_eq!(cred["threshold"], "3 of 5");
@@ -410,7 +422,7 @@ async fn credential_passport_and_redacted_snapshot() {
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(text.contains("# TYPE ff_verdict_stale_total counter"));
     assert!(text.contains("ff_commit_latency_ns{quantile=\"0.99\"}"));
-    let (_, v) = call(&s, "GET", "/api/v1/snapshot", None).await;
+    let (_, v) = call_as(&s, Some(&v), "GET", "/api/v1/snapshot", None).await;
     assert!(v["firewall"].get("f_max_q16").is_none());
     assert_eq!(v["neighborhood"]["n"], 4);
     assert!(v["settlement"]["windows"].as_array().is_some());
@@ -542,5 +554,351 @@ async fn exit_path_from_latest_accepted_window() {
         std::fs::read_to_string(path).unwrap(),
         pretty,
         "golden exit path drifted (rerun with FF_WRITE_GOLDEN=1 if intended)"
+    );
+}
+
+/// Raw request with arbitrary headers; returns status, response headers and JSON body.
+async fn raw(
+    state: &ff_console_api::Shared,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, String)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let req = req
+        .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+        .unwrap();
+    let res = app(state.clone()).oneshot(req).await.unwrap();
+    let (st, h) = (res.status(), res.headers().clone());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (st, h, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// OIDC step only (pilot-style: the token is minted directly, as the provider would).
+async fn oidc_only(s: &ff_console_api::Shared, sub: &str, aud: &str) -> Value {
+    let (_, start) = call(s, "POST", "/api/v1/auth/oidc/start", None).await;
+    let nonce = start["nonce"].as_str().unwrap();
+    let tok = dev::dev_id_token(sub, aud, nonce, ff_console_api::auth::now_s());
+    let (st, fin) = call(
+        s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok, "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fin}");
+    fin
+}
+
+/// A-1 / A-3: the cookie carries the session for the browser (reads and the event stream),
+/// cookie-only writes need the CSRF header, metrics need the scraper token, and passkeys,
+/// counters and sessions survive a restart. The state file holds no token or code in clear.
+#[tokio::test]
+async fn cookie_session_csrf_metrics_and_persistence() {
+    let dir = std::env::temp_dir().join(format!("ff-auth-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("auth-state.json");
+    let _ = std::fs::remove_file(&path);
+    let cfg = || ff_console_api::auth::AuthConfig {
+        state_path: Some(path.clone()),
+        metrics_token: Some("scrape-token-for-tests-only".into()),
+        ..ff_console_api::auth::AuthConfig::dev()
+    };
+    let s = ff_console_api::new_state_with(cfg()).unwrap();
+
+    // Sign in; the passkey step sets the HttpOnly, SameSite=Strict session cookie.
+    let fin = oidc_only(&s, "operator-a", "ff-console-dev").await;
+    let t = fin["token"].as_str().unwrap();
+    let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+    let key = dev::dev_passkey("operator-a");
+    let (cd, ad, id, spki) = dev::passkey_register(&key, "localhost", ORIGIN, &ch);
+    let (st, h, _) = raw(
+        &s,
+        "POST",
+        "/api/v1/auth/passkey/register",
+        &[("authorization", format!("Bearer {t}"))],
+        Some(json!({
+        "client_data_json": b64::encode(&cd), "authenticator_data": b64::encode(&ad),
+        "credential_id": b64::encode(&id), "public_key": b64::encode(&spki)})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let set = h["set-cookie"].to_str().unwrap().to_string();
+    assert!(
+        set.starts_with(&format!("ff_session={t};"))
+            && set.contains("HttpOnly")
+            && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+    let ck = format!("ff_session={t}");
+
+    let (st, _, _) = raw(
+        &s,
+        "GET",
+        "/api/v1/snapshot",
+        &[("cookie", ck.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cookie works for reads");
+    // The event stream never ends: check the status and headers only.
+    let res = app(s.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/stream")
+                .header("cookie", ck.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "and for the event stream");
+    assert!(res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let prop = json!({"kind": {"type": "family1_profile", "tenant": 1, "profile": "Strict"}, "activate_in_batches": 10});
+    let (st, _, e) = raw(
+        &s,
+        "POST",
+        "/api/v1/proposals",
+        &[("cookie", ck.clone())],
+        Some(prop.clone()),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("missing x-ff-csrf header"))
+    );
+    let (st, _, _) = raw(
+        &s,
+        "POST",
+        "/api/v1/proposals",
+        &[("cookie", ck.clone()), ("x-ff-csrf", "1".into())],
+        Some(prop),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = raw(&s, "GET", "/api/v1/metrics", &[], None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = raw(
+        &s,
+        "GET",
+        "/api/v1/metrics",
+        &[("authorization", "Bearer wrong".into())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = raw(
+        &s,
+        "GET",
+        "/api/v1/metrics",
+        &[("authorization", "Bearer scrape-token-for-tests-only".into())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // An admin-issued enrollment code is stored hashed.
+    let admin = sign_in(&s, "ops-admin").await;
+    let (st, code) = call_as(
+        &s,
+        Some(&admin),
+        "POST",
+        "/api/v1/auth/enrollment",
+        Some(json!({"user": "approver-2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code = code["code"].as_str().unwrap().to_string();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains(t) && !text.contains(&admin) && !text.contains(&code),
+        "no token or code in clear"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Restart: the session still works, the passkey is known, and its counter is enforced.
+    drop(s);
+    let s2 = ff_console_api::new_state_with(cfg()).unwrap();
+    let (st, _) = call_as(&s2, Some(t), "GET", "/api/v1/tenants", None).await;
+    assert_eq!(st, StatusCode::OK, "session survived the restart");
+    let fin = oidc_only(&s2, "operator-a", "ff-console-dev").await;
+    assert_eq!(fin["registered"], true, "passkey survived the restart");
+    let pt = fin["token"].as_str().unwrap();
+    let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+    let (cd, ad, sig) = dev::passkey_assert(&key, "localhost", ORIGIN, &ch, 7);
+    let (st, _) = call_as(
+        &s2,
+        Some(pt),
+        "POST",
+        "/api/v1/auth/passkey/assert",
+        Some(json!({
+        "credential_id": fin["credential_ids"][0], "client_data_json": b64::encode(&cd),
+        "authenticator_data": b64::encode(&ad), "signature": b64::encode(&sig)})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    drop(s2);
+    let s3 = ff_console_api::new_state_with(cfg()).unwrap();
+    let fin = oidc_only(&s3, "operator-a", "ff-console-dev").await;
+    let pt = fin["token"].as_str().unwrap();
+    let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+    let (cd, ad, sig) = dev::passkey_assert(&key, "localhost", ORIGIN, &ch, 7);
+    let (st, e) = call_as(
+        &s3,
+        Some(pt),
+        "POST",
+        "/api/v1/auth/passkey/assert",
+        Some(json!({
+        "credential_id": fin["credential_ids"][0], "client_data_json": b64::encode(&cd),
+        "authenticator_data": b64::encode(&ad), "signature": b64::encode(&sig)})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "persisted counter 7 refuses a replayed 7: {e}"
+    );
+
+    // Logout clears the cookie and the persisted session.
+    let (st, h, _) = raw(
+        &s3,
+        "POST",
+        "/api/v1/auth/logout",
+        &[("authorization", format!("Bearer {t}"))],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    drop(s3);
+    let s4 = ff_console_api::new_state_with(cfg()).unwrap();
+    let (st, _) = call_as(&s4, Some(t), "GET", "/api/v1/tenants", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // A damaged state file stops the API from starting instead of forgetting every passkey.
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(ff_console_api::new_state_with(cfg()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A-5: in pilot mode the first admin registers with the bootstrap code from configuration;
+/// nobody registers without a code, and a code works once.
+#[tokio::test]
+async fn pilot_bootstrap_enrollment_for_the_first_admin() {
+    let code = "bootstrap-code-for-tests-only-0123456789".to_string();
+    let cfg = ff_console_api::auth::AuthConfig {
+        mode: ff_console_api::auth::Mode::Pilot,
+        rp: ff_auth::webauthn::RpConfig {
+            rp_id: "console.ff.internal".into(),
+            origins: vec!["https://console.ff.internal".into()],
+        },
+        subjects: [("idp|0001", "ops-admin"), ("idp|0002", "approver-1")]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+        secure_cookie: true,
+        bootstrap: Some(("ops-admin".into(), code.clone())),
+        ..ff_console_api::auth::AuthConfig::dev()
+    };
+    let s = ff_console_api::new_state_with(cfg).unwrap();
+    let origin = "https://console.ff.internal";
+    let register = |fin: Value, user: &'static str, code: Option<String>| {
+        let s = s.clone();
+        async move {
+            let t = fin["token"].as_str().unwrap().to_string();
+            let ch = b64::decode(fin["challenge"].as_str().unwrap()).unwrap();
+            let (cd, ad, id, spki) =
+                dev::passkey_register(&dev::dev_passkey(user), "console.ff.internal", origin, &ch);
+            raw(
+                &s,
+                "POST",
+                "/api/v1/auth/passkey/register",
+                &[("authorization", format!("Bearer {t}"))],
+                Some(json!({
+                "client_data_json": b64::encode(&cd), "authenticator_data": b64::encode(&ad),
+                "credential_id": b64::encode(&id), "public_key": b64::encode(&spki),
+                "enrollment_code": code})),
+            )
+            .await
+        }
+    };
+    // An identity the subject map does not know is refused.
+    let (_, start) = call(&s, "POST", "/api/v1/auth/oidc/start", None).await;
+    let nonce = start["nonce"].as_str().unwrap();
+    let tok = dev::dev_id_token(
+        "idp|9999",
+        "ff-console-dev",
+        nonce,
+        ff_console_api::auth::now_s(),
+    );
+    let (st, _) = call(
+        &s,
+        "POST",
+        "/api/v1/auth/oidc/finish",
+        Some(json!({"id_token": tok, "nonce": nonce})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = register(
+        oidc_only(&s, "idp|0001", "ff-console-dev").await,
+        "ops-admin",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "pilot: no registration without a code"
+    );
+    let (st, _, _) = register(
+        oidc_only(&s, "idp|0002", "ff-console-dev").await,
+        "approver-1",
+        Some(code.clone()),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "the bootstrap code is for the admin only"
+    );
+    let (st, h, r) = register(
+        oidc_only(&s, "idp|0001", "ff-console-dev").await,
+        "ops-admin",
+        Some(code.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert!(h["set-cookie"].to_str().unwrap().contains("; Secure"));
+    let (st, _, _) = register(
+        oidc_only(&s, "idp|0001", "ff-console-dev").await,
+        "ops-admin",
+        Some(code),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "the code works once");
+    let (st, _, _) = raw(&s, "GET", "/api/v1/metrics", &[], None).await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "pilot without a scraper token serves no metrics"
     );
 }
