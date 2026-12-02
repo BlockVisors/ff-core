@@ -24,7 +24,7 @@ export function StatusStrip() {
         <span className="text-ink-3">QUARANTINE RATE:</span> {ppmPct(s.firewall.quarantine_fraction_ppm, 2)}
       </div>
       <div className={`${item} border-l border-line`}>
-        <span className="text-ink-3">STALE READS:</span> {"—"}
+        <span className="text-ink-3">STALE READS:</span> {s.firewall.stale_read_ppm == null ? "—" : ppmPct(s.firewall.stale_read_ppm, 3)}
       </div>
       <div className={`${item} border-l border-line`} style={{ color: breakerOpen ? "var(--state-breaker-open)" : undefined }}>
         <span className="text-ink-3">BREAKER:</span> <strong>{s.firewall.breaker}</strong>

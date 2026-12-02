@@ -19,6 +19,9 @@
 //! cryptographer's A9 choices. Latencies here are simulated network time, not hardware
 //! measurements; the wall-clock figures in the report are for this harness on this VM only.
 
+pub mod clients;
+
+use clients::Clients;
 use ed25519_dalek::SigningKey as EdKey;
 use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
@@ -33,7 +36,8 @@ use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
 use ff_settle::pi::{sign_window, verify_cert, PublicInputs};
 use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
-use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
+use ff_telemetry::export::Snapshot;
+use ff_wire::{Request, SignedRequest};
 use k256::ecdsa::SigningKey;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -238,6 +242,49 @@ impl Violations {
 
 /// Default batches kept behind the stable checkpoint (8 checkpoint intervals).
 pub const RETAIN_BATCHES: u64 = 200;
+/// Window rows kept for the console and the report's recent view.
+const WINDOWS_KEPT: usize = 1_024;
+/// Follower state roots kept behind the newest batch (cross-replica root check margin).
+const FOLLOWER_ROOTS_KEPT: u64 = 8_192;
+
+/// Follower state roots by batch_seq, pruned from the front.
+#[derive(Default)]
+struct RootLog {
+    /// batch_seq of the last pruned root: `roots[i]` is the root after batch `base + i + 1`.
+    base: u64,
+    roots: VecDeque<[u8; 32]>,
+}
+
+impl RootLog {
+    fn push(&mut self, r: [u8; 32]) {
+        self.roots.push_back(r);
+    }
+    fn last_seq(&self) -> u64 {
+        self.base + self.roots.len() as u64
+    }
+    fn get(&self, seq: u64) -> Option<[u8; 32]> {
+        let i = seq.checked_sub(self.base + 1)?;
+        self.roots.get(usize::try_from(i).ok()?).copied()
+    }
+    fn prune_through(&mut self, seq: u64) {
+        while self.base < seq && !self.roots.is_empty() {
+            self.roots.pop_front();
+            self.base += 1;
+        }
+    }
+}
+
+/// Hot-path counters the soak owns (the verdict table keeps its own, see
+/// `ff_ingress::verdict::VerdictStats`).
+#[derive(Default)]
+pub struct HotPath {
+    /// Committed requests, and those the sequencer skipped at τ_v.
+    pub seq_requests: ff_telemetry::Counter,
+    pub seq_skipped: ff_telemetry::Counter,
+    /// Batch time to local commit on the publisher. Simulated network, not hardware.
+    pub commit_latency_ns: ff_telemetry::Histogram,
+}
+
 /// Exit trees kept for serving paths (the newest accepted one is always kept).
 const EXIT_WINDOWS_KEPT: usize = 8;
 /// Publisher-side receipts kept for the console's recent view.
@@ -249,9 +296,8 @@ pub struct Soak {
     rng: Lcg,
     trader_keys: Vec<EdKey>,
     nonces: Vec<u64>,
-    /// Per-trader client order references: New orders take a fresh one; Cancel/Replace target
-    /// one of the trader's recent orders.
-    next_ref: Vec<u64>,
+    /// Client workload: makers and takers that track their own resting orders (P5-4).
+    pub clients: Clients,
     held_until: Vec<u64>,
     /// Client-side nonce resync: after a committed Rejected(Nonce) the client stops sending,
     /// waits until every request it has in flight is committed, then reloads its next nonce from
@@ -268,7 +314,7 @@ pub struct Soak {
     pub firewall: FirewallCounters,
     pub recent_quarantine: VecDeque<QuarantineEvent>,
     follower: Engine,
-    follower_roots: Vec<[u8; 32]>,
+    follower_roots: RootLog,
     genesis_root: [u8; 32],
     genesis_totals: Vec<u128>,
     followed: u64,
@@ -276,10 +322,15 @@ pub struct Soak {
     checked_log: Vec<u64>,
     checked_roots: Vec<u64>,
     wc: WindowController,
-    pub windows: Vec<WindowRow>,
+    /// The newest `WINDOWS_KEPT` windows; totals below count every window.
+    pub windows: VecDeque<WindowRow>,
+    pub windows_total: u64,
+    pub windows_accepted: u64,
+    windows_by_reason: [u64; 3],
     /// DA mode 1: exit trees of recent windows, paths served once accepted.
     pub exits: ExitArchive,
-    pending_accept: VecDeque<(u64, usize)>,
+    /// (L1 acceptance time, window id)
+    pending_accept: VecDeque<(u64, u64)>,
     accepted_upto: u64,
     /// Publisher (replica 0) receipts handed to the gateway: how many were taken, those still
     /// awaiting global finality, and a bounded recent tail for the console.
@@ -297,7 +348,8 @@ pub struct Soak {
     /// Batches a replica pruned or skipped (checkpoint install) before the cross-replica header
     /// check reached them. Coverage gap, not a safety violation: state roots are still compared.
     pub unchecked_batches: u64,
-    latencies_ns: Vec<u64>,
+    /// Hot-path counters for the exporter (Arch §6.14).
+    pub hot: HotPath,
     pub elapsed_ms: u64,
     started: std::time::Instant,
     pub rss_samples: Vec<(u64, u64)>,
@@ -340,7 +392,7 @@ impl Soak {
             rng: Lcg(cfg.seed ^ 0x9e37_79b9),
             trader_keys: (0..=TRADERS).map(trader_key).collect(),
             nonces: vec![0; TRADERS as usize + 1],
-            next_ref: vec![1; TRADERS as usize + 1],
+            clients: Clients::new(TRADERS),
             held_until: vec![0; TRADERS as usize + 1],
             resync: vec![false; TRADERS as usize + 1],
             in_flight: vec![0; TRADERS as usize + 1],
@@ -353,14 +405,17 @@ impl Soak {
             firewall: FirewallCounters::default(),
             recent_quarantine: VecDeque::new(),
             follower,
-            follower_roots: Vec::new(),
+            follower_roots: RootLog::default(),
             genesis_root,
             genesis_totals,
             followed: 0,
             checked_log: vec![0; 4],
             checked_roots: vec![0; 4],
             wc,
-            windows: Vec::new(),
+            windows: VecDeque::new(),
+            windows_total: 0,
+            windows_accepted: 0,
+            windows_by_reason: [0; 3],
             exits: ExitArchive::new(EXIT_WINDOWS_KEPT),
             pending_accept: VecDeque::new(),
             accepted_upto: 0,
@@ -376,7 +431,7 @@ impl Soak {
             submitted: 0,
             committed_requests: 0,
             unchecked_batches: 0,
-            latencies_ns: Vec::new(),
+            hot: HotPath::default(),
             elapsed_ms: 0,
             started: std::time::Instant::now(),
             rss_samples: Vec::new(),
@@ -412,41 +467,20 @@ impl Soak {
     }
 
     fn gen_request(&mut self, t: u32) -> SignedRequest {
-        let r = &mut self.rng;
-        let side = if r.next() % 2 == 0 {
-            Side::Buy
-        } else {
-            Side::Sell
-        };
-        let kind = match r.next() % 10 {
-            0..=2 => Kind::Cancel,
-            3 => Kind::Replace,
-            _ => Kind::New,
-        };
-        let ty = match r.next() % 6 {
-            0 => OrderType::Ioc,
-            1 => OrderType::PostOnly,
-            _ => OrderType::Limit,
-        };
-        let px = 1_100 + r.next() % 30 - 15 + if side == Side::Sell { 2 } else { 0 };
+        let rng = &mut self.rng;
+        let it = self.clients.next(t, || rng.next());
         let req = Request {
             trader_handle: t,
             nonce: self.nonces[t as usize],
             market_id: 0,
-            side,
-            order_type: ty,
-            kind,
-            price_ticks: px,
-            qty: 1 + r.next() % 40,
-            client_ref: if kind == Kind::New {
-                self.next_ref[t as usize]
-            } else {
-                self.next_ref[t as usize].saturating_sub(1 + r.next() % 4)
-            },
+            side: it.side,
+            order_type: it.order_type,
+            kind: it.kind,
+            price_ticks: it.price,
+            qty: it.qty,
+            client_ref: it.client_ref,
         };
-        if kind == Kind::New {
-            self.next_ref[t as usize] += 1;
-        }
+        let r = &mut self.rng;
         let mut s = SignedRequest::sign(req, &self.trader_keys[t as usize]);
         if r.next() % 200 == 0 {
             s.signature[5] ^= 1; // invalid signature: sequenced as Invalid, nonce unchanged
@@ -586,8 +620,9 @@ impl Soak {
             if r.batch_seq != last_seq {
                 last_seq = r.batch_seq;
                 if let Some((h, _, _)) = r0.batch(r.batch_seq) {
-                    self.latencies_ns
-                        .push(r.local_commit_time_ns.saturating_sub(h.batch_time_ns));
+                    self.hot
+                        .commit_latency_ns
+                        .record(r.local_commit_time_ns.saturating_sub(h.batch_time_ns));
                 }
             }
             self.awaiting_global.push_back(r.clone());
@@ -608,6 +643,10 @@ impl Soak {
             if h.batch_seq != self.followed + 1 {
                 self.violations.batch_seq_gap += 1;
             }
+            self.hot.seq_requests.add(body.requests.len() as u64);
+            self.hot
+                .seq_skipped
+                .add(body.skipped.iter().filter(|&&k| k).count() as u64);
             for (r, &skip) in body.requests.iter().zip(&body.skipped) {
                 let v = if skip {
                     Verdict::Skipped
@@ -617,6 +656,7 @@ impl Soak {
                     Verdict::Invalid
                 };
                 let o = self.follower.apply(&r.req, v);
+                self.clients.observe(&r.req, &o);
                 let key = match o.status {
                     Status::Rejected(why) => format!("{v:?}/Rejected({why:?})"),
                     _ => format!("{v:?}/ok"),
@@ -636,6 +676,7 @@ impl Soak {
             let p = self.follower.journal.producer_idx();
             self.follower.journal.commit_to(p);
             self.follower_roots.push(self.follower.state_root());
+            debug_assert_eq!(self.follower_roots.last_seq(), h.batch_seq);
             self.committed_requests += body.requests.len() as u64;
             let (seq, count, bt) = (h.batch_seq, h.request_count as u64, h.batch_time_ns);
             self.followed = seq;
@@ -661,12 +702,20 @@ impl Soak {
         if c.closed_ns.saturating_sub(c.opened_ns) > self.cfg.window.t_max_ns + MS {
             self.violations.window_over_t_max += 1;
         }
+        let genesis = self.genesis_root;
+        let roots = &self.follower_roots;
         let root_at = |s: u64| {
             if s == 0 {
-                self.genesis_root
+                Some(genesis)
             } else {
-                self.follower_roots[s as usize - 1]
+                roots.get(s)
             }
+        };
+        let (Some(sigma_prev), Some(sigma_next)) =
+            (root_at(c.first_batch_seq - 1), root_at(c.last_batch_seq))
+        else {
+            self.violations.batch_seq_gap += 1;
+            return;
         };
         let Some((last_header, _, _)) = Self::batch_any(&self.sim, c.last_batch_seq) else {
             self.violations.batch_seq_gap += 1;
@@ -703,8 +752,8 @@ impl Soak {
             window_id: c.window_id,
             first_batch_seq: c.first_batch_seq,
             last_batch_seq: c.last_batch_seq,
-            sigma_prev: root_at(c.first_batch_seq - 1),
-            sigma_next: root_at(c.last_batch_seq),
+            sigma_prev,
+            sigma_next,
             batch_chain_commitment: last_header.batch_chain_commitment,
             deposit_chain_head: [0; 32],
             withdrawal_chain_head: [0; 32],
@@ -728,7 +777,22 @@ impl Soak {
         };
         self.exits
             .closed(c.window_id, c.last_batch_seq, pi.hash(), tree);
-        self.windows.push(WindowRow {
+        // Roots older than this window are no longer needed for public inputs; keep a margin
+        // for the cross-replica root check of lagging replicas.
+        self.follower_roots.prune_through(
+            c.last_batch_seq.min(
+                self.follower_roots
+                    .last_seq()
+                    .saturating_sub(FOLLOWER_ROOTS_KEPT),
+            ),
+        );
+        self.windows_total += 1;
+        self.windows_by_reason[match c.reason {
+            CloseReason::Count => 0,
+            CloseReason::Time => 1,
+            CloseReason::ForcedAge => 2,
+        }] += 1;
+        self.windows.push_back(WindowRow {
             window_id: c.window_id,
             reason: format!("{:?}", c.reason),
             transitions: c.transitions,
@@ -742,14 +806,20 @@ impl Soak {
             accepted_ns: None,
             l1_tx: None,
         });
+        while self.windows.len() > WINDOWS_KEPT {
+            self.windows.pop_front();
+        }
         self.pending_accept
-            .push_back((now + self.cfg.l1_delay_ms * MS, self.windows.len() - 1));
+            .push_back((now + self.cfg.l1_delay_ms * MS, c.window_id));
     }
 
     fn accept_windows(&mut self, now: u64) {
         while self.pending_accept.front().is_some_and(|(t, _)| *t <= now) {
-            let (_, i) = self.pending_accept.pop_front().expect("front");
-            let w = &mut self.windows[i];
+            let (_, id) = self.pending_accept.pop_front().expect("front");
+            let Some(w) = self.windows.iter_mut().rev().find(|w| w.window_id == id) else {
+                continue;
+            };
+            self.windows_accepted += 1;
             let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
             w.accepted_ns = Some(now);
             w.l1_tx = Some(hex(&tx));
@@ -820,13 +890,15 @@ impl Soak {
             let mut last = self.checked_roots[r];
             while i < roots.len() {
                 let (seq, root) = roots[i];
-                if seq as usize > self.follower_roots.len() {
+                if seq > self.follower_roots.last_seq() {
                     break;
                 }
-                let want = if seq == 0 {
-                    self.genesis_root
-                } else {
-                    self.follower_roots[seq as usize - 1]
+                let Some(want) = self.follower_roots.get(seq) else {
+                    // The follower already dropped this root (a replica caught up very late).
+                    self.unchecked_batches += 1;
+                    last = seq;
+                    i += 1;
+                    continue;
                 };
                 if root != want {
                     if r == 0 {
@@ -855,6 +927,10 @@ impl Soak {
         self.faults(ms);
         if ms % 50 == 0 {
             self.refresh_verdicts(now);
+        }
+        if ms % 5 == 0 {
+            let coin = self.rng.next();
+            self.clients.drift(coin);
         }
         if ms < self.cfg.load_ms {
             self.ingress_ms(now);
@@ -894,13 +970,8 @@ impl Soak {
     }
 
     fn commit_latencies(&self) -> (u64, u64, u64) {
-        let mut l = self.latencies_ns.clone();
-        l.sort_unstable();
-        if l.is_empty() {
-            return (0, 0, 0);
-        }
-        let p = |q: usize| l[(l.len() * q).div_ceil(100).max(1) - 1];
-        (p(50), p(99), *l.last().expect("non-empty"))
+        let h = self.hot.commit_latency_ns.summary();
+        (h.p50, h.p99, h.max)
     }
 
     pub fn report(&mut self) -> Report {
@@ -908,16 +979,7 @@ impl Soak {
         self.take_receipts();
         let global = self.receipts_global;
         let local = self.receipts_taken - global;
-        let mut reasons = [0u64; 4];
-        for w in &self.windows {
-            let i = match w.reason.as_str() {
-                "Count" => 0,
-                "Time" => 1,
-                "ForcedAge" => 2,
-                _ => 3,
-            };
-            reasons[i] += 1;
-        }
+        let reasons = self.windows_by_reason;
         Report {
             config: self.cfg.clone(),
             wall_seconds_x1000: self.started.elapsed().as_millis() as u64,
@@ -939,17 +1001,13 @@ impl Soak {
             firewall: self.firewall,
             nonce_rejects: self.nonce_rejects,
             outcomes: self.outcomes.clone(),
-            windows: self.windows.len() as u64,
+            windows: self.windows_total,
             windows_by_reason: WindowReasons {
                 count: reasons[0],
                 time: reasons[1],
                 forced_age: reasons[2],
             },
-            windows_accepted: self
-                .windows
-                .iter()
-                .filter(|w| w.accepted_ns.is_some())
-                .count() as u64,
+            windows_accepted: self.windows_accepted,
             receipts_locally_final: local,
             receipts_globally_final: global,
             checkpoint_transfers: self.sim.checkpoint_transfers,
@@ -987,6 +1045,134 @@ impl Soak {
         self.exits.path(account, token, domain, window_id)
     }
 
+    /// Exporter view of the hot-path counters (Arch §6.14), in the `ff_` namespace. Carries no
+    /// `[TS]` value: thresholds, breaker ceilings and margins are never exported.
+    pub fn telemetry(&self) -> Snapshot {
+        let mut t = Snapshot::default();
+        let v = self.table.stats();
+        t.counter(
+            "ff_verdict_reads_total",
+            "Verdict table lookups on the admit path.",
+            &v.reads,
+        );
+        t.counter(
+            "ff_verdict_fresh_total",
+            "Lookups that returned a fresh verdict.",
+            &v.fresh,
+        );
+        t.counter(
+            "ff_verdict_stale_total",
+            "Lookups that found the key past its capture-anchored expiry (fail closed).",
+            &v.stale,
+        );
+        t.counter(
+            "ff_verdict_torn_total",
+            "Lookups that gave up on a line under write after bounded retries (fail closed).",
+            &v.torn,
+        );
+        t.counter(
+            "ff_verdict_missing_total",
+            "Lookups with no entry for the key.",
+            &v.missing,
+        );
+        t.counter(
+            "ff_verdict_writes_total",
+            "Verdicts written by the sidecar writer.",
+            &v.writes,
+        );
+        t.counter(
+            "ff_verdict_write_rejected_total",
+            "Verdict writes refused (expired on arrival or table full).",
+            &v.write_rejected,
+        );
+        t.counter(
+            "ff_seq_requests_total",
+            "Committed requests.",
+            &self.hot.seq_requests,
+        );
+        t.counter(
+            "ff_seq_skipped_total",
+            "Committed requests the sequencer skipped at the verify deadline.",
+            &self.hot.seq_skipped,
+        );
+        t.histogram(
+            "ff_commit_latency_ns",
+            "Batch time to local commit on the publisher (simulated network).",
+            &self.hot.commit_latency_ns,
+        );
+        let fw = &self.firewall;
+        t.gauge(
+            "ff_ingress_inspected_total",
+            "Requests through ingress admission.",
+            fw.inspected,
+        );
+        t.gauge("ff_ingress_forward_total", "Admitted directly.", fw.forward);
+        t.gauge(
+            "ff_ingress_fallback_total",
+            "Admitted on the fallback path (no fresh verdict).",
+            fw.fallback,
+        );
+        t.gauge("ff_ingress_delay_total", "Delayed.", fw.delay);
+        t.gauge("ff_ingress_quarantine_total", "Quarantined.", fw.quarantine);
+        t.gauge(
+            "ff_breaker_trips_total",
+            "Supervisory breaker trips.",
+            fw.breaker_trips,
+        );
+        let r0 = &self.sim.replicas[0];
+        t.gauge(
+            "ff_committed_batch",
+            "Publisher's committed batch sequence.",
+            r0.committed_seq(),
+        );
+        t.gauge(
+            "ff_mempool_requests",
+            "Requests waiting in the publisher's mempool.",
+            r0.mempool_len() as u64,
+        );
+        t.gauge(
+            "ff_retained_batches",
+            "Batches the publisher keeps behind its stable checkpoint.",
+            r0.retained()[0] as u64,
+        );
+        t.gauge(
+            "ff_unspent_requests",
+            "Committed requests rejected ahead of their account's nonce, still tracked for replay.",
+            r0.retained()[6] as u64,
+        );
+        t.gauge(
+            "ff_state_transfers_total",
+            "Batches replicas applied through sync.",
+            self.sim.replicas.iter().map(|r| r.state_transfers).sum(),
+        );
+        t.gauge(
+            "ff_checkpoint_transfers_total",
+            "Checkpoints shipped to lagging replicas.",
+            self.sim.checkpoint_transfers,
+        );
+        t.gauge(
+            "ff_windows_total",
+            "Proof windows closed.",
+            self.windows_total,
+        );
+        t.gauge(
+            "ff_windows_accepted_total",
+            "Proof windows accepted on the modeled L1.",
+            self.windows_accepted,
+        );
+        t.gauge(
+            "ff_nonce_rejects_total",
+            "Committed requests rejected for a stale nonce.",
+            self.nonce_rejects,
+        );
+        t.gauge(
+            "ff_invariant_violations",
+            "Sum of the soak's invariant counters (must stay 0).",
+            self.violations.total(),
+        );
+        t
+    }
+
     /// Console telemetry view. Never carries `[TS]` values: breaker ceiling, thresholds and
     /// margins stay out; the control API also runs `ff_control::redact` over it.
     pub fn snapshot(&self) -> Value {
@@ -1000,6 +1186,9 @@ impl Soak {
         let qppm = (fw.quarantine * 1_000_000)
             .checked_div(fw.inspected)
             .unwrap_or(0);
+        let vs = self.table.stats();
+        let ppm = |n: u64, d: u64| (n * 1_000_000).checked_div(d);
+        let lat = self.hot.commit_latency_ns.summary();
         let (mut local, mut global) = (0u64, 0u64);
         for r in self.recent_receipts.iter() {
             match r.finality {
@@ -1059,6 +1248,10 @@ impl Soak {
                 "messages_dropped": self.sim.dropped,
                 "nonce_rejects": self.nonce_rejects,
                 "commit_latency_label": "simulated network (20–100 µs one-way), not a hardware measurement",
+                "commit_latency_us": if lat.count == 0 { Value::Null } else {
+                    json!({"p50": lat.p50 / 1_000, "p99": lat.p99 / 1_000, "max": lat.max / 1_000})
+                },
+                "tau_v_skip_ppm": ppm(self.hot.seq_skipped.get(), self.hot.seq_requests.get()),
             },
             "firewall": {
                 "inspected": fw.inspected,
@@ -1070,6 +1263,9 @@ impl Soak {
                 "breaker": if self.sup.breaker_open.load(Ordering::Acquire) { "OPEN" } else { "CLOSED" },
                 "breaker_trips": fw.breaker_trips,
                 "model_version": 3,
+                "verdict_reads": vs.reads.get(),
+                "stale_read_ppm": ppm(vs.stale.get(), vs.reads.get()),
+                "torn_read_ppm": ppm(vs.torn.get(), vs.reads.get()),
                 "classifier_rtt": null,
                 "ece": null,
                 "recent_quarantine": self.recent_quarantine.iter().rev().take(15).collect::<Vec<_>>(),

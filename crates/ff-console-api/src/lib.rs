@@ -6,6 +6,7 @@
 //!   approvals and the verified audit chain;
 //! * DA mode 1 exit paths: one account's Merkle path from the latest GLOBALLY_FINAL window,
 //!   for the client to cache and use in Exit Mode (`/api/v1/exit/*`);
+//! * hot-path counters for a scraper (`/api/v1/metrics`, Prometheus text format);
 //! * Crucible credential passports from the credential the Rust attestor network signed
 //!   (`contracts/test/golden/issuance.json`).
 //!
@@ -49,6 +50,8 @@ pub struct AppState {
     pub control: Mutex<Control>,
     /// Committed batches before the current soak run (the dev soak restarts periodically).
     pub batch_offset: Mutex<u64>,
+    /// Hot-path counters in Prometheus text format (Arch §6.14).
+    pub metrics: RwLock<String>,
     /// Exit trees of recently accepted windows (DA mode 1).
     pub exits: RwLock<ExitArchive>,
 }
@@ -147,6 +150,7 @@ pub fn new_state() -> Shared {
         snapshot: RwLock::new(json!({"status": "starting"})),
         control: Mutex::new(dev_control()),
         batch_offset: Mutex::new(8),
+        metrics: RwLock::new(String::new()),
         exits: RwLock::new(ExitArchive::new(4)),
     })
 }
@@ -169,6 +173,7 @@ pub fn spawn_soak(state: Shared, restart_after_ms: u64) {
                 s.step();
                 if s.elapsed_ms % 100 == 0 {
                     publish_exit(&state, &s, &mut published_exit);
+                    *state.metrics.write().expect("lock") = s.telemetry().prometheus();
                     let snap = s.snapshot();
                     let committed = snap["neighborhood"]["committed_batch"]
                         .as_u64()
@@ -229,6 +234,13 @@ impl From<ControlError> for ApiError {
         };
         ApiError(code, format!("{e:?}"))
     }
+}
+
+async fn metrics(State(s): State<Shared>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        s.metrics.read().expect("lock").clone(),
+    )
 }
 
 async fn health() -> Json<Value> {
@@ -569,6 +581,7 @@ pub fn app(state: Shared) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/snapshot", get(snapshot))
+        .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/tenants", get(tenants))
         .route("/api/v1/proposals", get(proposals).post(propose))

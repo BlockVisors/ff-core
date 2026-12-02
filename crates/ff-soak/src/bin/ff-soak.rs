@@ -21,7 +21,7 @@ fn main() {
                 "virtual {}s: committed {} requests, {} windows, rss {} MiB, violations {}",
                 s.elapsed_ms / 1_000,
                 s.committed_requests,
-                s.windows.len(),
+                s.windows_total,
                 ff_soak::rss_bytes().unwrap_or(0) >> 20,
                 s.violations.total()
             );

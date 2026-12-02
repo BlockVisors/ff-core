@@ -974,6 +974,14 @@ impl Replica {
             }
         }
         if let Some(c) = &self.stable_checkpoint {
+            // A replica that missed the checkpoint votes (partitioned, or messages lost) would
+            // never see this checkpoint become stable, and so never prune. Re-send the 2f+1
+            // votes; it stabilises the checkpoint once it has committed that far.
+            if have_seq < c.batch_seq + self.cfg.checkpoint_every {
+                for v in &c.votes {
+                    out.push((To::One(from), Msg::Checkpoint(v.clone())));
+                }
+            }
             // Far behind, or behind what we still hold: ship the checkpoint (state transfer).
             if have_seq + self.cfg.checkpoint_every < c.batch_seq || have_seq < self.log_base {
                 self.pending_ckpt_for.push((from, c.batch_seq));

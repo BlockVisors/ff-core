@@ -51,6 +51,10 @@ export interface Snapshot {
     state_transfers: number;
     messages_dropped: number;
     commit_latency_label: string;
+    /** Bucketed (upper edge, at most 12.5% high); simulated network in dev. */
+    commit_latency_us?: { p50: number; p99: number; max: number } | null;
+    /** Committed requests the sequencer skipped at τ_v, parts per million. */
+    tau_v_skip_ppm?: number | null;
   };
   firewall: {
     inspected: number;
@@ -62,6 +66,9 @@ export interface Snapshot {
     breaker: "OPEN" | "CLOSED";
     breaker_trips: number;
     model_version: number;
+    verdict_reads?: number;
+    stale_read_ppm?: number | null;
+    torn_read_ppm?: number | null;
     classifier_rtt: number | null;
     ece: number | null;
     recent_quarantine: QuarantineEvent[];
