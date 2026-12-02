@@ -33,6 +33,8 @@ contract SettlementVerifier is ISettlementVerifier {
     error DepositConsumed(uint64 id);
     error DepositAlreadyReclaimed(uint64 id);
     error DepositNotFound();
+    error NothingToSweep();
+    error SweepFailed();
 
     uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -75,9 +77,10 @@ contract SettlementVerifier is ISettlementVerifier {
     uint256 public forcedFront;
     mapping(address => uint32) public pendingOf;
     mapping(address => uint256) public refundable;
-    /// @notice Bonds retained for entries a window marked INVALID. Held by this contract; where
-    ///         they go is not decided in this version (see docs/order-uniqueness-report.md).
+    /// @notice Bonds retained for entries a window marked INVALID, not yet swept.
     uint256 public forfeitedBonds;
+    /// @notice Protocol fee reserve: the only recipient of forfeited bonds (dg, 2026-12-02).
+    address public immutable feeReserve;
 
     constructor(
         NeighborhoodRegistry registry_,
@@ -88,7 +91,8 @@ contract SettlementVerifier is ISettlementVerifier {
         uint64 tForce_,
         uint64 tInc_,
         uint64 aMax_,
-        uint256 forcedBond_
+        uint256 forcedBond_,
+        address feeReserve_
     ) {
         registry = registry_;
         bridge = bridge_;
@@ -99,6 +103,7 @@ contract SettlementVerifier is ISettlementVerifier {
         tInc = tInc_;
         aMax = aMax_;
         forcedBond = forcedBond_;
+        feeReserve = feeReserve_;
         lastProofAt = uint64(block.timestamp);
     }
 
@@ -311,6 +316,17 @@ contract SettlementVerifier is ISettlementVerifier {
         refundable[msg.sender] = 0;
         (bool ok,) = msg.sender.call{value: amt}("");
         if (!ok) revert RefundFailed();
+    }
+
+    /// @notice Send forfeited bonds to the protocol fee reserve. Anyone may call; the recipient is
+    ///         fixed at deployment. Refundable bonds are never touched.
+    function sweepForfeited() external {
+        uint256 amt = forfeitedBonds;
+        if (amt == 0) revert NothingToSweep();
+        forfeitedBonds = 0;
+        emit ForfeitedBondsSwept(feeReserve, amt);
+        (bool ok,) = feeReserve.call{value: amt}("");
+        if (!ok) revert SweepFailed();
     }
 
     // ------------------------------------------------------------------ Exit Mode

@@ -5,9 +5,13 @@
 //!
 //! The cache keeps each receipt until batch time passes the request's signed expiry. After that
 //! an identical retry is refused as expired anyway, so the cache is bounded by
-//! `MAX_TTL_NS` times the commit rate.
+//! `MAX_TTL_NS` times the commit rate. Entries are compact (G-1): only the per-request fields are
+//! stored, and the batch's QC hash and commit time and the window's L1 transaction are kept once
+//! per batch and per window. A hit rebuilds the receipt exactly as released, at its current
+//! finality.
 
 use crate::receipt::{Finality, FinalityReceipt, Global};
+use ff_book::{FillInfo, Status};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,10 +24,34 @@ pub enum Reply {
     Expired,
 }
 
+/// Per-request part of a cached receipt. Fields shared by a whole batch (QC hash, commit time)
+/// or a whole proof window (L1 transaction) live once in side tables, so a hit rebuilds exactly
+/// the receipt the publisher released, at its current finality.
+struct Entry {
+    expires_at_ns: u64,
+    batch_seq: u64,
+    client_ref: u64,
+    account: u32,
+    market_id: u32,
+    kind: ff_wire::Kind,
+    status: Status,
+    fills: Box<[FillInfo]>,
+}
+
+struct BatchInfo {
+    qc_hash: [u8; 32],
+    commit_time_ns: u64,
+    /// Latest expiry of any cached request in the batch: the row goes once batch time passes it.
+    last_expiry_ns: u64,
+}
+
 #[derive(Default)]
 pub struct Gateway {
-    by_digest: BTreeMap<[u8; 32], (u64, FinalityReceipt)>,
+    by_digest: BTreeMap<[u8; 32], Entry>,
     by_expiry: BTreeSet<(u64, [u8; 32])>,
+    batches: BTreeMap<u64, BatchInfo>,
+    /// Accepted proof windows by last batch sequence (windows cover contiguous ranges).
+    windows: BTreeMap<u64, Global>,
     batch_time: u64,
     pub duplicates_answered: u64,
 }
@@ -36,10 +64,29 @@ impl Gateway {
             return;
         }
         let d = r.receipt_id; // receipt_id is the request digest
-        if let Some((old, _)) = self.by_digest.insert(d, (expires_at_ns, r.clone())) {
-            self.by_expiry.remove(&(old, d));
+        let e = Entry {
+            expires_at_ns,
+            batch_seq: r.batch_seq,
+            client_ref: r.client_ref,
+            account: r.account,
+            market_id: r.market_id,
+            kind: r.kind,
+            status: r.status,
+            fills: r.fills.clone().into_boxed_slice(),
+        };
+        if let Some(old) = self.by_digest.insert(d, e) {
+            self.by_expiry.remove(&(old.expires_at_ns, d));
         }
         self.by_expiry.insert((expires_at_ns, d));
+        let b = self.batches.entry(r.batch_seq).or_insert(BatchInfo {
+            qc_hash: r.qc_hash,
+            commit_time_ns: r.local_commit_time_ns,
+            last_expiry_ns: 0,
+        });
+        b.last_expiry_ns = b.last_expiry_ns.max(expires_at_ns);
+        if let Some(g) = r.global {
+            self.windows.entry(r.batch_seq).or_insert(g);
+        }
     }
 
     /// Batch time advanced: forget receipts whose requests can no longer be retried.
@@ -52,21 +99,64 @@ impl Gateway {
             self.by_expiry.pop_first();
             self.by_digest.remove(&d);
         }
-    }
-
-    /// Receipts at or below `batch_seq` became GLOBALLY_FINAL.
-    pub fn upgrade_through(&mut self, batch_seq: u64, g: Global) {
-        for (_, r) in self.by_digest.values_mut() {
-            if r.batch_seq <= batch_seq && r.finality == Finality::LocallyFinal {
-                r.upgrade(g);
-            }
+        while self
+            .batches
+            .first_key_value()
+            .is_some_and(|(_, b)| b.last_expiry_ns < self.batch_time)
+        {
+            self.batches.pop_first();
+        }
+        let oldest = self.batches.first_key_value().map_or(u64::MAX, |(k, _)| *k);
+        while self
+            .windows
+            .first_key_value()
+            .is_some_and(|(k, _)| *k < oldest)
+        {
+            self.windows.pop_first();
         }
     }
 
+    /// Receipts at or below `batch_seq` became GLOBALLY_FINAL. One row per window, no scan.
+    pub fn upgrade_through(&mut self, batch_seq: u64, g: Global) {
+        self.windows.insert(batch_seq, g);
+    }
+
+    fn rebuild(&self, d: &[u8; 32], e: &Entry) -> Option<FinalityReceipt> {
+        let b = self.batches.get(&e.batch_seq)?;
+        let global = self.windows.range(e.batch_seq..).next().map(|(_, g)| *g);
+        Some(FinalityReceipt {
+            receipt_id: *d,
+            client_ref: e.client_ref,
+            account: e.account,
+            market_id: e.market_id,
+            kind: e.kind,
+            status: e.status,
+            reject_reason: match e.status {
+                Status::Rejected(r) => Some(r),
+                _ => None,
+            },
+            fills: e.fills.to_vec(),
+            finality: if global.is_some() {
+                Finality::GloballyFinal
+            } else {
+                Finality::LocallyFinal
+            },
+            batch_seq: e.batch_seq,
+            qc_hash: b.qc_hash,
+            local_commit_time_ns: b.commit_time_ns,
+            global,
+            expires_at_ns: e.expires_at_ns,
+        })
+    }
+
     pub fn check(&mut self, digest: &[u8; 32], expires_at_ns: u64) -> Reply {
-        if let Some((_, r)) = self.by_digest.get(digest) {
+        if let Some(r) = self
+            .by_digest
+            .get(digest)
+            .and_then(|e| self.rebuild(digest, e))
+        {
             self.duplicates_answered += 1;
-            return Reply::DuplicateCommitted(Box::new(r.clone()));
+            return Reply::DuplicateCommitted(Box::new(r));
         }
         if expires_at_ns < self.batch_time {
             return Reply::Expired;
@@ -80,6 +170,11 @@ impl Gateway {
 
     pub fn is_empty(&self) -> bool {
         self.by_digest.is_empty()
+    }
+
+    /// Side-table sizes (batch rows, window rows), for the soak's memory gauges.
+    pub fn side_tables(&self) -> (usize, usize) {
+        (self.batches.len(), self.windows.len())
     }
 }
 
@@ -119,10 +214,7 @@ mod tests {
         g.record(&rc);
         g.on_batch_time(600);
         match g.check(&d, 1_000) {
-            Reply::DuplicateCommitted(r) => {
-                assert_eq!((r.batch_seq, r.status), (7, Status::Cancelled));
-                assert_eq!(r.finality, Finality::LocallyFinal);
-            }
+            Reply::DuplicateCommitted(r) => assert_eq!(*r, rc, "the exact receipt released"),
             other => panic!("{other:?}"),
         }
         let gl = Global {
@@ -131,15 +223,18 @@ mod tests {
             proof_window_id: 1,
         };
         g.upgrade_through(7, gl);
-        assert!(matches!(
+        let mut upgraded = rc.clone();
+        upgraded.upgrade(gl);
+        assert_eq!(
             g.check(&d, 1_000),
-            Reply::DuplicateCommitted(r) if r.finality == Finality::GloballyFinal
-        ));
+            Reply::DuplicateCommitted(Box::new(upgraded))
+        );
         // A new expiry is a new request, even for the same intent.
         let fresh = signed(1_500);
         assert_eq!(g.check(&fresh.req.digest(), 1_500), Reply::Forward);
         g.on_batch_time(1_001);
         assert!(g.is_empty(), "forgotten once it can no longer be retried");
+        assert_eq!(g.side_tables(), (0, 0), "batch and window rows go with it");
         assert_eq!(g.check(&d, 1_000), Reply::Expired);
         assert_eq!(g.duplicates_answered, 2);
     }

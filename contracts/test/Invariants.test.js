@@ -68,7 +68,7 @@ async function deploy() {
   const toks = [await Tok.deploy("Asset A", "AA"), await Tok.deploy("Asset B", "BB")];
   for (const [d, t] of toks.entries()) await bridge.addDomain(d, await t.getAddress());
   const v = await (await ethers.getContractFactory("SettlementVerifier")).deploy(
-    await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(), sigma(0), ZeroHash, 6 * HOUR, HOUR, 600, BOND);
+    await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(), sigma(0), ZeroHash, 6 * HOUR, HOUR, 600, BOND, gov.address);
   await bridge.setVerifier(await v.getAddress());
   const us = users.slice(0, 4);
   for (const u of us) for (const t of toks) {
@@ -272,6 +272,8 @@ describe("Settlement invariants (seeded stateful fuzzing, local chain)", functio
         if (owed > 0n) await (await v.connect(u).claimRefund()).wait();
       }
       expect(await ethers.provider.getBalance(vAddr)).to.equal(forfeited);
+      if (forfeited > 0n) await (await v.sweepForfeited()).wait();
+      expect(await ethers.provider.getBalance(vAddr), "nothing left after the sweep").to.equal(0n);
       console.log(`      run ${run}: ${JSON.stringify(stats)}, forfeited bonds ${forfeited / BOND}, unconsumed deposits reclaimed ${deposits.length - consumed}`);
     });
   }

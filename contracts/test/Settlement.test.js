@@ -68,7 +68,7 @@ const sigma = (n) => keccak256(ethers.toUtf8Bytes(`sigma-${n}`)); // stand-in Σ
 const bcc = (n) => keccak256(ethers.toUtf8Bytes(`bcc-${n}`));
 
 async function deployAll(opts = {}) {
-  const [gov, alice, bob, carol, dave] = await ethers.getSigners();
+  const [gov, alice, bob, carol, dave, feeReserve] = await ethers.getSigners();
   const replicas = G.replica_secrets.map((k) => new ethers.Wallet(k));
   const Reg = await ethers.getContractFactory("NeighborhoodRegistry");
   const registry = await Reg.deploy(gov.address, 86400, replicas.map((w) => w.address), 1);
@@ -83,7 +83,7 @@ async function deployAll(opts = {}) {
   await bridge.addDomain(1, await B.getAddress());
   const SV = await ethers.getContractFactory("SettlementVerifier");
   const v = await SV.deploy(await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(),
-    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600, BOND);
+    sigma(0), opts.exitRoot0 ?? ZeroHash, 6 * HOUR, HOUR, 600, BOND, feeReserve.address);
   await bridge.setVerifier(await v.getAddress());
   for (const u of [alice, bob, carol, dave]) {
     await A.mint(u.address, 1_000_000n);
@@ -92,7 +92,7 @@ async function deployAll(opts = {}) {
     await B.connect(u).approve(await bridge.getAddress(), ethers.MaxUint256);
   }
   const st = { window: 0, batch: 0, sigma: sigma(0), wHead: ZeroHash, forcedCovered: [] };
-  return { gov, alice, bob, carol, dave, replicas, registry, bridge, dev, A, B, v, st };
+  return { gov, alice, bob, carol, dave, feeReserve, replicas, registry, bridge, dev, A, B, v, st };
 }
 
 /// Builds, signs (3 of 4 replicas by default) and submits the next window.
@@ -366,7 +366,14 @@ describe("Settlement (local chain)", function () {
       expect(await c.v.refundable(c.bob.address)).to.equal(BOND);
       expect(await c.v.forfeitedBonds()).to.equal(BOND);
       await expect(c.v.connect(c.bob).claimRefund()).to.changeEtherBalances([c.bob, c.v], [BOND, -BOND]);
-      expect(await ethers.provider.getBalance(await c.v.getAddress())).to.equal(BOND, "the forfeited bond stays held");
+      expect(await ethers.provider.getBalance(await c.v.getAddress())).to.equal(BOND, "the forfeited bond is held until swept");
+      // Anyone may sweep; the bond goes only to the fee reserve fixed at deployment.
+      expect(await c.v.feeReserve()).to.equal(c.feeReserve.address);
+      const sweep = c.v.connect(c.carol).sweepForfeited();
+      await expect(sweep).to.emit(c.v, "ForfeitedBondsSwept").withArgs(c.feeReserve.address, BOND);
+      await expect(sweep).to.changeEtherBalances([c.feeReserve, c.v], [BOND, -BOND]);
+      expect(await c.v.forfeitedBonds()).to.equal(0n);
+      await expect(c.v.sweepForfeited()).to.be.revertedWithCustomError(c.v, "NothingToSweep");
     });
   });
 
