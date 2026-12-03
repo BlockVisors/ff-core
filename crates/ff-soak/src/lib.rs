@@ -564,6 +564,14 @@ impl Soak {
                 }
                 false
             }
+            Reply::DuplicateCommittedId { status, .. } => {
+                self.progress_at[t] = self.sim.now;
+                self.retried[t] = false;
+                if status == Status::Rejected(RejectReason::Nonce) {
+                    self.resync[t] = true;
+                }
+                false
+            }
             Reply::Expired => {
                 self.resync[t] = true;
                 false
@@ -1109,6 +1117,7 @@ impl Soak {
             client_timeouts: self.client_timeouts,
             client_retries: self.client_retries,
             gateway_duplicates: self.gateway.duplicates_answered,
+            gateway_duplicates_by_id: self.gateway.duplicates_by_id,
             gateway_entries: self.gateway.len(),
             gateway_peak: self.gateway_peak,
             outcomes: self.outcomes.clone(),
@@ -1441,6 +1450,8 @@ pub struct Report {
     pub client_retries: u64,
     /// Retries the gateway answered DUPLICATE_COMMITTED with the cached receipt.
     pub gateway_duplicates: u64,
+    /// Of those, answered with the receipt id only (past the full-receipt retention, G-1).
+    pub gateway_duplicates_by_id: u64,
     /// Receipts the gateway held at the end, and at most (bounded by request expiry).
     pub gateway_entries: usize,
     pub gateway_peak: usize,
