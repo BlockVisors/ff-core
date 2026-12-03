@@ -123,6 +123,16 @@ impl Sim {
         }
     }
 
+    /// Share signature-check results among the simulated replicas (all built with the same
+    /// peer keys) and return the memo, so the harness can prefill it and use it too.
+    pub fn share_verification(&mut self) -> std::sync::Arc<crate::memo::VerifyMemo> {
+        let m = std::sync::Arc::new(crate::memo::VerifyMemo::default());
+        for r in &mut self.replicas {
+            r.set_verify_memo(m.clone());
+        }
+        m
+    }
+
     /// Advance sim time to `until`, ticking every replica every `tick_ns`.
     pub fn run_until(&mut self, until: u64, tick_ns: u64) {
         while self.now < until {

@@ -46,7 +46,7 @@ mandatory elements, the 0px geometry and the console for errors.
 | P5-2 | **Strict nonces amplify one bad request** | With strictly sequential nonces, a request the sequencer skips (τ_v) or rejects as invalid makes every request that client already has in flight fail with a stale nonce. In the soak, 65,502 skips and 27,811 invalid signatures produced 542,215 stale-nonce rejects (9.6% of committed requests), even with clients resyncing once their in-flight requests settle. | Product decision: keep strict nonces (simplest, matches the D2 audit trail) or allow a small nonce window. Not urgent before a pilot. |
 | P5-3 | Checkpoint snapshot includes the journal ring | See defect 3. | Snapshot excludes the ring. |
 | P5-4 | **Soak workload is crude** | Clients use fixed limits, so over time resting orders hit the per-account cap: 41% of committed requests are `MaxOpenOrders` rejects and 35% are cancels of orders already gone. Only 12% succeed. The run tests consensus and settlement under load, not a realistic trading mix. | A replay of a recorded order flow or a market-maker model in `ff-soak`. |
-| P5-5 | Harness speed | The single-threaded simulation runs about 10× slower than real time (303 virtual seconds took 49.7 minutes), so an hours-long soak needs a faster harness or the real multi-process deployment on `perf`. | Split replicas across threads, or run on reference hardware. |
+| P5-5 | Harness speed (**3.1× faster, follow-up below**) | The single-threaded simulation ran about 10× slower than real time. | Now about 2× slower than real time on the dev VM. Hours-long soaks are practical; real-time speed needs the multi-process deployment on `perf`. |
 | P5-6 | Console identity | A dev identity selector stands in for SSO/OIDC and hardware keys; the dev API signs approvals with synthetic ops keys on the approver's behalf. | Put OIDC + WebAuthn in front and move signing to the approver's wallet before the pilot. |
 | P5-7 | Telemetry gaps in the console | Stale/torn read rate, classifier RTT vs D, ECE drift, τ_v skip rate, module fuel use and local commit latency show "—" with a reason: the dev soak has no sidecar, and the shared-memory counters are not exported yet (Arch §6.14). | Exporter for the hot-path counters. |
 | S1–S6 | Phase 4 items | Unchanged. S6 (DA mode 1) now has client-side builders in both SDKs; the node API is still not built. | As in the Phase 4 report. |
@@ -83,3 +83,24 @@ mandatory elements, the 0px geometry and the console for errors.
 - Determinism is always stated with the WebAssembly-tier qualifier.
 - Settlement privacy uses the required wording.
 - Latency shows "not measured on reference hardware" instead of a number.
+
+## Follow-up: P5-5, soak harness speed (2026-12-03)
+
+A profile of the soak (callgrind, 1-second run) showed where the time went: 46% verifying request signatures (ed25519) and 34% verifying vote signatures (ECDSA). The same signatures were checked again by each of the four simulated replicas, by their shadow executions and by the follower. On real machines each replica verifies on its own. In the harness they now share the results:
+
+- **Shared memo** (`ff_replica::memo::VerifyMemo`). It is keyed by SHA-256 of everything the check reads: for requests, the request, public key and signature; for votes and checkpoint votes, the signed message and signature. A signature check is a pure function of its inputs, so a hit returns exactly what the check would return.
+- **Memory is bounded.** There are two generations of at most 32,768 entries. An entry that ages out is simply checked again.
+- **Up-front verification.** Newly submitted requests are verified on the machine's cores (4 here) before the replicas run, so the replicas find the results in the memo.
+- **Opt-in.** The replica code is unchanged unless the memo is set (`Replica::set_verify_memo`, `Sim::share_verification`). `SoakConfig::verify_threads = 0`, or `FF_SOAK_VERIFY_THREADS=0` for `ff-soak`, turns it off.
+
+| 30-second soak, dev VM | Before | After |
+| :--- | ---: | ---: |
+| Wall time | 193 s | 62 s |
+| Final state root, counters, latencies | | identical to main |
+| Resident memory at 10 / 20 / 30 s | 71 / 77 / 94 MiB | 82 / 87 / 105 MiB |
+
+The 5-second soak goes from 36 s to 12 s. Memory is about 11 MiB higher: the memo, the up-front batch, and the extra threads' allocator arenas. The memory figures in earlier soak reports were taken without the memo; set `FF_SOAK_VERIFY_THREADS=0` to compare like for like.
+
+What is left in the profile, single-threaded: ECDSA vote verification at the leader (20%), vote signing (13%), the clients' own request signing (12%) and SHA-256 request digests (11%). These are the next candidates if a faster harness is needed. Real-time speed and torn-read measurements (T-1) still need the multi-process deployment on `perf`.
+
+Tests: `memo_returns_what_the_check_returns` (a valid signature moved onto another request does not hit), `memory_is_bounded_and_aged_entries_are_checked_again`, and `shared_verification_changes_nothing_but_speed` (a short soak with the memo on and off gives the same report). 171 Rust tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.

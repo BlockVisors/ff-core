@@ -1,3 +1,4 @@
+use crate::memo::VerifyMemo;
 use ff_wire::SignedRequest;
 use k256::ecdsa::{signature::Signer, signature::Verifier, Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -172,6 +173,25 @@ impl Vote {
         )
         .is_ok()
     }
+    /// [`Vote::verify`], through the harness memo when one is given.
+    pub fn verify_with(&self, keys: &[VerifyingKey], memo: Option<&VerifyMemo>) -> bool {
+        let Some(m) = memo else {
+            return self.verify(keys);
+        };
+        let mut h = Sha256::new();
+        h.update(b"ff-memo/vote");
+        h.update(Self::message(
+            self.phase,
+            self.epoch,
+            self.batch_seq,
+            &self.header_hash,
+            &self.result_commitment,
+            &self.batch_chain_commitment,
+            self.voter,
+        ));
+        h.update(&self.sig);
+        m.check(h.finalize().into(), || self.verify(keys))
+    }
 }
 
 /// Quorum certificate: 2f+1 matching votes from distinct voters.
@@ -186,6 +206,15 @@ pub struct Qc {
 
 impl Qc {
     pub fn verify(&self, keys: &[VerifyingKey], quorum: usize) -> bool {
+        self.verify_with(keys, quorum, None)
+    }
+    /// [`Qc::verify`], checking each vote through the harness memo when one is given.
+    pub fn verify_with(
+        &self,
+        keys: &[VerifyingKey],
+        quorum: usize,
+        memo: Option<&VerifyMemo>,
+    ) -> bool {
         let mut seen = vec![false; keys.len()];
         let mut n = 0;
         for v in &self.votes {
@@ -193,7 +222,7 @@ impl Qc {
                 || v.epoch != self.epoch
                 || v.batch_seq != self.batch_seq
                 || v.header_hash != self.header_hash
-                || !v.verify(keys)
+                || !v.verify_with(keys, memo)
             {
                 return false;
             }
@@ -252,6 +281,17 @@ impl CheckpointVote {
         };
         k.verify(&Self::msg(self.batch_seq, &self.state_root, self.voter), &s)
             .is_ok()
+    }
+    /// [`CheckpointVote::verify`], through the harness memo when one is given.
+    pub fn verify_with(&self, keys: &[VerifyingKey], memo: Option<&VerifyMemo>) -> bool {
+        let Some(m) = memo else {
+            return self.verify(keys);
+        };
+        let mut h = Sha256::new();
+        h.update(b"ff-memo/checkpoint");
+        h.update(Self::msg(self.batch_seq, &self.state_root, self.voter));
+        h.update(&self.sig);
+        m.check(h.finalize().into(), || self.verify(keys))
     }
 }
 
