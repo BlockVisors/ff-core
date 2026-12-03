@@ -1,8 +1,12 @@
-//! Single-use nonces, per-session challenges and bearer sessions. In memory: the pilot keeps
-//! one console API instance per neighborhood, and a restart signs everyone out.
+//! Single-use nonces, per-session challenges and bearer sessions.
+//!
+//! Sessions are stored under the SHA-256 of their token, never the token itself, so a copy of
+//! the store (or of its persisted form, see [`Sessions::export`]) cannot be replayed.
 
 use ff_settle::eth::Address;
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 pub type Token = [u8; 32];
@@ -16,7 +20,7 @@ pub const ACCOUNT_TTL_S: u64 = 900;
 /// Unauthenticated callers can create nonces; cap them so they cannot exhaust memory.
 pub const MAX_OPEN_NONCES: usize = 10_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Subject {
     /// A console user (control-plane id), after OIDC; usable once `passkey` is also true.
     Console(String),
@@ -49,9 +53,22 @@ pub fn random32() -> [u8; 32] {
     b
 }
 
+fn key(t: &Token) -> [u8; 32] {
+    Sha256::digest(t).into()
+}
+
+/// A complete session as persisted: token hash, subject, expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub token_sha256: [u8; 32],
+    pub subject: Subject,
+    pub expires_s: u64,
+}
+
 #[derive(Default)]
 pub struct Sessions {
-    sessions: HashMap<Token, Session>,
+    /// Keyed by SHA-256(token).
+    sessions: HashMap<[u8; 32], Session>,
     /// nonce -> (expiry, bound value: the OIDC flow binds none, an account challenge binds the
     /// account).
     nonces: HashMap<[u8; 32], (u64, Option<Address>)>,
@@ -104,7 +121,7 @@ impl Sessions {
         };
         let t = random32();
         self.sessions.insert(
-            t,
+            key(&t),
             Session {
                 subject,
                 oidc,
@@ -117,12 +134,15 @@ impl Sessions {
     }
 
     pub fn get(&self, t: &Token, now_s: u64) -> Option<&Session> {
-        self.sessions.get(t).filter(|s| s.expires_s >= now_s)
+        self.sessions.get(&key(t)).filter(|s| s.expires_s >= now_s)
     }
 
     /// Mark the passkey factor done; a console session then gets its full lifetime.
     pub fn passkey_done(&mut self, t: &Token, now_s: u64) -> Option<&Session> {
-        let s = self.sessions.get_mut(t).filter(|s| s.expires_s >= now_s)?;
+        let s = self
+            .sessions
+            .get_mut(&key(t))
+            .filter(|s| s.expires_s >= now_s)?;
         s.passkey = true;
         s.expires_s = now_s + CONSOLE_TTL_S;
         Some(s)
@@ -130,7 +150,10 @@ impl Sessions {
 
     /// A fresh WebAuthn challenge for this session (replaces any earlier one).
     pub fn issue_challenge(&mut self, t: &Token, now_s: u64) -> Option<[u8; 32]> {
-        let s = self.sessions.get_mut(t).filter(|s| s.expires_s >= now_s)?;
+        let s = self
+            .sessions
+            .get_mut(&key(t))
+            .filter(|s| s.expires_s >= now_s)?;
         let c = random32();
         s.challenge = Some((c, now_s + NONCE_TTL_S));
         Some(c)
@@ -138,7 +161,7 @@ impl Sessions {
 
     /// Single use: the challenge is gone after this call whatever the outcome.
     pub fn take_challenge(&mut self, t: &Token, now_s: u64) -> Option<[u8; 32]> {
-        let s = self.sessions.get_mut(t)?;
+        let s = self.sessions.get_mut(&key(t))?;
         match s.challenge.take() {
             Some((c, exp)) if exp >= now_s => Some(c),
             _ => None,
@@ -146,7 +169,40 @@ impl Sessions {
     }
 
     pub fn close(&mut self, t: &Token) {
-        self.sessions.remove(t);
+        self.sessions.remove(&key(t));
+    }
+
+    /// Complete, unexpired sessions for persistence (pending ones are not worth keeping).
+    pub fn export(&self, now_s: u64) -> Vec<StoredSession> {
+        let mut v: Vec<StoredSession> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.complete() && s.expires_s >= now_s)
+            .map(|(k, s)| StoredSession {
+                token_sha256: *k,
+                subject: s.subject.clone(),
+                expires_s: s.expires_s,
+            })
+            .collect();
+        v.sort_by_key(|x| x.token_sha256);
+        v
+    }
+
+    /// Restore persisted sessions (expired ones are dropped).
+    pub fn import(&mut self, v: Vec<StoredSession>, now_s: u64) {
+        for x in v.into_iter().filter(|x| x.expires_s >= now_s) {
+            let console = matches!(x.subject, Subject::Console(_));
+            self.sessions.insert(
+                x.token_sha256,
+                Session {
+                    subject: x.subject,
+                    oidc: console,
+                    passkey: console,
+                    expires_s: x.expires_s,
+                    challenge: None,
+                },
+            );
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -293,6 +293,17 @@ fn nonces_and_challenges_are_single_use_and_expire() {
         s.get(&t, NOW + 3600).is_some(),
         "full lifetime after both factors"
     );
+    // Export holds token hashes only, and restores into a working store.
+    let pending = s.open(Subject::Console("approver-2".into()), NOW, true, false);
+    let exported = s.export(NOW);
+    assert_eq!(exported.len(), 1, "pending sessions are not persisted");
+    assert!(!serde_json::to_string(&exported)
+        .unwrap()
+        .contains(&ff_auth::session::token_hex(&t)));
+    let mut restored = Sessions::default();
+    restored.import(exported, NOW);
+    assert!(restored.get(&t, NOW).unwrap().complete());
+    assert!(restored.get(&pending, NOW).is_none());
     s.close(&t);
     assert!(s.get(&t, NOW).is_none());
 }

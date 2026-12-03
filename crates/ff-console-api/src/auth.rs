@@ -9,11 +9,18 @@
 //! opens a 15-minute session for that account's paths only.
 //!
 //! Dev mode adds a synthetic identity provider (`/dev/idp/*`) and accepts registration without
-//! an enrollment code. Pilot mode has neither and reads the provider's keys from config.
+//! an enrollment code. Pilot mode has neither and reads its configuration from the environment
+//! ([`AuthConfig::from_env`]).
+//!
+//! A completed console session is also set as an HttpOnly, SameSite=Strict cookie, so the
+//! browser's event stream carries it; state-changing requests that rely on the cookie must also
+//! send the `x-ff-csrf` header (see `lib.rs`). Passkeys, enrollment codes and sessions persist
+//! to the state file when one is configured ([`crate::store`]).
 
 use crate::{redacted, ApiError, Shared};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ff_auth::oidc::{Jwks, OidcConfig};
 use ff_auth::session::{parse_token, token_hex, Sessions, Subject, Token};
@@ -23,7 +30,10 @@ use ff_settle::eth::{hex, Address};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const COOKIE: &str = "ff_session";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -39,6 +49,21 @@ pub struct AuthConfig {
     pub chain_id: u64,
     /// Identity-provider subject to console user id. Dev: the subject is the user id.
     pub subjects: HashMap<String, String>,
+    /// Where passkeys, enrollment codes and sessions persist (none: memory only).
+    pub state_path: Option<PathBuf>,
+    /// Bearer token the metrics scraper presents. Pilot: metrics are off without one.
+    pub metrics_token: Option<String>,
+    /// Mark the session cookie `Secure` (pilot, served over HTTPS).
+    pub secure_cookie: bool,
+    /// Pilot bootstrap: (user, code) lets the first admin register a passkey.
+    pub bootstrap: Option<(String, String)>,
+}
+
+#[derive(Debug)]
+pub struct ConfigError(pub String);
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
 impl AuthConfig {
@@ -61,7 +86,84 @@ impl AuthConfig {
             },
             chain_id: 31_337,
             subjects: HashMap::new(),
+            state_path: None,
+            metrics_token: None,
+            secure_cookie: false,
+            bootstrap: None,
         }
+    }
+
+    /// `FF_AUTH_MODE=pilot` reads the pilot configuration; anything else is dev mode (with an
+    /// optional `FF_AUTH_STATE` file and `FF_METRICS_TOKEN`).
+    ///
+    /// Pilot variables: `FF_OIDC_ISSUER`, `FF_OIDC_CLIENT_ID`, `FF_OIDC_JWKS_FILE` (the
+    /// provider's JWKS document), `FF_OIDC_SUBJECTS_FILE` (JSON object: provider subject to
+    /// console user id), `FF_RP_ID`, `FF_ORIGINS` (comma separated, https), `FF_AUTH_STATE`,
+    /// optional `FF_METRICS_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT` (`user:code`).
+    pub fn from_env() -> Result<AuthConfig, ConfigError> {
+        let state_path = env("FF_AUTH_STATE").map(PathBuf::from);
+        let metrics_token = env("FF_METRICS_TOKEN");
+        if env("FF_AUTH_MODE").as_deref() != Some("pilot") {
+            return Ok(AuthConfig {
+                state_path,
+                metrics_token,
+                ..AuthConfig::dev()
+            });
+        }
+        let need =
+            |k: &str| env(k).ok_or_else(|| ConfigError(format!("{k} is required in pilot mode")));
+        let read = |k: &str| -> Result<String, ConfigError> {
+            std::fs::read_to_string(need(k)?).map_err(|e| ConfigError(format!("{k}: {e}")))
+        };
+        let jwks = Jwks::parse(&read("FF_OIDC_JWKS_FILE")?)
+            .map_err(|e| ConfigError(format!("FF_OIDC_JWKS_FILE: {e:?}")))?;
+        let subjects: HashMap<String, String> =
+            serde_json::from_str(&read("FF_OIDC_SUBJECTS_FILE")?)
+                .map_err(|e| ConfigError(format!("FF_OIDC_SUBJECTS_FILE: {e}")))?;
+        let origins: Vec<String> = need("FF_ORIGINS")?
+            .split(',')
+            .map(|o| o.trim().to_string())
+            .collect();
+        if origins.iter().any(|o| !o.starts_with("https://")) {
+            return Err(ConfigError("FF_ORIGINS must be https in pilot mode".into()));
+        }
+        let bootstrap = match env("FF_BOOTSTRAP_ENROLLMENT") {
+            Some(v) => {
+                let (u, c) = v
+                    .split_once(':')
+                    .ok_or_else(|| ConfigError("FF_BOOTSTRAP_ENROLLMENT is user:code".into()))?;
+                if c.len() < 32 {
+                    return Err(ConfigError(
+                        "bootstrap code must be at least 32 characters".into(),
+                    ));
+                }
+                Some((u.to_string(), c.to_string()))
+            }
+            None => None,
+        };
+        Ok(AuthConfig {
+            mode: Mode::Pilot,
+            oidc: OidcConfig {
+                issuer: need("FF_OIDC_ISSUER")?,
+                audience: need("FF_OIDC_CLIENT_ID")?,
+                skew_s: 60,
+                max_age_s: 600,
+            },
+            jwks,
+            rp: RpConfig {
+                rp_id: need("FF_RP_ID")?,
+                origins,
+            },
+            chain_id: 31_337,
+            subjects,
+            state_path: Some(
+                state_path
+                    .ok_or_else(|| ConfigError("FF_AUTH_STATE is required in pilot mode".into()))?,
+            ),
+            metrics_token,
+            secure_cookie: true,
+            bootstrap,
+        })
     }
 
     fn user_for(&self, sub: &str) -> Option<String> {
@@ -76,8 +178,72 @@ impl AuthConfig {
 pub struct AuthState {
     pub sessions: Sessions,
     pub credentials: HashMap<String, Vec<Credential>>,
-    /// Single-use enrollment codes: code -> (user, expiry).
-    pub enrollment: HashMap<String, (String, u64)>,
+    /// Single-use enrollment codes: SHA-256(code) -> (user, expiry).
+    pub enrollment: HashMap<[u8; 32], (String, u64)>,
+}
+
+impl AuthState {
+    /// Load the persisted state (if configured) and add the bootstrap code when its user has no
+    /// passkey yet.
+    pub fn open(cfg: &AuthConfig) -> Result<AuthState, crate::store::StoreError> {
+        let mut a = AuthState::default();
+        let now = now_s();
+        if let Some(p) = &cfg.state_path {
+            crate::store::load(p, &mut a, now)?;
+        }
+        if let Some((u, c)) = &cfg.bootstrap {
+            if a.credentials.get(u).map_or(true, Vec::is_empty) {
+                a.enrollment
+                    .insert(crate::store::code_hash(c), (u.clone(), now + 24 * 3600));
+            }
+        }
+        Ok(a)
+    }
+}
+
+/// Write the auth state after a change. A failed write fails the request: a passkey counter
+/// that is not persisted would weaken clone detection after a restart.
+fn persist(s: &Shared, a: &AuthState) -> Result<(), ApiError> {
+    match &s.auth_cfg.state_path {
+        Some(p) => crate::store::save(p, a, now_s()).map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("auth state not saved: {e:?}"),
+            )
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The session cookie for a completed sign-in (or an expired one to clear it).
+fn cookie(s: &Shared, token: Option<&Token>, max_age_s: u64) -> HeaderValue {
+    let v = token.map(token_hex).unwrap_or_default();
+    let secure = if s.auth_cfg.secure_cookie {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_s}{secure}"
+    ))
+    .expect("ascii")
+}
+
+fn with_cookie(v: Value, c: HeaderValue) -> Response {
+    let mut r = Json(v).into_response();
+    r.headers_mut().insert(header::SET_COOKIE, c);
+    r
+}
+
+/// The session token from the session cookie.
+pub fn cookie_token(h: &HeaderMap) -> Option<Token> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .and_then(|(_, v)| parse_token(v))
 }
 
 pub fn now_s() -> u64 {
@@ -94,11 +260,17 @@ fn bad(m: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, m.into())
 }
 
-fn bearer(h: &HeaderMap) -> Result<Token, ApiError> {
+fn bearer_only(h: &HeaderMap) -> Option<Token> {
     h.get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(parse_token)
+}
+
+/// `Authorization: Bearer`, or failing that the session cookie.
+fn bearer(h: &HeaderMap) -> Result<Token, ApiError> {
+    bearer_only(h)
+        .or_else(|| cookie_token(h))
         .ok_or_else(|| unauthorized("sign in required"))
 }
 
@@ -225,7 +397,7 @@ pub async fn passkey_register(
     State(s): State<Shared>,
     h: HeaderMap,
     Json(r): Json<Register>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let t = bearer(&h)?;
     let now = now_s();
     let cfg = &s.auth_cfg;
@@ -238,9 +410,10 @@ pub async fn passkey_register(
     // A user who already has a passkey signs in with it; adding another needs a code. Pilot
     // mode always needs an enrollment code issued by an admin for this user.
     let has = a.credentials.get(&user).is_some_and(|v| !v.is_empty());
-    let code_ok = r.enrollment_code.as_ref().is_some_and(|c| {
+    let code = r.enrollment_code.as_deref().map(crate::store::code_hash);
+    let code_ok = code.is_some_and(|c| {
         a.enrollment
-            .get(c)
+            .get(&c)
             .is_some_and(|(u, exp)| *u == user && *exp >= now)
     });
     if (cfg.mode == Mode::Pilot || has) && !code_ok {
@@ -259,12 +432,14 @@ pub async fn passkey_register(
         &b64f("public_key", &r.public_key)?,
     )
     .map_err(|e| unauthorized(&format!("passkey: {e:?}")))?;
-    if let Some(c) = &r.enrollment_code {
-        a.enrollment.remove(c);
+    if let Some(c) = code {
+        a.enrollment.remove(&c);
     }
     a.credentials.entry(user.clone()).or_default().push(cred);
-    let st = a.sessions.passkey_done(&t, now).expect("checked");
-    Ok(Json(json!({"user": user, "expires_s": st.expires_s})))
+    let exp = a.sessions.passkey_done(&t, now).expect("checked").expires_s;
+    persist(&s, &a)?;
+    let c = cookie(&s, Some(&t), exp - now);
+    Ok(with_cookie(json!({"user": user, "expires_s": exp}), c))
 }
 
 #[derive(Deserialize)]
@@ -279,7 +454,7 @@ pub async fn passkey_assert(
     State(s): State<Shared>,
     h: HeaderMap,
     Json(r): Json<Assert>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let t = bearer(&h)?;
     let now = now_s();
     let mut a = s.auth.lock().expect("lock");
@@ -303,14 +478,21 @@ pub async fn passkey_assert(
         &b64f("signature", &r.signature)?,
     )
     .map_err(|e| unauthorized(&format!("passkey: {e:?}")))?;
-    let st = a.sessions.passkey_done(&t, now).expect("checked");
-    Ok(Json(json!({"user": user, "expires_s": st.expires_s})))
+    let exp = a.sessions.passkey_done(&t, now).expect("checked").expires_s;
+    persist(&s, &a)?;
+    let c = cookie(&s, Some(&t), exp - now);
+    Ok(with_cookie(json!({"user": user, "expires_s": exp}), c))
 }
 
-pub async fn logout(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+pub async fn logout(State(s): State<Shared>, h: HeaderMap) -> Result<Response, ApiError> {
     let t = bearer(&h)?;
-    s.auth.lock().expect("lock").sessions.close(&t);
-    Ok(Json(json!({"signed_out": true})))
+    let mut a = s.auth.lock().expect("lock");
+    a.sessions.close(&t);
+    persist(&s, &a)?;
+    Ok(with_cookie(
+        json!({"signed_out": true}),
+        cookie(&s, None, 0),
+    ))
 }
 
 pub async fn me(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -346,11 +528,10 @@ pub async fn enrollment(
     }
     let code = b64::encode(&ff_auth::session::random32());
     let exp = now_s() + 24 * 3600;
-    s.auth
-        .lock()
-        .expect("lock")
-        .enrollment
-        .insert(code.clone(), (r.user.clone(), exp));
+    let mut a = s.auth.lock().expect("lock");
+    a.enrollment
+        .insert(crate::store::code_hash(&code), (r.user.clone(), exp));
+    persist(&s, &a)?;
     Ok(Json(
         json!({"user": r.user, "code": code, "expires_s": exp}),
     ))
@@ -446,6 +627,7 @@ pub async fn exit_session(
     }
     let t = a.sessions.open(Subject::Account(acct), now, false, false);
     let exp = a.sessions.get(&t, now).expect("open").expires_s;
+    persist(&s, &a)?;
     Ok(Json(
         json!({"token": token_hex(&t), "account": hex(&acct), "expires_s": exp}),
     ))
@@ -453,11 +635,39 @@ pub async fn exit_session(
 
 /// The account an exit-path request is authorised for, or 401.
 pub fn account_session(s: &Shared, h: &HeaderMap) -> Result<Address, ApiError> {
-    let t = bearer(h)?;
+    let t = bearer_only(h).ok_or_else(|| unauthorized("sign in required"))?;
     let a = s.auth.lock().expect("lock");
     match a.sessions.get(&t, now_s()).map(|x| &x.subject) {
         Some(Subject::Account(acct)) => Ok(*acct),
         Some(Subject::Console(_)) => Err(unauthorized("account session required")),
         None => Err(unauthorized("session expired or unknown")),
+    }
+}
+
+/// Metrics scraper check: with a token configured, the request must present it; pilot mode
+/// without a token serves no metrics.
+pub fn metrics_allowed(s: &Shared, h: &HeaderMap) -> Result<(), ApiError> {
+    match (&s.auth_cfg.metrics_token, s.auth_cfg.mode) {
+        (Some(want), _) => {
+            let got = h
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            // Compare hashes in constant time.
+            let ok = got.is_some_and(|g| {
+                let (a, b) = (crate::store::code_hash(g), crate::store::code_hash(want));
+                a.iter()
+                    .zip(b.iter())
+                    .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                    == 0
+            });
+            if ok {
+                Ok(())
+            } else {
+                Err(unauthorized("metrics token required"))
+            }
+        }
+        (None, Mode::Dev) => Ok(()),
+        (None, Mode::Pilot) => Err(ApiError(StatusCode::NOT_FOUND, "metrics disabled".into())),
     }
 }

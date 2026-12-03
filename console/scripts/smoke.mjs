@@ -35,6 +35,10 @@ for (const theme of ["light", "dark"]) {
     if (theme === "light" && user === "operator-a") await page.screenshot({ path: "screenshots/sign-in-light.png" });
     await page.getByRole("button", { name: /Sign in with dev SSO/ }).click();
     await page.getByTestId("signed-in-user").waitFor({ timeout: 10_000 });
+    if ((await page.evaluate(() => document.cookie)).includes("ff_session")) {
+      console.error(`FAIL ${theme}: session cookie readable by page scripts`);
+      failed++;
+    }
     const who = await page.getByTestId("signed-in-user").innerText();
     if (!who.toLowerCase().startsWith(user)) {
       console.error(`FAIL ${theme}: signed in as "${who}", expected ${user}`);

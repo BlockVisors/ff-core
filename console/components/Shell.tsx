@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
-import { DEV_MODE, authHeaders, devSignIn, sessionToken, signOut } from "@/lib/auth";
+import { DEV_MODE, devSignIn, signOut } from "@/lib/auth";
 import type { User } from "@/lib/types";
 import { FutureFlashMark } from "./Mark";
 import { StatusStrip } from "./StatusStrip";
@@ -105,12 +105,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let live = true;
     (async () => {
-      if (!sessionToken()) {
-        if (live) { setMe(null); setChecked(true); }
-        return;
-      }
       try {
-        const r = await fetch("/api/v1/auth/me", { cache: "no-store", headers: authHeaders() });
+        const r = await fetch("/api/v1/auth/me", { cache: "no-store" });
         const j = r.ok ? ((await r.json()) as { user: User | null }) : { user: null };
         if (live) setMe(j.user);
       } catch {

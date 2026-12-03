@@ -1,5 +1,6 @@
-//! `ff-console-api`: dev-only console API. Always binds to 127.0.0.1 (port from
-//! FF_CONSOLE_API_PORT, default 7341).
+//! `ff-console-api`: console API. Always binds to 127.0.0.1 (port from FF_CONSOLE_API_PORT,
+//! default 7341); a reverse proxy terminates TLS in front of it in the pilot. Auth configuration
+//! comes from the environment (`AuthConfig::from_env`: dev by default, `FF_AUTH_MODE=pilot`).
 
 #[tokio::main]
 async fn main() {
@@ -7,12 +8,28 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7341);
-    let state = ff_console_api::new_state();
+    let cfg = match ff_console_api::auth::AuthConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ff-console-api: configuration error: {}", e.0);
+            std::process::exit(2);
+        }
+    };
+    let state = match ff_console_api::new_state_with(cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ff-console-api: auth state could not be loaded: {e:?}");
+            std::process::exit(2);
+        }
+    };
     ff_console_api::spawn_soak(state.clone(), 120_000);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("bind 127.0.0.1");
-    eprintln!("ff-console-api (dev only) on http://127.0.0.1:{port}");
+    eprintln!(
+        "ff-console-api ({:?} mode) on http://127.0.0.1:{port}",
+        state.auth_cfg.mode
+    );
     axum::serve(listener, ff_console_api::app(state))
         .await
         .expect("serve");

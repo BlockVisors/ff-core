@@ -17,10 +17,13 @@
 //! (OIDC sign-in plus a passkey), and the acting user is taken from the session. Approvals carry
 //! a signature made in the approver's wallet; this API only verifies it. Exit paths need an
 //! account session opened with a wallet signature by that account's settlement key.
-//! Telemetry reads (snapshot, stream, metrics, credential passports) stay open on loopback in
-//! this step; see `docs/pilot-access-control-report.md`.
+//! Telemetry reads (snapshot, stream, credential passports) need the console session too; the
+//! browser sends it as a cookie. Metrics need the scraper token when one is configured (always
+//! in pilot mode). A state-changing request authenticated only by the cookie must carry the
+//! `x-ff-csrf` header, which a cross-site form or script cannot add.
 
 pub mod auth;
+pub mod store;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -153,19 +156,20 @@ pub fn dev_control() -> Control {
 }
 
 pub fn new_state() -> Shared {
-    new_state_with(auth::AuthConfig::dev())
+    new_state_with(auth::AuthConfig::dev()).expect("dev state")
 }
 
-pub fn new_state_with(auth_cfg: auth::AuthConfig) -> Shared {
-    Arc::new(AppState {
+pub fn new_state_with(auth_cfg: auth::AuthConfig) -> Result<Shared, store::StoreError> {
+    let auth = auth::AuthState::open(&auth_cfg)?;
+    Ok(Arc::new(AppState {
         auth_cfg,
-        auth: Mutex::new(auth::AuthState::default()),
+        auth: Mutex::new(auth),
         snapshot: RwLock::new(json!({"status": "starting"})),
         control: Mutex::new(dev_control()),
         batch_offset: Mutex::new(8),
         metrics: RwLock::new(String::new()),
         exits: RwLock::new(ExitArchive::new(4)),
-    })
+    }))
 }
 
 /// Run the soak pipeline forever on a std thread, publishing a snapshot every 100 virtual ms
@@ -250,24 +254,31 @@ impl From<ControlError> for ApiError {
     }
 }
 
-async fn metrics(State(s): State<Shared>) -> impl IntoResponse {
-    (
+async fn metrics(State(s): State<Shared>, h: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    auth::metrics_allowed(&s, &h)?;
+    Ok((
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         s.metrics.read().expect("lock").clone(),
-    )
+    ))
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "mode": "dev", "bind": "127.0.0.1"}))
+async fn health(State(s): State<Shared>) -> Json<Value> {
+    let mode = match s.auth_cfg.mode {
+        auth::Mode::Dev => "dev",
+        auth::Mode::Pilot => "pilot",
+    };
+    Json(json!({"ok": true, "mode": mode, "bind": "127.0.0.1"}))
 }
 
-async fn snapshot(State(s): State<Shared>) -> Json<Value> {
-    redacted(s.snapshot.read().expect("lock").clone())
+async fn snapshot(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
+    Ok(redacted(s.snapshot.read().expect("lock").clone()))
 }
 
 /// Server-side batching: one event every 500 ms carrying the latest snapshot. The client
 /// throttles rendering with requestAnimationFrame.
-async fn stream(State(s): State<Shared>) -> impl IntoResponse {
+async fn stream(State(s): State<Shared>, h: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    auth::console_user(&s, &h)?;
     let ticks = IntervalStream::new(tokio::time::interval(Duration::from_millis(500)));
     let st = ticks.map(move |_| {
         let Json(v) = redacted(s.snapshot.read().expect("lock").clone());
@@ -275,13 +286,13 @@ async fn stream(State(s): State<Shared>) -> impl IntoResponse {
     });
     // no-transform: proxies (including the Next.js dev/prod server) must not compress, and so
     // buffer, the event stream.
-    (
+    Ok((
         [
             (header::CACHE_CONTROL, "no-cache, no-transform"),
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
         Sse::new(st).keep_alive(KeepAlive::default()),
-    )
+    ))
 }
 
 async fn tenants(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -596,12 +607,13 @@ async fn exit_path(
 }
 
 /// Credential passport (App. A.2) from the attestor network's signed credential.
-async fn credentials() -> Json<Value> {
+async fn credentials(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
     let g = issuance();
     let f = &g["fields"];
     let q = |k: &str| f[k].as_u64().unwrap_or(0);
     let two_dp = |x: u64| format!("{}.{:02}", x / 100, x % 100);
-    redacted(json!({
+    Ok(redacted(json!({
         "determinism_label": "Deterministic for the WebAssembly tier under a fixed engine and configuration.",
         "source": "synthetic lab credential signed by the local attestor network",
         "credentials": [{
@@ -625,7 +637,27 @@ async fn credentials() -> Json<Value> {
             "public_segments_revealed": g["reveal"]["segment_ids"],
             "wall_clock_note": "advisory, not attested",
         }]
-    }))
+    })))
+}
+
+/// A state-changing request authenticated only by the session cookie must carry `x-ff-csrf`.
+/// Browsers attach cookies to cross-site form posts, but a cross-site page cannot add a custom
+/// header without a CORS preflight, which this API never grants.
+async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let h = req.headers();
+    let unsafe_method = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let has_bearer = h.contains_key(header::AUTHORIZATION);
+    if unsafe_method
+        && !has_bearer
+        && auth::cookie_token(h).is_some()
+        && !h.contains_key("x-ff-csrf")
+    {
+        return ApiError(StatusCode::FORBIDDEN, "missing x-ff-csrf header".into()).into_response();
+    }
+    next.run(req).await
 }
 
 pub fn app(state: Shared) -> Router {
@@ -659,5 +691,6 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/auth/enrollment", post(auth::enrollment))
         .route("/dev/idp/token", get(auth::dev_idp_token))
+        .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state)
 }

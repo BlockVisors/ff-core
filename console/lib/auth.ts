@@ -10,17 +10,15 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { p256 } from "@noble/curves/p256";
 import { sha256 } from "@noble/hashes/sha2";
 
-const KEY = "ff-session";
 export const DEV_MODE = process.env.NEXT_PUBLIC_FF_AUTH_MODE !== "pilot";
 
-export function sessionToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return sessionStorage.getItem(KEY);
-}
-
+/**
+ * The session travels in an HttpOnly cookie the API sets after the passkey step, so page
+ * scripts never see it. Requests that change state add this header, which a cross-site page
+ * cannot send; the API refuses cookie-only writes without it.
+ */
 export function authHeaders(): Record<string, string> {
-  const t = sessionToken();
-  return t ? { authorization: `Bearer ${t}` } : {};
+  return { "x-ff-csrf": "1" };
 }
 
 const te = new TextEncoder();
@@ -121,7 +119,7 @@ async function passkeyStep(f: Finish, enrollmentCode?: string): Promise<void> {
     const body = DEV_MODE ? devRegister(f.user, f.rp_id, ch) : await browserRegister(f.user, f.rp_id, ch);
     await call("/api/v1/auth/passkey/register", { ...body, enrollment_code: enrollmentCode }, f.token);
   }
-  sessionStorage.setItem(KEY, f.token);
+  // The response set the session cookie.
 }
 
 /** Dev sign-in as `user` through the API's synthetic identity provider. */
@@ -133,9 +131,7 @@ export async function devSignIn(user: string): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
-  const t = sessionToken();
-  sessionStorage.removeItem(KEY);
-  if (t) await call("/api/v1/auth/logout", undefined, t).catch(() => {});
+  await fetch("/api/v1/auth/logout", { method: "POST", headers: authHeaders() }).catch(() => {});
 }
 
 // ------------------------------------------------------------------ approver wallet
