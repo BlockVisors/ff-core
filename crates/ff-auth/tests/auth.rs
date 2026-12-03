@@ -19,6 +19,8 @@ fn cfg() -> OidcConfig {
         audience: "ff-console".into(),
         skew_s: 60,
         max_age_s: 600,
+        alt_issuers: vec![],
+        hosted_domain: None,
     }
 }
 
@@ -313,4 +315,131 @@ fn nonces_and_challenges_are_single_use_and_expire() {
     assert!(restored.get(&pending, NOW).is_none());
     s.close(&t);
     assert!(s.get(&t, NOW).is_none());
+}
+
+/// A-2 (Google Workspace): the `hd` claim must name the organisation's domain when one is
+/// configured, and Google's scheme-less issuer spelling is accepted only when listed.
+#[test]
+fn workspace_domain_and_issuer_spellings() {
+    let jwks = Jwks::parse(&dev_jwks_json()).unwrap();
+    let key = ff_auth::dev::dev_idp_key();
+    let mut c = cfg();
+    c.hosted_domain = Some("example.test".into());
+    let tok = |extra: serde_json::Value| {
+        let mut v = claims();
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        ff_auth::dev::sign_jwt(&key, DEV_KID, &v)
+    };
+    let ok = verify_id_token(&tok(json!({"hd": "example.test"})), &jwks, &c, NOW, "n1").unwrap();
+    assert_eq!(ok.hd.as_deref(), Some("example.test"));
+    for bad in [
+        json!({}),
+        json!({"hd": "other.test"}),
+        json!({"hd": "Example.test"}),
+    ] {
+        assert_eq!(
+            verify_id_token(&tok(bad), &jwks, &c, NOW, "n1"),
+            Err(OidcError::WrongDomain)
+        );
+    }
+    let alt = tok(json!({"hd": "example.test", "iss": "accounts.example.test"}));
+    assert_eq!(
+        verify_id_token(&alt, &jwks, &c, NOW, "n1"),
+        Err(OidcError::WrongIssuer)
+    );
+    c.alt_issuers = vec!["accounts.example.test".into()];
+    assert!(verify_id_token(&alt, &jwks, &c, NOW, "n1").is_ok());
+}
+
+#[test]
+fn pkce_authorize_url_and_discovery() {
+    use ff_auth::oidc::{
+        authorize_url, pkce_challenge, AuthorizeRequest, Discovery, DiscoveryError,
+    };
+    // RFC 7636 appendix B.
+    assert_eq!(
+        pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+    let u = authorize_url(
+        "https://idp.example.test/auth",
+        &AuthorizeRequest {
+            client_id: "c1",
+            redirect_uri: "https://console.example.test/signin/callback",
+            state: "s1",
+            nonce: "n/1",
+            code_challenge: "ch",
+            hosted_domain: Some("example.test"),
+        },
+    );
+    assert_eq!(
+        u,
+        "https://idp.example.test/auth?response_type=code&client_id=c1&redirect_uri=https%3A%2F%2Fconsole.example.test%2Fsignin%2Fcallback&scope=openid%20email&state=s1&nonce=n%2F1&code_challenge=ch&code_challenge_method=S256&hd=example.test"
+    );
+    let doc = |iss: &str, tok: &str| {
+        json!({"issuer": iss, "authorization_endpoint": "https://idp.example.test/auth",
+               "token_endpoint": tok, "jwks_uri": "https://idp.example.test/jwks"})
+        .to_string()
+    };
+    let iss = "https://idp.example.test";
+    let d = Discovery::parse(&doc(iss, "https://idp.example.test/token"), iss, false).unwrap();
+    assert_eq!(d.jwks_uri, "https://idp.example.test/jwks");
+    assert_eq!(
+        Discovery::parse(
+            &doc("https://evil.test", "https://idp.example.test/token"),
+            iss,
+            false
+        ),
+        Err(DiscoveryError::IssuerMismatch)
+    );
+    assert_eq!(
+        Discovery::parse(&doc(iss, "http://idp.example.test/token"), iss, false),
+        Err(DiscoveryError::NotHttps("token_endpoint"))
+    );
+    assert_eq!(
+        Discovery::parse(&doc(iss, "http://127.0.0.1:9/token"), iss, false),
+        Err(DiscoveryError::NotHttps("token_endpoint")),
+        "loopback http only for the tests' stand-in provider"
+    );
+    assert!(Discovery::parse(&doc(iss, "http://127.0.0.1:9/token"), iss, true).is_ok());
+}
+
+/// Signing keys: refreshed hourly, early (at most every 5 minutes) for a key not yet held,
+/// and the last good keys survive a failed fetch.
+#[test]
+fn signing_key_refresh_policy() {
+    use ff_auth::oidc::{KeyAction, KeyCache, KEY_FORCE_MIN_S, KEY_REFRESH_S};
+    let jwks = Jwks::parse(&dev_jwks_json()).unwrap();
+    let mut k = KeyCache::default();
+    assert_eq!(
+        k.action(Some(DEV_KID), NOW),
+        KeyAction::Refresh,
+        "nothing cached"
+    );
+    k.record(KeyAction::Refresh, Err(()), NOW);
+    assert!(k.jwks().is_none());
+    assert_eq!(k.action(Some(DEV_KID), NOW), KeyAction::Refresh);
+    k.record(KeyAction::Refresh, Ok(jwks.clone()), NOW);
+    assert_eq!(k.action(Some(DEV_KID), NOW + 10), KeyAction::UseCached);
+    // A token signed with a key the cache does not hold: one early fetch, then rate limited.
+    assert_eq!(k.action(Some("rolled"), NOW + 10), KeyAction::ForceRefresh);
+    k.record(KeyAction::ForceRefresh, Err(()), NOW + 10);
+    assert!(
+        k.jwks().is_some(),
+        "a failed fetch keeps the last good keys"
+    );
+    assert_eq!(k.action(Some("rolled"), NOW + 20), KeyAction::UseCached);
+    assert_eq!(
+        k.action(Some("rolled"), NOW + 10 + KEY_FORCE_MIN_S),
+        KeyAction::ForceRefresh
+    );
+    // On schedule.
+    assert_eq!(
+        k.action(Some(DEV_KID), NOW + KEY_REFRESH_S),
+        KeyAction::Refresh
+    );
+    k.record(KeyAction::Refresh, Err(()), NOW + KEY_REFRESH_S);
+    assert!(k.jwks().is_some());
 }

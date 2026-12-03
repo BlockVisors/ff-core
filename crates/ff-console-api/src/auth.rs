@@ -8,8 +8,15 @@
 //! Exit paths: a wallet-signed challenge proves control of the account's settlement key and
 //! opens a 15-minute session for that account's paths only.
 //!
-//! Dev mode adds a synthetic identity provider (`/dev/idp/*`) and accepts registration without
-//! an enrollment code. Pilot mode has neither and reads its configuration from the environment
+//! OIDC uses the authorization-code flow with PKCE (A-2): `oidc/start` returns the provider's
+//! authorization URL and sets a short-lived HttpOnly cookie that binds the attempt to this
+//! browser; the provider redirects to the console's callback page, which posts the code and
+//! state to `oidc/finish`; the API exchanges the code over its back channel
+//! ([`crate::oidc_client`]) and verifies the ID token. Pilot: Google Workspace, with the `hd`
+//! claim pinned to the organisation's domain.
+//!
+//! Dev mode adds a synthetic identity provider (`/dev/idp/*`, with the same code flow) and
+//! accepts registration without an enrollment code. Pilot mode has neither and reads its configuration from the environment
 //! ([`AuthConfig::from_env`]).
 //!
 //! A completed console session is also set as an HttpOnly, SameSite=Strict cookie, so the
@@ -31,9 +38,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const COOKIE: &str = "ff_session";
+/// Binds an OIDC sign-in attempt to the browser that started it (login CSRF).
+pub const LOGIN_COOKIE: &str = "ff_oidc";
+/// An OIDC sign-in attempt must finish within this.
+const LOGIN_TTL_S: u64 = 300;
+const MAX_OPEN_LOGINS: usize = 10_000;
+
+pub const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -44,7 +59,13 @@ pub enum Mode {
 pub struct AuthConfig {
     pub mode: Mode,
     pub oidc: OidcConfig,
+    /// Keys for ID tokens from the dev provider (and tests). Pilot: fetched by `remote`.
     pub jwks: Jwks,
+    /// Where the provider sends the browser back (the console's callback page).
+    pub redirect_uri: String,
+    /// Pilot: the identity provider over the network. None: the in-process dev provider, which
+    /// also accepts an ID token handed over directly (dev and tests only).
+    pub remote: Option<Arc<crate::oidc_client::Remote>>,
     pub rp: RpConfig,
     pub chain_id: u64,
     /// Identity-provider subject to console user id. Dev: the subject is the user id.
@@ -75,8 +96,12 @@ impl AuthConfig {
                 audience: "ff-console-dev".into(),
                 skew_s: 60,
                 max_age_s: 600,
+                alt_issuers: vec![],
+                hosted_domain: None,
             },
             jwks: Jwks::parse(&dev::dev_jwks_json()).expect("dev jwks"),
+            redirect_uri: "/signin/callback".into(),
+            remote: None,
             rp: RpConfig {
                 rp_id: "localhost".into(),
                 origins: vec![
@@ -96,10 +121,13 @@ impl AuthConfig {
     /// `FF_AUTH_MODE=pilot` reads the pilot configuration; anything else is dev mode (with an
     /// optional `FF_AUTH_STATE` file and `FF_METRICS_TOKEN`).
     ///
-    /// Pilot variables: `FF_OIDC_ISSUER`, `FF_OIDC_CLIENT_ID`, `FF_OIDC_JWKS_FILE` (the
-    /// provider's JWKS document), `FF_OIDC_SUBJECTS_FILE` (JSON object: provider subject to
-    /// console user id), `FF_RP_ID`, `FF_ORIGINS` (comma separated, https), `FF_AUTH_STATE`,
-    /// optional `FF_METRICS_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT` (`user:code`).
+    /// Pilot variables: `FF_OIDC_ISSUER` (default Google, `https://accounts.google.com`),
+    /// `FF_OIDC_CLIENT_ID`, `FF_OIDC_CLIENT_SECRET_FILE` (a file holding the client secret),
+    /// `FF_OIDC_REDIRECT_URI` (https, on one of the origins), `FF_OIDC_HOSTED_DOMAIN` (the
+    /// Workspace domain; required for Google), `FF_OIDC_SUBJECTS_FILE` (JSON object: provider
+    /// subject to console user id), `FF_RP_ID`, `FF_ORIGINS` (comma separated, https),
+    /// `FF_AUTH_STATE`, optional `FF_OIDC_JWKS_FILE` (pins the provider's keys instead of
+    /// fetching them), `FF_METRICS_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT` (`user:code`).
     pub fn from_env() -> Result<AuthConfig, ConfigError> {
         let state_path = env("FF_AUTH_STATE").map(PathBuf::from);
         let metrics_token = env("FF_METRICS_TOKEN");
@@ -115,8 +143,27 @@ impl AuthConfig {
         let read = |k: &str| -> Result<String, ConfigError> {
             std::fs::read_to_string(need(k)?).map_err(|e| ConfigError(format!("{k}: {e}")))
         };
-        let jwks = Jwks::parse(&read("FF_OIDC_JWKS_FILE")?)
-            .map_err(|e| ConfigError(format!("FF_OIDC_JWKS_FILE: {e:?}")))?;
+        let pinned_jwks = match env("FF_OIDC_JWKS_FILE") {
+            Some(_) => Some(
+                Jwks::parse(&read("FF_OIDC_JWKS_FILE")?)
+                    .map_err(|e| ConfigError(format!("FF_OIDC_JWKS_FILE: {e:?}")))?,
+            ),
+            None => None,
+        };
+        let issuer = env("FF_OIDC_ISSUER").unwrap_or_else(|| GOOGLE_ISSUER.to_string());
+        let google = issuer == GOOGLE_ISSUER;
+        let hosted_domain = env("FF_OIDC_HOSTED_DOMAIN");
+        if google && hosted_domain.is_none() {
+            return Err(ConfigError(
+                "FF_OIDC_HOSTED_DOMAIN (the Workspace domain) is required with Google".into(),
+            ));
+        }
+        let client_id = need("FF_OIDC_CLIENT_ID")?;
+        let client_secret = read("FF_OIDC_CLIENT_SECRET_FILE")?.trim().to_string();
+        if client_secret.is_empty() {
+            return Err(ConfigError("FF_OIDC_CLIENT_SECRET_FILE is empty".into()));
+        }
+        let redirect_uri = need("FF_OIDC_REDIRECT_URI")?;
         let subjects: HashMap<String, String> =
             serde_json::from_str(&read("FF_OIDC_SUBJECTS_FILE")?)
                 .map_err(|e| ConfigError(format!("FF_OIDC_SUBJECTS_FILE: {e}")))?;
@@ -127,6 +174,22 @@ impl AuthConfig {
         if origins.iter().any(|o| !o.starts_with("https://")) {
             return Err(ConfigError("FF_ORIGINS must be https in pilot mode".into()));
         }
+        if !origins
+            .iter()
+            .any(|o| redirect_uri.starts_with(&format!("{o}/")))
+        {
+            return Err(ConfigError(
+                "FF_OIDC_REDIRECT_URI must be on one of FF_ORIGINS".into(),
+            ));
+        }
+        let remote = crate::oidc_client::Remote::new(crate::oidc_client::RemoteConfig {
+            issuer: issuer.clone(),
+            client_id: client_id.clone(),
+            client_secret,
+            pinned_jwks,
+            allow_http_loopback: false,
+        })
+        .map_err(|e| ConfigError(format!("FF_OIDC_ISSUER: {e}")))?;
         let bootstrap = match env("FF_BOOTSTRAP_ENROLLMENT") {
             Some(v) => {
                 let (u, c) = v
@@ -144,12 +207,20 @@ impl AuthConfig {
         Ok(AuthConfig {
             mode: Mode::Pilot,
             oidc: OidcConfig {
-                issuer: need("FF_OIDC_ISSUER")?,
-                audience: need("FF_OIDC_CLIENT_ID")?,
+                alt_issuers: if google {
+                    vec!["accounts.google.com".into()]
+                } else {
+                    vec![]
+                },
+                issuer,
+                audience: client_id,
                 skew_s: 60,
                 max_age_s: 600,
+                hosted_domain,
             },
-            jwks,
+            jwks: Jwks::default(),
+            redirect_uri,
+            remote: Some(Arc::new(remote)),
             rp: RpConfig {
                 rp_id: need("FF_RP_ID")?,
                 origins,
@@ -180,6 +251,25 @@ pub struct AuthState {
     pub credentials: HashMap<String, Vec<Credential>>,
     /// Single-use enrollment codes: SHA-256(code) -> (user, expiry).
     pub enrollment: HashMap<[u8; 32], (String, u64)>,
+    /// Open OIDC sign-in attempts: SHA-256(state) -> attempt. Memory only.
+    pub logins: HashMap<[u8; 32], PendingLogin>,
+    /// Dev provider: authorization codes it issued.
+    pub dev_codes: HashMap<String, DevCode>,
+}
+
+pub struct PendingLogin {
+    pub nonce: [u8; 32],
+    pub verifier: String,
+    /// SHA-256 of the browser-binding cookie value.
+    pub binding: [u8; 32],
+    pub expires_s: u64,
+}
+
+pub struct DevCode {
+    pub user: String,
+    pub nonce: String,
+    pub code_challenge: String,
+    pub expires_s: u64,
 }
 
 impl AuthState {
@@ -303,47 +393,167 @@ fn pending_user(a: &AuthState, t: &Token) -> Result<String, ApiError> {
     }
 }
 
-pub async fn oidc_start(State(s): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let mut a = s.auth.lock().expect("lock");
-    let (n, exp) = a
-        .sessions
-        .new_nonce(now_s(), None)
-        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "busy".into()))?;
-    let c = &s.auth_cfg;
-    Ok(Json(json!({
-        "nonce": b64::encode(&n), "expires_s": exp,
-        "issuer": c.oidc.issuer, "client_id": c.oidc.audience,
-        "dev_idp": c.mode == Mode::Dev,
-    })))
+fn sha(b: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).into()
 }
 
+fn login_cookie(s: &Shared, value: &str, max_age_s: u64) -> HeaderValue {
+    let secure = if s.auth_cfg.secure_cookie {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{LOGIN_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age={max_age_s}{secure}"
+    ))
+    .expect("ascii")
+}
+
+fn login_cookie_value(h: &HeaderMap) -> Option<String> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == LOGIN_COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Begin a sign-in: a nonce, a state and a PKCE verifier for this attempt, and the URL the
+/// browser goes to. The attempt is bound to this browser by the `ff_oidc` cookie.
+pub async fn oidc_start(State(s): State<Shared>) -> Result<Response, ApiError> {
+    let c = &s.auth_cfg;
+    let endpoint = match &c.remote {
+        Some(r) => {
+            r.discovery()
+                .await
+                .map_err(|e| {
+                    eprintln!("ff-console-api: identity provider unavailable: {e}");
+                    ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "identity provider unavailable".into(),
+                    )
+                })?
+                .authorization_endpoint
+        }
+        None => "/dev/idp/authorize".to_string(),
+    };
+    let now = now_s();
+    let mut a = s.auth.lock().expect("lock");
+    a.logins.retain(|_, l| l.expires_s >= now);
+    if a.logins.len() >= MAX_OPEN_LOGINS {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "busy".into()));
+    }
+    let (n, exp) = a
+        .sessions
+        .new_nonce(now, None)
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "busy".into()))?;
+    let state = b64::encode(&ff_auth::session::random32());
+    let binding = b64::encode(&ff_auth::session::random32());
+    let verifier = b64::encode(&ff_auth::session::random32());
+    let nonce = b64::encode(&n);
+    a.logins.insert(
+        sha(state.as_bytes()),
+        PendingLogin {
+            nonce: n,
+            verifier: verifier.clone(),
+            binding: sha(binding.as_bytes()),
+            expires_s: now + LOGIN_TTL_S,
+        },
+    );
+    let url = oidc::authorize_url(
+        &endpoint,
+        &oidc::AuthorizeRequest {
+            client_id: &c.oidc.audience,
+            redirect_uri: &c.redirect_uri,
+            state: &state,
+            nonce: &nonce,
+            code_challenge: &oidc::pkce_challenge(&verifier),
+            hosted_domain: c.oidc.hosted_domain.as_deref(),
+        },
+    );
+    Ok(with_cookie(
+        json!({
+            "authorize_url": url, "state": state, "nonce": nonce, "expires_s": exp,
+            "issuer": c.oidc.issuer, "client_id": c.oidc.audience,
+            "dev_idp": c.mode == Mode::Dev,
+        }),
+        login_cookie(&s, &binding, LOGIN_TTL_S),
+    ))
+}
+
+/// Either the authorization code and state from the provider's redirect, or (dev provider
+/// only, no `remote`) an ID token and the nonce from `oidc/start`.
 #[derive(Deserialize)]
 pub struct OidcFinish {
-    pub id_token: String,
-    pub nonce: String,
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub id_token: Option<String>,
+    pub nonce: Option<String>,
 }
 
 pub async fn oidc_finish(
     State(s): State<Shared>,
+    h: HeaderMap,
     Json(r): Json<OidcFinish>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    let cfg = &s.auth_cfg;
+    let (id_token, nonce) = match (r.code, r.state, r.id_token, r.nonce) {
+        (Some(code), Some(state), None, None) => {
+            let binding = login_cookie_value(&h)
+                .ok_or_else(|| unauthorized("sign-in was started in another browser"))?;
+            let l = {
+                let mut a = s.auth.lock().expect("lock");
+                a.logins.remove(&sha(state.as_bytes()))
+            }
+            .filter(|l| l.expires_s >= now_s())
+            .ok_or_else(|| unauthorized("unknown or expired sign-in attempt"))?;
+            if l.binding != sha(binding.as_bytes()) {
+                return Err(unauthorized("sign-in was started in another browser"));
+            }
+            let token = match &cfg.remote {
+                Some(remote) => remote
+                    .exchange(&code, &l.verifier, &cfg.redirect_uri)
+                    .await
+                    .map_err(|e| {
+                        eprintln!("ff-console-api: code exchange failed: {e}");
+                        unauthorized("the identity provider refused the sign-in code")
+                    })?,
+                None => dev_exchange(&s, &code, &l.verifier)?,
+            };
+            (token, b64::encode(&l.nonce))
+        }
+        (None, None, Some(t), Some(n)) if cfg.remote.is_none() => (t, n),
+        _ => return Err(bad("expected code and state")),
+    };
+    let jwks = match &cfg.remote {
+        Some(remote) => remote
+            .jwks_for(&id_token, now_s())
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?,
+        None => cfg.jwks.clone(),
+    };
     let now = now_s();
-    let n: [u8; 32] = b64f("nonce", &r.nonce)?
+    let n: [u8; 32] = b64f("nonce", &nonce)?
         .try_into()
         .map_err(|_| bad("nonce"))?;
-    let cfg = &s.auth_cfg;
     let mut a = s.auth.lock().expect("lock");
     if !a.sessions.take_nonce(&n, now, None) {
         return Err(unauthorized("unknown or expired sign-in attempt"));
     }
-    let claims = oidc::verify_id_token(&r.id_token, &cfg.jwks, &cfg.oidc, now, &r.nonce)
+    let claims = oidc::verify_id_token(&id_token, &jwks, &cfg.oidc, now, &nonce)
         .map_err(|e| unauthorized(&format!("id token: {e:?}")))?;
-    let user = cfg.user_for(&claims.sub).ok_or_else(|| {
+    let refused = || {
         ApiError(
             StatusCode::FORBIDDEN,
-            "no console account for this identity".into(),
+            format!(
+                "no console account for this identity (subject {}); an admin adds it to the subject map",
+                claims.sub
+            ),
         )
-    })?;
+    };
+    let user = cfg.user_for(&claims.sub).ok_or_else(refused)?;
     if !s
         .control
         .lock()
@@ -351,10 +561,7 @@ pub async fn oidc_finish(
         .users()
         .any(|u| u.id == user)
     {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "no console account for this identity".into(),
-        ));
+        return Err(refused());
     }
     let t = a
         .sessions
@@ -365,10 +572,13 @@ pub async fn oidc_finish(
         .get(&user)
         .map(|v| v.iter().map(|c| b64::encode(&c.id)).collect())
         .unwrap_or_default();
-    Ok(Json(json!({
-        "token": token_hex(&t), "user": user, "challenge": b64::encode(&ch),
-        "rp_id": cfg.rp.rp_id, "registered": !creds.is_empty(), "credential_ids": creds,
-    })))
+    Ok(with_cookie(
+        json!({
+            "token": token_hex(&t), "user": user, "challenge": b64::encode(&ch),
+            "rp_id": cfg.rp.rp_id, "registered": !creds.is_empty(), "credential_ids": creds,
+        }),
+        login_cookie(&s, "", 0),
+    ))
 }
 
 pub async fn passkey_challenge(
@@ -555,6 +765,82 @@ pub async fn dev_idp_token(
     }
     Ok(Json(
         json!({"id_token": dev::dev_id_token(&q.user, &s.auth_cfg.oidc.audience, &q.nonce, now_s())}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct DevAuthorize {
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub nonce: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    /// Which dev account "signs in" (the dev provider has no login page).
+    pub user: String,
+}
+
+/// Dev mode only: the provider's authorization endpoint. Issues a one-minute code and sends
+/// the browser back to the console's callback page.
+pub async fn dev_idp_authorize(
+    State(s): State<Shared>,
+    Query(q): Query<DevAuthorize>,
+) -> Result<Response, ApiError> {
+    let c = &s.auth_cfg;
+    if c.mode != Mode::Dev || c.remote.is_some() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
+    if q.client_id != c.oidc.audience
+        || q.redirect_uri != c.redirect_uri
+        || q.code_challenge_method != "S256"
+    {
+        return Err(bad("unknown client, redirect or challenge method"));
+    }
+    let code = b64::encode(&ff_auth::session::random32());
+    let mut a = s.auth.lock().expect("lock");
+    let now = now_s();
+    a.dev_codes.retain(|_, d| d.expires_s >= now);
+    a.dev_codes.insert(
+        code.clone(),
+        DevCode {
+            user: q.user,
+            nonce: q.nonce,
+            code_challenge: q.code_challenge,
+            expires_s: now + 60,
+        },
+    );
+    let loc = format!(
+        "{}?{}",
+        c.redirect_uri,
+        oidc::form_encode(&[("code", &code), ("state", &q.state)])
+    );
+    let mut r = StatusCode::FOUND.into_response();
+    r.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(&loc).map_err(|_| bad("redirect"))?,
+    );
+    Ok(r)
+}
+
+/// The dev provider's token endpoint, in process: the code is single use and must match the
+/// PKCE verifier, as at a real provider.
+fn dev_exchange(s: &Shared, code: &str, verifier: &str) -> Result<String, ApiError> {
+    let d = s
+        .auth
+        .lock()
+        .expect("lock")
+        .dev_codes
+        .remove(code)
+        .filter(|d| d.expires_s >= now_s())
+        .ok_or_else(|| unauthorized("unknown or expired code"))?;
+    if oidc::pkce_challenge(verifier) != d.code_challenge {
+        return Err(unauthorized("PKCE verifier does not match"));
+    }
+    Ok(dev::dev_id_token(
+        &d.user,
+        &s.auth_cfg.oidc.audience,
+        &d.nonce,
+        now_s(),
     ))
 }
 

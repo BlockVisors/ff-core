@@ -22,6 +22,16 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(r) = &state.auth_cfg.remote {
+        // Reach the identity provider once at start, so a wrong issuer shows up in the log now
+        // rather than at the first sign-in. Not fatal: the provider may be briefly unreachable.
+        if let Err(e) = r.discovery().await {
+            eprintln!(
+                "ff-console-api: warning: identity provider {} not reachable yet: {e}",
+                r.issuer()
+            );
+        }
+    }
     ff_console_api::spawn_soak(state.clone(), 120_000);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await

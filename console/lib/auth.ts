@@ -38,7 +38,7 @@ async function call<T>(path: string, body?: unknown, token?: string, method = "P
   return j as T;
 }
 
-interface Finish {
+export interface Finish {
   token: string;
   user: string;
   challenge: string;
@@ -122,12 +122,28 @@ async function passkeyStep(f: Finish, enrollmentCode?: string): Promise<void> {
   // The response set the session cookie.
 }
 
-/** Dev sign-in as `user` through the API's synthetic identity provider. */
-export async function devSignIn(user: string): Promise<void> {
-  const s = await call<{ nonce: string }>("/api/v1/auth/oidc/start");
-  const t = await call<{ id_token: string }>(`/dev/idp/token?user=${encodeURIComponent(user)}&nonce=${s.nonce}`, undefined, undefined, "GET");
-  const f = await call<Finish>("/api/v1/auth/oidc/finish", { id_token: t.id_token, nonce: s.nonce });
-  await passkeyStep(f);
+/**
+ * Step 1 of sign-in: the API opens an attempt (bound to this browser by an HttpOnly cookie) and
+ * returns the identity provider's authorization URL; the browser goes there. Pilot: Google
+ * Workspace. Dev: the API's synthetic provider, told which dev account signs in.
+ */
+export async function startSignIn(devUser?: string): Promise<void> {
+  const s = await call<{ authorize_url: string }>("/api/v1/auth/oidc/start");
+  const url = DEV_MODE && devUser ? `${s.authorize_url}&user=${encodeURIComponent(devUser)}` : s.authorize_url;
+  location.assign(url);
+}
+
+/**
+ * Step 2, on the callback page: hand the provider's code and state to the API, which exchanges
+ * the code itself. Returns what the passkey step needs.
+ */
+export async function finishSignIn(code: string, state: string): Promise<Finish> {
+  return call<Finish>("/api/v1/auth/oidc/finish", { code, state });
+}
+
+/** Step 3: the passkey. A first sign-in registers one (pilot: with an enrollment code). */
+export async function completePasskey(f: Finish, enrollmentCode?: string): Promise<void> {
+  await passkeyStep(f, enrollmentCode);
 }
 
 export async function signOut(): Promise<void> {
