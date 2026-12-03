@@ -5,7 +5,7 @@ use ff_sdk::exit::{claim, leaf, node, nullifier, ClaimError, ExitEntry, ExitTree
 use ff_sdk::finality::{tradable, withdrawal_unlocked};
 use ff_sdk::orders::{sign, Kind, OrderType, Request, Side};
 use ff_sdk::window::{verify_cert, PublicInputs};
-use ff_settle::eth::{address_of, eip191, hex};
+use ff_settle::eth::{address_of, eip191, hex, sign_recoverable};
 use ff_settle::pi::sign_window;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
@@ -159,7 +159,10 @@ fn account_session() -> Value {
     json!({
         "secret": hex(&key.to_bytes()), "account": hex(&account), "chain_id": chain_id,
         "origin": origin, "nonce": hex(&nonce), "expires_s": expires_s,
-        "digest": hex(&d), "eip191": hex(&eip191(&d)),
+        "domain_separator": hex(&ff_auth::account::domain_separator(chain_id)),
+        "struct_hash": hex(&ff_auth::account::struct_hash(origin, &account, &nonce, expires_s)),
+        "digest": hex(&d),
+        "signature": hex(&sign_recoverable(&key, &d)),
     })
 }
 
