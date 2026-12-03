@@ -105,3 +105,34 @@ fn same_seed_same_final_state() {
     assert_eq!(a.committed_requests, b.committed_requests);
     assert_eq!(a.violations.total(), 0);
 }
+
+/// P5-5: the shared signature memo and up-front verification change wall time only. A run with
+/// them and a run without give the same report, apart from timing and memory gauges.
+#[test]
+fn shared_verification_changes_nothing_but_speed() {
+    let mut c = short(11);
+    c.load_ms = 2_000;
+    c.drain_ms = 1_500;
+    let run = |threads: usize| {
+        let mut v = serde_json::to_value(
+            Soak::new(SoakConfig {
+                verify_threads: threads,
+                ..c.clone()
+            })
+            .run(),
+        )
+        .unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["rss_bytes", "wall_seconds_x1000"] {
+            o.remove(k);
+        }
+        o["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("verify_threads");
+        v
+    };
+    let (off, on) = (run(0), run(4));
+    assert_eq!(off, on);
+    assert_eq!(on["violations"]["liveness_stall"], 0);
+}

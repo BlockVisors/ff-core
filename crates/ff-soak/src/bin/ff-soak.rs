@@ -1,4 +1,5 @@
 //! `ff-soak [load_seconds] [seed]`: run the end-to-end soak and print the JSON report.
+//! `FF_SOAK_VERIFY_THREADS=0` turns off the shared signature memo (same results, slower).
 //! Exits non-zero if any invariant counter is non-zero or the mempool did not drain.
 
 use ff_soak::{Soak, SoakConfig};
@@ -11,6 +12,16 @@ fn main() {
         seed,
         load_ms: load_s * 1_000,
         ..SoakConfig::default()
+    };
+    let cfg = match std::env::var("FF_SOAK_VERIFY_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(t) => SoakConfig {
+            verify_threads: t,
+            ..cfg
+        },
+        None => cfg,
     };
     let mut s = Soak::new(cfg);
     let mut next = 10_000;

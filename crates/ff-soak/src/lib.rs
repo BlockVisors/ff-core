@@ -92,6 +92,11 @@ pub struct SoakConfig {
     /// Batches each replica keeps behind its stable checkpoint. A replica that falls further
     /// behind catches up by checkpoint transfer.
     pub retain_batches: u64,
+    /// Harness speed (P5-5): threads that verify newly submitted request signatures up front,
+    /// with the results shared by the in-process replicas and the follower. 0 turns the shared
+    /// memo off (every check runs in place, as before). The run's results are identical either
+    /// way; only wall time changes.
+    pub verify_threads: usize,
     #[serde(skip)]
     pub window: WindowParams,
 }
@@ -110,6 +115,7 @@ impl Default for SoakConfig {
             breaker_for_ms: 1_000,
             l1_delay_ms: 2_000,
             retain_batches: RETAIN_BATCHES,
+            verify_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             window: WindowParams {
                 n_max: 20_000,
                 n_max_backlogged: 60_000,
@@ -309,6 +315,10 @@ const RECENT_RECEIPTS: usize = 5_000;
 pub struct Soak {
     pub cfg: SoakConfig,
     pub sim: Sim,
+    /// Shared signature results (None when `verify_threads` is 0).
+    memo: Option<std::sync::Arc<ff_replica::memo::VerifyMemo>>,
+    /// Requests forwarded since the last prefill.
+    to_verify: Vec<SignedRequest>,
     rng: Lcg,
     trader_keys: Vec<EdKey>,
     nonces: Vec<u64>,
@@ -413,6 +423,7 @@ impl Soak {
             .collect();
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
+        let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
         let follower = genesis_engine();
         let genesis_root = follower.state_root();
         let genesis_totals = ASSETS.iter().map(|&a| follower.total(a)).collect();
@@ -476,6 +487,8 @@ impl Soak {
             started: std::time::Instant::now(),
             rss_samples: Vec::new(),
             sim,
+            memo,
+            to_verify: Vec::new(),
             cfg,
         }
     }
@@ -580,6 +593,9 @@ impl Soak {
     }
 
     fn forward(&mut self, s: SignedRequest) {
+        if self.memo.is_some() {
+            self.to_verify.push(s);
+        }
         for rep in &mut self.sim.replicas {
             if self.sim.partitioned.contains(&rep.id) {
                 self.missed[rep.id as usize].push(s);
@@ -758,7 +774,12 @@ impl Soak {
                 .seq_skipped
                 .add(body.skipped.iter().filter(|&&k| k).count() as u64);
             for (r, &skip) in body.requests.iter().zip(&body.skipped) {
-                let v = ff_replica::replica::verdict(r, skip, h.batch_time_ns);
+                let v = ff_replica::replica::verdict_with(
+                    r,
+                    skip,
+                    h.batch_time_ns,
+                    self.memo.as_deref(),
+                );
                 let o = self.follower.apply(&r.req, v);
                 self.clients.observe(&r.req, &o);
                 let key = match o.status {
@@ -1049,6 +1070,10 @@ impl Soak {
             }
             let before = std::mem::take(&mut self.sim.partitioned);
             self.heal(&before);
+        }
+        if let Some(m) = &self.memo {
+            m.prefill_requests(&self.to_verify, self.cfg.verify_threads);
+            self.to_verify.clear();
         }
         self.sim.run_until(now + MS, 250_000);
         let now = self.sim.now;

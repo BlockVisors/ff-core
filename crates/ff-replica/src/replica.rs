@@ -1,3 +1,4 @@
+use crate::memo::VerifyMemo;
 use crate::msg::*;
 use ff_book::{Engine, Outcome, Verdict};
 use ff_wire::SignedRequest;
@@ -128,6 +129,8 @@ pub struct Replica {
     cfg: Config,
     key: SigningKey,
     peers: Vec<VerifyingKey>,
+    /// Simulation only: signature results shared with the other in-process replicas.
+    memo: Option<std::sync::Arc<VerifyMemo>>,
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
@@ -175,6 +178,17 @@ pub struct Replica {
 /// clock): skipped at τ_v, outside its signed validity window, bad signature, or valid. Every
 /// replica, follower and prover derives the same verdict from the same batch.
 pub fn verdict(r: &SignedRequest, skipped: bool, batch_time_ns: u64) -> Verdict {
+    verdict_with(r, skipped, batch_time_ns, None)
+}
+
+/// [`verdict`], with the signature check through the harness memo when one is given (the
+/// result is identical; see [`crate::memo`]).
+pub fn verdict_with(
+    r: &SignedRequest,
+    skipped: bool,
+    batch_time_ns: u64,
+    memo: Option<&VerifyMemo>,
+) -> Verdict {
     if skipped {
         return Verdict::Skipped;
     }
@@ -183,7 +197,7 @@ pub fn verdict(r: &SignedRequest, skipped: bool, batch_time_ns: u64) -> Verdict 
         Err(ff_wire::ExpiryError::TooFar) => return Verdict::ExpiryTooFar,
         Ok(()) => {}
     }
-    if r.verify() {
+    if memo.map_or_else(|| r.verify(), |m| m.request(r)) {
         Verdict::Valid
     } else {
         Verdict::Invalid
@@ -192,6 +206,14 @@ pub fn verdict(r: &SignedRequest, skipped: bool, batch_time_ns: u64) -> Verdict 
 
 pub fn quorum(n: u32) -> usize {
     (2 * ((n - 1) / 3) + 1) as usize
+}
+
+impl Replica {
+    /// Simulation only: share signature results with the other replicas in this process
+    /// (see [`crate::memo`]). Results are identical with or without it.
+    pub fn set_verify_memo(&mut self, memo: std::sync::Arc<VerifyMemo>) {
+        self.memo = Some(memo);
+    }
 }
 
 impl Replica {
@@ -220,6 +242,7 @@ impl Replica {
             cfg,
             key,
             peers,
+            memo: None,
             engine,
             epoch: 0,
             log: Vec::new(),
@@ -349,7 +372,12 @@ impl Replica {
         body.requests
             .iter()
             .zip(&body.skipped)
-            .map(|(r, &skip)| self.engine.apply(&r.req, verdict(r, skip, batch_time_ns)))
+            .map(|(r, &skip)| {
+                self.engine.apply(
+                    &r.req,
+                    verdict_with(r, skip, batch_time_ns, self.memo.as_deref()),
+                )
+            })
             .collect()
     }
 
@@ -499,7 +527,7 @@ impl Replica {
             shadow.revert_to(mark);
             let m2 = shadow.journal.producer_idx();
             for (r, &s) in alt.requests.iter().zip(&alt.skipped) {
-                shadow.apply(&r.req, verdict(r, s, batch_time));
+                shadow.apply(&r.req, verdict_with(r, s, batch_time, self.memo.as_deref()));
             }
             let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
             let h2 = BatchHeader {
@@ -544,7 +572,7 @@ impl Replica {
         if !self.is_leader()
             || v.epoch != self.epoch
             || v.batch_seq <= self.committed_seq()
-            || !v.verify(&self.peers)
+            || !v.verify_with(&self.peers, self.memo.as_deref())
         {
             return;
         }
@@ -596,7 +624,10 @@ impl Replica {
         shadow.revert_to(s.mark);
         let m2 = shadow.journal.producer_idx();
         for (r, &k) in alt.requests.iter().zip(&alt.skipped) {
-            shadow.apply(&r.req, verdict(r, k, s.header.batch_time_ns));
+            shadow.apply(
+                &r.req,
+                verdict_with(r, k, s.header.batch_time_ns, self.memo.as_deref()),
+            );
         }
         let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
         let h2 = BatchHeader {
@@ -776,7 +807,7 @@ impl Replica {
 
     fn on_prepare_qc(&mut self, qc: Qc, out: &mut Vec<(To, Msg)>) {
         if qc.phase != Phase::Prepare
-            || !qc.verify(&self.peers, quorum(self.cfg.n))
+            || !qc.verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
             || qc.batch_seq != self.committed_seq() + 1
         {
             return;
@@ -827,7 +858,9 @@ impl Replica {
     }
 
     fn on_commit_qc(&mut self, qc: Qc, from: u32, out: &mut Vec<(To, Msg)>) {
-        if qc.phase != Phase::Commit || !qc.verify(&self.peers, quorum(self.cfg.n)) {
+        if qc.phase != Phase::Commit
+            || !qc.verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
+        {
             return;
         }
         if qc.batch_seq <= self.committed_seq() {
@@ -932,7 +965,7 @@ impl Replica {
             .stable_checkpoint
             .as_ref()
             .is_some_and(|c| cv.batch_seq <= c.batch_seq)
-            || !cv.verify(&self.peers)
+            || !cv.verify_with(&self.peers, self.memo.as_deref())
         {
             return;
         }
@@ -1017,7 +1050,8 @@ impl Replica {
             self.view_changes.retain(|e, _| *e >= new_epoch);
             if let Some(b) = best {
                 if b.0.batch_seq == self.committed_seq() + 1
-                    && b.0.verify(&self.peers, quorum(self.cfg.n))
+                    && b.0
+                        .verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
                 {
                     self.locked = Some(b);
                 }
@@ -1073,7 +1107,7 @@ impl Replica {
             }
             if qc.phase != Phase::Commit
                 || qc.header_hash != h.hash()
-                || !qc.verify(&self.peers, quorum(self.cfg.n))
+                || !qc.verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
             {
                 return;
             }
@@ -1107,7 +1141,9 @@ impl Replica {
             .votes
             .iter()
             .filter(|v| {
-                v.batch_seq == c.batch_seq && v.state_root == c.state_root && v.verify(&self.peers)
+                v.batch_seq == c.batch_seq
+                    && v.state_root == c.state_root
+                    && v.verify_with(&self.peers, self.memo.as_deref())
             })
             .map(|v| v.voter)
             .collect::<BTreeSet<_>>()
