@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
-import { DEV_MODE, devSignIn, signOut } from "@/lib/auth";
+import { DEV_MODE, signOut, startSignIn } from "@/lib/auth";
 import type { User } from "@/lib/types";
 import { FutureFlashMark } from "./Mark";
 import { StatusStrip } from "./StatusStrip";
@@ -22,7 +22,7 @@ export const useActor = () => useContext(ActorCtx);
 const DEV_USERS = ["ops-admin", "operator-a", "operator-b", "approver-1", "approver-2", "approver-3", "viewer"];
 // ff:synthetic-end
 
-function SignIn({ onDone }: { onDone: () => void }) {
+function SignIn() {
   const [user, setUser] = useState("operator-a");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -30,11 +30,9 @@ function SignIn({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setErr(null);
     try {
-      await devSignIn(user);
-      onDone();
+      await startSignIn(DEV_MODE ? user : undefined);
     } catch (e) {
       setErr((e as Error).message);
-    } finally {
       setBusy(false);
     }
   };
@@ -64,7 +62,9 @@ function SignIn({ onDone }: { onDone: () => void }) {
               <p className="num text-[10px] text-ink-3">Dev build: a synthetic identity provider and a software passkey stand in for SSO and the hardware key.</p>
             </>
           ) : (
-            <p className="text-[12px]">Pilot sign-in goes through the organisation&apos;s identity provider. Its configuration is not part of this build.</p>
+            <button type="button" onClick={go} disabled={busy} className="cmd px-3 py-1.5 text-[11px] text-white disabled:opacity-50" style={{ background: "var(--accent-cyan)" }}>
+              {busy ? "Signing in…" : "Sign in with Google"}
+            </button>
           )}
           {err ? (
             <p role="alert" className="num text-[11px]" style={{ color: "var(--state-quarantine)" }}>
@@ -162,7 +162,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
         <StatusStrip />
-        <main className="flex-1 p-3">{!checked ? null : me ? children : <SignIn onDone={() => setGen((g) => g + 1)} />}</main>
+        <main className="flex-1 p-3">{path === "/signin/callback" ? children : !checked ? null : me ? children : <SignIn />}</main>
         <footer className="num border-t border-line px-4 py-2 text-[10px] text-ink-3">
           Internal build · confidential · private local environment (chain id 31337). Sign-in: SSO (OIDC) plus passkey; approvals signed in the approver's wallet.
         </footer>

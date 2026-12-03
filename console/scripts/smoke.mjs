@@ -1,4 +1,4 @@
-// Local smoke check: sign in (dev SSO + software passkey), open every view, assert the mandatory
+// Local smoke check: sign in (dev SSO code flow through the callback page + software passkey), open every view, assert the mandatory
 // elements render, run one proposal through a wallet-signed approval, fail on console errors,
 // and save screenshots (light and dark) to ./screenshots. Uses the machine's Playwright.
 // Usage: node scripts/smoke.mjs [baseUrl] [scale]

@@ -23,6 +23,7 @@
 //! `x-ff-csrf` header, which a cross-site form or script cannot add.
 
 pub mod auth;
+pub mod oidc_client;
 pub mod store;
 
 use axum::extract::{Path, Query, State};
@@ -691,6 +692,7 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/auth/enrollment", post(auth::enrollment))
         .route("/dev/idp/token", get(auth::dev_idp_token))
+        .route("/dev/idp/authorize", get(auth::dev_idp_authorize))
         .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state)
 }

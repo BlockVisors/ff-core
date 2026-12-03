@@ -68,7 +68,7 @@ Golden files changed:
 | # | Item | Detail | Next step |
 | :--- | :--- | :--- | :--- |
 | A-1 | **Closed (follow-up, below).** Telemetry reads need the session. | | |
-| A-2 | **OIDC authorization-code flow** | The API verifies an ID token the console hands it. The pilot should run the authorization-code flow with PKCE and exchange the code from the API's back channel. | Needs the pilot identity provider's endpoints and client credentials (dg / IT). |
+| A-2 | **Closed in code (follow-up, below).** Google Workspace, authorization-code flow with PKCE. | | Needs IT to register the console with Google (steps below). |
 | A-3 | **Closed (follow-up, below).** Auth state persists. | | |
 | A-4 | **Approver hardware wallet** | Approvals are ed25519 signatures by the ops keys; dev uses a software wallet. | Choose the device; integrate its signing in the console's `walletSign`. |
 | A-5 | **Closed (follow-up, below).** Bootstrap code for the first admin. | | |
@@ -119,3 +119,41 @@ fmt, clippy, the guardrail lint and the console typecheck are clean.
 
 Still open before a pilot: A-2 (authorization-code exchange with the real provider) and A-4
 (approver hardware wallet). Both need dg's or IT's input.
+
+## Follow-up: A-2, Google Workspace sign-in (2026-12-03)
+
+dg chose Google Workspace as the pilot identity provider.
+
+| Item | What changed | Evidence |
+| :--- | :--- | :--- |
+| **Authorization-code flow with PKCE** | `oidc/start` returns Google's authorization URL with a state, a nonce and an S256 PKCE challenge, and sets a five-minute HttpOnly `ff_oidc` cookie that binds the attempt to the browser. Google sends the browser to the console's `/signin/callback` page, which posts the code and state to `oidc/finish`. The API swaps the code for the ID token at Google's token endpoint with its client secret and the PKCE verifier, so the browser never holds a token. State and code are single use. A finish from another browser, or without the cookie, is refused. With Google configured, the browser can no longer hand over an ID token directly. | `dev_code_flow_binds_the_browser_and_checks_pkce`; `google_workspace_sign_in_with_rotating_keys` |
+| **Workspace domain only** | `FF_OIDC_HOSTED_DOMAIN` is required with Google. The ID token's `hd` claim must equal it exactly, so personal Google accounts and other organisations' accounts are refused even before the subject map is consulted. Google's scheme-less issuer spelling `accounts.google.com` is accepted alongside `https://accounts.google.com`. | `workspace_domain_and_issuer_spellings` |
+| **Signing keys refresh themselves** | The API reads Google's discovery document (its issuer must match, every endpoint must be HTTPS) and fetches keys from its `jwks_uri`. It refreshes them hourly, and early, at most every five minutes, when a token names a key it does not hold. A failed fetch keeps the last good keys. `FF_OIDC_JWKS_FILE` is now optional and pins keys for a provider that never rotates them. | `signing_key_refresh_policy`; the rotation case of `google_workspace_sign_in_with_rotating_keys` |
+| **Fails closed** | A wrong client secret, an unreachable provider or a non-HTTPS endpoint stops the sign-in; errors name Google's error code only, never the secret. Responses are capped at 256 KiB, requests time out after 10 seconds, and redirects are not followed. | `a_wrong_client_secret_or_unreachable_provider_fails_closed` |
+| **Unknown employees** | A Workspace account that the subject map does not list is refused with its Google subject in the message, so the person can send it to an admin to add. | Same test |
+| **Console** | Pilot shows "Sign in with Google". The new callback page finishes the sign-in, removes the code from the address bar, and asks for the enrollment code on a first pilot sign-in. Dev runs the same redirect flow through the synthetic provider. | Smoke check (dev code flow through the callback page) |
+
+The tests run against a local stand-in for Google over real HTTP on 127.0.0.1. The stand-in serves discovery, rotating keys and a token endpoint. Nothing in this build contacts Google.
+
+### Setup for IT (Google Workspace)
+
+1. In the company's Google Cloud organisation, open a project for the console. Under Google Auth Platform, set the audience to **Internal**, so only the organisation's accounts can sign in.
+2. Create an OAuth client of type **Web application**. Add one authorized redirect URI: `https://<console domain>/signin/callback`. The console needs only the `openid` and `email` scopes.
+3. Send dg the client ID. Put the client secret in a file on the API server, readable only by the API's user, and never in chat or email.
+4. On the API server, set:
+    - `FF_AUTH_MODE=pilot`
+    - `FF_OIDC_CLIENT_ID`
+    - `FF_OIDC_CLIENT_SECRET_FILE`
+    - `FF_OIDC_REDIRECT_URI` (the URI above)
+    - `FF_OIDC_HOSTED_DOMAIN` (the Workspace domain)
+    - `FF_OIDC_SUBJECTS_FILE`, `FF_RP_ID`, `FF_ORIGINS`, `FF_AUTH_STATE`
+    - `FF_BOOTSTRAP_ENROLLMENT` for the first admin
+    - Build the console with `NEXT_PUBLIC_FF_AUTH_MODE=pilot`.
+5. Allow the API server outbound HTTPS to `accounts.google.com`, `oauth2.googleapis.com` and `www.googleapis.com`.
+6. Each pilot user signs in once. The refusal shows their Google subject. An admin adds `"<subject>": "<console user>"` to the subject file and restarts the API.
+
+Still open before a pilot: A-4 (approver hardware wallet), and IT's registration above.
+
+166 Rust tests (6 new), 32 contract tests, 8 TypeScript SDK tests and 1 console unit test pass. fmt,
+clippy, the guardrail lint, the console typecheck and build are clean, and the smoke check passes
+through the new callback page.
