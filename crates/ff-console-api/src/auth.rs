@@ -581,7 +581,7 @@ pub async fn exit_challenge(
     Ok(Json(json!({
         "account": hex(&acct), "nonce": hex(&n), "expires_s": exp,
         "chain_id": c.chain_id, "origin": origin, "digest": hex(&d),
-        "sign": "EIP-191 personal_sign over the 32-byte digest",
+        "sign": "EIP-712 eth_signTypedData_v4; rebuild the typed data from these fields",
     })))
 }
 

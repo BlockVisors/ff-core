@@ -72,7 +72,7 @@ Golden files changed:
 | A-3 | **Closed (follow-up, below).** Auth state persists. | | |
 | A-4 | **Approver hardware wallet** | Approvals are ed25519 signatures by the ops keys; dev uses a software wallet. | Choose the device; integrate its signing in the console's `walletSign`. |
 | A-5 | **Closed (follow-up, below).** Bootstrap code for the first admin. | | |
-| A-6 | **Readable wallet prompt for exit sessions** | The wallet signs a 32-byte digest with `personal_sign`, which most wallets show as hex. The SDK checks the digest, but the user cannot read it. | Switch to EIP-712 typed data. |
+| A-6 | **Closed (follow-up, below).** Exit sessions use EIP-712 typed data. | | |
 | — | Dependency note | The `rsa` crate's timing advisory (RUSTSEC-2023-0071) concerns private-key operations. This code only verifies signatures with public keys. | None. |
 | H-1 follow-ups, T-1, T-2, P5-5, G-1 | Earlier items | Unchanged. | As in the earlier reports. |
 
@@ -92,3 +92,30 @@ with the cookie session through the console's proxy.
 Still open before a pilot: A-2 (authorization-code exchange with the real provider), A-4
 (approver hardware wallet) and A-6 (readable EIP-712 prompt for exit sessions). A-2 and A-4
 need dg's or IT's input.
+
+## Follow-up: A-6 closed (2026-12-03)
+
+| Item | What changed | Evidence |
+| :--- | :--- | :--- |
+| **A-6 Readable exit-session prompt** | The exit-session challenge is now EIP-712 typed data, signed with `eth_signTypedData_v4`. The wallet shows the domain "Future Flash" (version 1, with the chain) and an `AccountSession` with the action "Open an exit-path session", the serving origin, the account, the nonce and the expiry, instead of a hex digest. The SDK rebuilds the typed data from the challenge fields, checks the node's digest against its own before the wallet is asked, and checks after signing that the signature recovers to the account. The API accepts v as 27/28 or 0/1, since wallets return either. A `personal_sign` signature over the digest no longer opens a session. | `account_session_signature_binds_account_and_challenge`; `exit_path_from_latest_accepted_window`; TypeScript `session.test.ts`; `contracts/test/AccountSession.test.js` |
+| **Independent check** | ethers' own typed-data encoder gives the same domain separator, struct hash and digest as the Rust code, and an ethers wallet's `signTypedData` gives the golden signature byte for byte. | `contracts/test/AccountSession.test.js` against `sdk/golden/vectors.json` |
+
+Typed data:
+
+```text
+EIP712Domain(string name,string version,uint256 chainId)
+  name "Future Flash", version "1"
+AccountSession(string action,string origin,address account,bytes32 nonce,uint64 expires)
+  action "Open an exit-path session"
+```
+
+Interface change: the SDK's wallet hook for `exitSession` is now `TypedDataSign(typedData, digest)`,
+replacing `PersonalSign(digest)`. No console page opens exit sessions yet, so the console is
+unchanged. `sdk/golden/vectors.json` replaces the account-session `eip191` field with
+`domain_separator`, `struct_hash` and a reference `signature`.
+
+160 Rust tests, 32 contract tests (2 new), 8 TypeScript SDK tests and 1 console unit test pass.
+fmt, clippy, the guardrail lint and the console typecheck are clean.
+
+Still open before a pilot: A-2 (authorization-code exchange with the real provider) and A-4
+(approver hardware wallet). Both need dg's or IT's input.

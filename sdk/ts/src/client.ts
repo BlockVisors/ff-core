@@ -6,10 +6,14 @@
 import { toHex, type Bytes } from "./bytes.ts";
 import type { Address } from "./eth.ts";
 import { parseExitPath, verifyExitPath, type ExitPath } from "./exit.ts";
-import { checkAccountChallenge, type AccountChallenge } from "./session.ts";
+import { checkAccountChallenge, checkSessionSignature, type AccountChallenge, type AccountSessionTypedData } from "./session.ts";
 
-/** Wallet hook: EIP-191 personal_sign over 32 bytes, returning r‖s‖v (65 bytes). */
-export type PersonalSign = (digest32: Bytes) => Promise<Bytes>;
+/**
+ * Wallet hook: sign EIP-712 typed data (`eth_signTypedData_v4` with `typedData`), returning
+ * r‖s‖v (65 bytes). `digest` is the hash the signature must cover; a software signer can sign
+ * it directly.
+ */
+export type TypedDataSign = (typedData: AccountSessionTypedData, digest: Bytes) => Promise<Bytes>;
 
 export interface ApiError {
   error: string;
@@ -72,13 +76,13 @@ export class ConsoleApi {
   }
   /**
    * Open an exit-path session for `account`: fetch a challenge, check it (account, chain,
-   * origin, expiry and a locally computed digest), sign it with the account's key, and return
+   * origin, expiry and a locally computed digest), have the wallet sign the typed data, and return
    * the session token.
    */
-  async exitSession(account: Address, sign: PersonalSign, expect: { chainId: bigint; origin: string }): Promise<string> {
+  async exitSession(account: Address, sign: TypedDataSign, expect: { chainId: bigint; origin: string }): Promise<string> {
     const c = await this.req<AccountChallenge>("GET", `/api/v1/exit/challenge?account=${toHex(account)}`, undefined, "");
-    const digest = checkAccountChallenge(c, { account, ...expect, nowS: BigInt(Math.floor(Date.now() / 1000)) });
-    const sig = await sign(digest);
+    const { typedData, digest } = checkAccountChallenge(c, { account, ...expect, nowS: BigInt(Math.floor(Date.now() / 1000)) });
+    const sig = checkSessionSignature(digest, await sign(typedData, digest), account);
     const r = await this.req<{ token: string }>(
       "POST",
       "/api/v1/exit/session",

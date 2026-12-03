@@ -114,7 +114,7 @@ async fn account_session(s: &ff_console_api::Shared, key: &k256::ecdsa::SigningK
     .await;
     assert_eq!(st, StatusCode::OK, "{ch}");
     let d = hex32(ch["digest"].as_str().unwrap());
-    let sig = ff_settle::eth::sign_recoverable(key, &ff_settle::eth::eip191(&d));
+    let sig = ff_settle::eth::sign_recoverable(key, &d);
     let (st, r) = call(
         s,
         "POST",
@@ -490,11 +490,15 @@ async fn exit_path_from_latest_accepted_window() {
     .await;
     let d = hex32(ch["digest"].as_str().unwrap());
     let other = k256::ecdsa::SigningKey::from_slice(&[0x55; 32]).unwrap();
-    let bad = ff_settle::eth::sign_recoverable(&other, &ff_settle::eth::eip191(&d));
+    let bad = ff_settle::eth::sign_recoverable(&other, &d);
     let body = |sig: &[u8; 65]| json!({"account": account, "nonce": ch["nonce"], "expires_s": ch["expires_s"], "signature": ff_settle::eth::hex(sig)});
     let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&bad))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
-    let good = ff_settle::eth::sign_recoverable(&key3, &ff_settle::eth::eip191(&d));
+    // The old personal_sign form over the same digest is not the typed-data signature.
+    let legacy = ff_settle::eth::sign_recoverable(&key3, &ff_settle::eth::eip191(&d));
+    let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&legacy))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let good = ff_settle::eth::sign_recoverable(&key3, &d);
     let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&good))).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = call(&s, "POST", "/api/v1/exit/session", Some(body(&good))).await;

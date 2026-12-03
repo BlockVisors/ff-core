@@ -246,7 +246,14 @@ fn account_session_signature_binds_account_and_challenge() {
         &[3; 32],
         NOW + 300,
     );
-    let sig = ff_settle::eth::sign_recoverable(&k, &ff_settle::eth::eip191(&d));
+    let sig = ff_settle::eth::sign_recoverable(&k, &d);
+    let mut sig01 = sig;
+    sig01[64] -= 27;
+    assert!(account::verify(&d, &sig01, &a), "v as 0/1 is accepted");
+    assert!(
+        !account::verify(&ff_settle::eth::eip191(&d), &sig, &a),
+        "a personal_sign over the digest is not an EIP-712 signature"
+    );
     assert!(account::verify(&d, &sig, &a));
     assert!(!account::verify(&d, &sig, &other));
     let d2 = account::challenge_digest(
