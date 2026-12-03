@@ -121,6 +121,23 @@ tree it produces changed).
 
 | # | Item | Detail | Next step |
 | :--- | :--- | :--- | :--- |
-| G-1 | **Gateway memory scales with load × expiry** (reduced) | Entries are now compact, which saved 15 to 18 MiB in the soak. The cache still grows linearly with commit rate times client expiry: at the 60 s maximum and this load, about 1.2 million entries. | If clients use long expiries in production, cap the gateway's retention below `MAX_TTL_NS` and answer older duplicates with the receipt id only. |
+| G-1 | **Closed (follow-up, below).** Full receipts are kept for 10 seconds or 250,000 receipts; older duplicates are answered with the receipt id. | | |
 | A9 | Circuit expiry and forced-verdict constraints | Specified above; enforced natively only. | With the step circuit. |
 | H-2, T-1, T-2, P5-5, P5-6 | Earlier items | Unchanged. | As in the earlier reports. |
+
+## Follow-up: G-1, gateway retention cap (2026-12-03)
+
+The gateway now keeps the full receipt only for the first 10 seconds after commit, and for at most 250,000 receipts. After that it keeps a stub of the request digest, batch sequence and outcome until the batch's requests expire. A byte-identical retry that hits a stub is answered `DuplicateCommittedId` with the receipt id (the request digest), batch and outcome. The client still learns that its request committed, and how. Stubs need no per-request expiry index; they go a batch at a time once batch time passes the batch's latest expiry.
+
+Measured with `cargo run --release -p ff-soak --example gateway_memory -- <expiry_s> <full|capped>`. It feeds the gateway about 16,700 receipts a second in 10 ms batches, the soak's commit rate, and reports peak resident memory above the starting point.
+
+| Client expiry | Full cache | With the cap | Receipts answerable | Of those, full |
+| :--- | ---: | ---: | ---: | ---: |
+| 5 s (the soak's) | 22.8 MiB | 22.8 MiB | 83,667 | 83,667 |
+| 60 s (the maximum) | 251.1 MiB | 157.4 MiB | 1,002,167 | 167,167 |
+
+At the 60-second maximum the cap saves 94 MiB (37%) and every duplicate is still answered. At today's 5-second expiry nothing changes. A 30-second soak on main and on this branch gives identical reports: the same final state root, 496,949 committed requests, 14 duplicates answered, 6 client time-outs and a gateway peak of 99,908 receipts. Only wall time differs. The soak report gains `gateway_duplicates_by_id`.
+
+Both limits are `Limits` fields. A lower full-retention time saves more memory at long expiries but answers more retries by id only. The memory figures are from the dev VM, not reference hardware.
+
+Tests: `retention_cap_answers_older_duplicates_by_id` and `short_expiries_leave_no_bookkeeping`. 168 Rust tests pass (2 new). fmt, clippy (no new warnings) and the guardrail lint are clean.
