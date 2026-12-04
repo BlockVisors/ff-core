@@ -568,3 +568,201 @@ fn unspent_set_pruned_after_expiry() {
     }
     assert_safety(&s);
 }
+
+// ---- S3: replicas check a proposed proof window against their own state before signing ----
+
+use ff_replica::attest::{Attestor, Refusal, SettlementView, ViewFn};
+use ff_settle::eth::{address_of, Address};
+use ff_settle::exit_tree::{ExitEntry, ExitTree};
+use ff_settle::pi::{verify_cert, PublicInputs};
+
+// ff:synthetic-begin: synthetic settlement keys and addresses for the attestation tests.
+fn settle_key(i: u8) -> SigningKey {
+    SigningKey::from_slice(&[i + 0x41; 32]).unwrap()
+}
+const VERIFIER: Address = [0x5e; 20];
+fn account(a: u32) -> Address {
+    let mut x = [0xacu8; 20];
+    x[16..].copy_from_slice(&a.to_be_bytes());
+    x
+}
+fn token(asset: u8) -> Address {
+    let mut x = [0u8; 20];
+    x[0] = 0x70;
+    x[19] = asset;
+    x
+}
+// ff:synthetic-end
+
+fn capture(e: &Engine) -> Vec<u128> {
+    let mut v = Vec::new();
+    for a in 1..=16 {
+        for asset in 0..2u8 {
+            let (av, lk) = e.balance(a, asset);
+            v.extend([av as u128, lk as u128]);
+        }
+    }
+    v.extend((0..2u8).map(|a| e.total(a)));
+    v
+}
+
+fn derive(c: &[u128]) -> SettlementView {
+    let mut entries = Vec::new();
+    for a in 0..16usize {
+        for asset in 0..2usize {
+            entries.push(ExitEntry {
+                account: account(a as u32 + 1),
+                token: token(asset as u8),
+                domain: 1,
+                available: c[a * 4 + asset * 2],
+                locked: c[a * 4 + asset * 2 + 1],
+            });
+        }
+    }
+    SettlementView {
+        exit_root: ExitTree::build(entries).root(),
+        domain_totals: c[64..].to_vec(),
+        deposit_chain_head: [0; 32],
+        withdrawal_chain_head: [0; 32],
+        forced_covered: [0; 32],
+        forced_processed: 0,
+    }
+}
+
+fn attestor(i: u8, keep: usize) -> Attestor {
+    Attestor::new(
+        settle_key(i),
+        31_337,
+        VERIFIER,
+        ViewFn {
+            capture: Box::new(capture),
+            derive: Box::new(derive),
+        },
+        keep,
+    )
+}
+
+/// A drained 4-replica run with attestors; returns the sim and window 1 = batches 1..=last as
+/// the follower would build it.
+fn attested_run(keep: [usize; 4]) -> (Sim, PublicInputs) {
+    let reqs = workload(2_000, 3);
+    let mut s = sim(5, &[]);
+    for (i, r) in s.replicas.iter_mut().enumerate() {
+        r.set_attestor(attestor(i as u8, keep[i]));
+    }
+    feed(&mut s, &reqs, 20, 100);
+    s.run_until(s.now + 300 * MS, 250_000);
+    let last = s.replicas[0].committed_seq();
+    assert!(last > 10);
+    assert!(s.replicas.iter().all(|r| r.committed_seq() == last));
+    let r = &s.replicas[0];
+    let view = derive(&capture(&r.engine));
+    let pi = PublicInputs {
+        chain_id: 31_337,
+        verifier: VERIFIER,
+        window_id: 1,
+        first_batch_seq: 1,
+        last_batch_seq: last,
+        sigma_prev: engine().state_root(),
+        sigma_next: r.engine.state_root(),
+        batch_chain_commitment: r.batch(last).unwrap().0.batch_chain_commitment,
+        deposit_chain_head: [0; 32],
+        withdrawal_chain_head: [0; 32],
+        exit_root: view.exit_root,
+        domain_totals: view.domain_totals,
+        forced_covered: [0; 32],
+        forced_processed: 0,
+    };
+    (s, pi)
+}
+
+#[test]
+fn replicas_sign_a_window_that_matches_their_own_state() {
+    let (mut s, pi) = attested_run([4_096; 4]);
+    let sigs: Vec<[u8; 65]> = s
+        .replicas
+        .iter_mut()
+        .map(|r| r.attest_window(&pi).expect("honest window"))
+        .collect();
+    let members: Vec<Address> = (0..4)
+        .map(|i| address_of(settle_key(i).verifying_key()))
+        .collect();
+    assert_eq!(verify_cert(&pi, &sigs, &members, 1), Ok(4));
+    // Asking again for the same inputs is not equivocation.
+    assert_eq!(s.replicas[0].attest_window(&pi), Ok(sigs[0]));
+}
+
+#[test]
+fn replicas_refuse_windows_that_differ_from_their_state() {
+    let (mut s, pi) = attested_run([4_096; 4]);
+    let r = &mut s.replicas[1];
+    let bad = |f: &dyn Fn(&mut PublicInputs)| {
+        let mut p = pi.clone();
+        f(&mut p);
+        p
+    };
+    let cases: Vec<(PublicInputs, Refusal)> = vec![
+        (
+            bad(&|p| p.exit_root[0] ^= 1),
+            Refusal::Mismatch("exit_root"),
+        ),
+        (
+            bad(&|p| p.sigma_next[3] ^= 1),
+            Refusal::Mismatch("sigma_next"),
+        ),
+        (
+            bad(&|p| p.sigma_prev[3] ^= 1),
+            Refusal::Mismatch("sigma_prev"),
+        ),
+        (
+            bad(&|p| p.batch_chain_commitment[0] ^= 1),
+            Refusal::Mismatch("batch_chain_commitment"),
+        ),
+        (
+            bad(&|p| p.domain_totals[1] += 1),
+            Refusal::Mismatch("domain_totals"),
+        ),
+        (
+            bad(&|p| p.forced_processed = 1),
+            Refusal::Mismatch("forced_processed"),
+        ),
+        (
+            bad(&|p| p.last_batch_seq -= 1),
+            Refusal::Mismatch("sigma_next"),
+        ),
+        (bad(&|p| p.chain_id = 1), Refusal::WrongChain),
+        (bad(&|p| p.verifier[0] ^= 1), Refusal::WrongChain),
+        (
+            bad(&|p| p.first_batch_seq = p.last_batch_seq + 1),
+            Refusal::BadRange,
+        ),
+        (bad(&|p| p.last_batch_seq += 1), Refusal::NotYet),
+    ];
+    for (p, want) in cases {
+        assert_eq!(r.attest_window(&p), Err(want));
+    }
+    let refusals = r.attestor().unwrap().refusals;
+    assert_eq!(refusals, 10, "NotYet is not counted as a refusal");
+
+    // After signing window 1, a different window 1 is equivocation, and window 2 must start
+    // right after it.
+    r.attest_window(&pi).expect("honest window");
+    assert_eq!(
+        r.attest_window(&bad(&|p| p.exit_root[0] ^= 1)),
+        Err(Refusal::Equivocation)
+    );
+    let w2 = bad(&|p| {
+        p.window_id = 2;
+        p.first_batch_seq = p.last_batch_seq;
+    });
+    assert_eq!(r.attest_window(&w2), Err(Refusal::Discontinuous));
+}
+
+#[test]
+fn replica_without_a_record_abstains() {
+    // Replica 2 keeps only the last 4 batches, so it has no record of the state before batch 1.
+    let (mut s, pi) = attested_run([4_096, 4_096, 4, 4_096]);
+    assert_eq!(s.replicas[2].attestor().unwrap().records(), 4);
+    assert_eq!(s.replicas[2].attest_window(&pi), Err(Refusal::Unavailable));
+    assert!(s.replicas[0].attest_window(&pi).is_ok());
+}

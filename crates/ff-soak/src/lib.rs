@@ -26,6 +26,7 @@ use ed25519_dalek::SigningKey as EdKey;
 use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
+use ff_replica::attest::{Attestor, Refusal, SettlementView, ViewFn};
 use ff_replica::gateway::{Gateway, Reply};
 use ff_replica::msg::{BatchBody, BatchHeader, Qc};
 use ff_replica::receipt::{Finality, FinalityReceipt, Global};
@@ -35,7 +36,7 @@ use ff_replica::Replica;
 use ff_settle::eth::{address_of, hex, keccak, Address};
 use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
-use ff_settle::pi::{sign_window, verify_cert, PublicInputs};
+use ff_settle::pi::{verify_cert, PublicInputs};
 use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
 use ff_telemetry::export::Snapshot;
 use ff_wire::{Request, SignedRequest};
@@ -182,6 +183,80 @@ fn token_address(asset: u8) -> Address {
     x
 }
 
+/// Proof-window verifier address on the local chain (synthetic).
+const VERIFIER: Address = [0x5e; 20];
+/// Committed batches whose settlement state each replica keeps on record for window checks:
+/// a window spans about 1,000 batches under the default load, plus the lag of a partitioned
+/// replica.
+const ATTEST_RECORDS: usize = 4_096;
+
+/// Exit-tree entries for every trader and asset, from an engine's balances. `accounts[a - 1]` is
+/// the settlement address of trader `a`.
+fn exit_entries(engine: &Engine, accounts: &[Address]) -> Vec<ExitEntry> {
+    let mut entries = Vec::with_capacity(accounts.len() * ASSETS.len());
+    for (i, acct) in accounts.iter().enumerate() {
+        for &asset in &ASSETS {
+            let (avail, locked) = engine.balance(i as u32 + 1, asset);
+            entries.push(ExitEntry {
+                account: *acct,
+                token: token_address(asset),
+                domain: 1,
+                available: avail as u128,
+                locked: locked as u128,
+            });
+        }
+    }
+    entries
+}
+
+/// What a replica copies out of its engine after each committed batch: per trader and asset,
+/// (available, locked), then the per-asset totals.
+fn settlement_capture(engine: &Engine) -> Vec<u128> {
+    let mut v = Vec::with_capacity(TRADERS as usize * ASSETS.len() * 2 + ASSETS.len());
+    for a in 1..=TRADERS {
+        for &asset in &ASSETS {
+            let (avail, locked) = engine.balance(a, asset);
+            v.push(avail as u128);
+            v.push(locked as u128);
+        }
+    }
+    v.extend(ASSETS.iter().map(|&a| engine.total(a)));
+    v
+}
+
+/// The settlement view a replica derives from a capture when it checks a window. The soak has
+/// no deposit or withdrawal chain and no forced-inclusion queue, so those inputs are zero.
+fn settlement_view(capture: &[u128], accounts: &[Address]) -> SettlementView {
+    let per = ASSETS.len() * 2;
+    let mut entries = Vec::with_capacity(accounts.len() * ASSETS.len());
+    for (i, acct) in accounts.iter().enumerate() {
+        for (j, &asset) in ASSETS.iter().enumerate() {
+            entries.push(ExitEntry {
+                account: *acct,
+                token: token_address(asset),
+                domain: 1,
+                available: capture[i * per + 2 * j],
+                locked: capture[i * per + 2 * j + 1],
+            });
+        }
+    }
+    SettlementView {
+        exit_root: ExitTree::build(entries).root(),
+        domain_totals: capture[accounts.len() * per..].to_vec(),
+        deposit_chain_head: [0; 32],
+        withdrawal_chain_head: [0; 32],
+        forced_covered: [0; 32],
+        forced_processed: 0,
+    }
+}
+
+/// A closed window waiting for 2f+1 replica signatures.
+struct AwaitingCert {
+    pi: PublicInputs,
+    sigs: Vec<[u8; 65]>,
+    answered: [bool; 4],
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct FirewallCounters {
     pub inspected: u64,
@@ -236,6 +311,11 @@ pub struct Violations {
     pub receipts_lost: u64,
     /// Stretches of `STALL_MS` under load with no request committed (liveness).
     pub liveness_stall: u64,
+    /// A replica refused a window the follower built (its own state differs, equivocation, or
+    /// a gap between consecutive windows). Honest replicas never refuse.
+    pub window_attest_refused: u64,
+    /// A window every replica answered without 2f+1 signatures.
+    pub window_quorum_missed: u64,
 }
 
 impl Violations {
@@ -252,6 +332,8 @@ impl Violations {
             + self.batch_seq_gap
             + self.receipts_lost
             + self.liveness_stall
+            + self.window_attest_refused
+            + self.window_quorum_missed
     }
 }
 
@@ -390,6 +472,11 @@ pub struct Soak {
     /// Batches a replica pruned or skipped (checkpoint install) before the cross-replica header
     /// check reached them. Coverage gap, not a safety violation: state roots are still compared.
     pub unchecked_batches: u64,
+    accounts: Vec<Address>,
+    awaiting_cert: VecDeque<AwaitingCert>,
+    /// Replica answers of `Unavailable` (no record for a needed batch: skipped by a checkpoint
+    /// install, or pruned). The replica abstains; the others can still certify.
+    pub attest_abstained: u64,
     /// Hot-path counters for the exporter (Arch §6.14).
     pub hot: HotPath,
     pub elapsed_ms: u64,
@@ -421,6 +508,22 @@ impl Soak {
                 r
             })
             .collect();
+        let accounts: std::sync::Arc<Vec<Address>> =
+            std::sync::Arc::new((1..=TRADERS).map(account_address).collect());
+        let mut reps: Vec<Replica> = reps;
+        for (i, r) in reps.iter_mut().enumerate() {
+            let accts = accounts.clone();
+            r.set_attestor(Attestor::new(
+                settle_key(i as u8),
+                CHAIN_ID,
+                VERIFIER,
+                ViewFn {
+                    capture: Box::new(settlement_capture),
+                    derive: Box::new(move |c: &[u128]| settlement_view(c, &accts)),
+                },
+                ATTEST_RECORDS,
+            ));
+        }
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
         let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
@@ -477,7 +580,10 @@ impl Soak {
             open_transitions: 0,
             open_since: None,
             settle_members,
-            verifier: [0x5e; 20],
+            verifier: VERIFIER,
+            accounts: (*accounts).clone(),
+            awaiting_cert: VecDeque::new(),
+            attest_abstained: 0,
             violations: Violations::default(),
             submitted: 0,
             committed_requests: 0,
@@ -849,19 +955,7 @@ impl Soak {
             self.violations.batch_seq_gap += 1;
             return;
         };
-        let mut entries = Vec::new();
-        for a in 1..=TRADERS {
-            for &asset in &ASSETS {
-                let (avail, locked) = self.follower.balance(a, asset);
-                entries.push(ExitEntry {
-                    account: account_address(a),
-                    token: token_address(asset),
-                    domain: 1,
-                    available: avail as u128,
-                    locked: locked as u128,
-                });
-            }
-        }
+        let entries = exit_entries(&self.follower, &self.accounts);
         let tree = ExitTree::build(entries.clone());
         let sample = (c.window_id % TRADERS as u64) as u32 + 1;
         let idx = tree
@@ -890,19 +984,6 @@ impl Soak {
             forced_covered: [0; 32],
             forced_processed: 0,
         };
-        // 2f+1 = 3 of 4 replicas sign; which three rotates with the window id.
-        let skip = (c.window_id % 4) as u8;
-        let sigs: Vec<[u8; 65]> = (0..4u8)
-            .filter(|&i| i != skip)
-            .map(|i| sign_window(&settle_key(i), &pi))
-            .collect();
-        let signers = match verify_cert(&pi, &sigs, &self.settle_members, 1) {
-            Ok(n) => n,
-            Err(_) => {
-                self.violations.cert_rejected += 1;
-                0
-            }
-        };
         self.exits
             .closed(c.window_id, c.last_batch_seq, pi.hash(), tree);
         // Roots older than this window are no longer needed for public inputs; keep a margin
@@ -930,15 +1011,76 @@ impl Soak {
             closed_ns: c.closed_ns,
             pi_hash: hex(&pi.hash()),
             exit_root: hex(&pi.exit_root),
-            cert_signers: signers,
+            cert_signers: 0,
             accepted_ns: None,
             l1_tx: None,
         });
         while self.windows.len() > WINDOWS_KEPT {
             self.windows.pop_front();
         }
-        self.pending_accept
-            .push_back((now + self.cfg.l1_delay_ms * MS, c.window_id));
+        // The replicas check the follower's public inputs against their own state and sign;
+        // the certificate goes to L1 once 2f+1 have signed (`collect_certs`).
+        self.awaiting_cert.push_back(AwaitingCert {
+            pi,
+            sigs: Vec::new(),
+            answered: [false; 4],
+        });
+        self.collect_certs(now);
+    }
+
+    /// Asks each replica that has not answered yet to attest the oldest waiting windows, in
+    /// window order. A window goes to the modeled L1 once 2f+1 replicas have signed it.
+    fn collect_certs(&mut self, now: u64) {
+        while let Some(w) = self.awaiting_cert.front_mut() {
+            for (i, r) in self.sim.replicas.iter_mut().enumerate() {
+                if w.answered[i] || w.sigs.len() >= 3 {
+                    continue;
+                }
+                match r.attest_window(&w.pi) {
+                    Ok(sig) => {
+                        w.sigs.push(sig);
+                        w.answered[i] = true;
+                    }
+                    Err(Refusal::NotYet) => {}
+                    Err(Refusal::Unavailable) => {
+                        self.attest_abstained += 1;
+                        w.answered[i] = true;
+                    }
+                    Err(_) => {
+                        self.violations.window_attest_refused += 1;
+                        w.answered[i] = true;
+                    }
+                }
+            }
+            if w.sigs.len() < 3 {
+                if w.answered.iter().all(|&a| a) {
+                    self.violations.window_quorum_missed += 1;
+                    self.awaiting_cert.pop_front();
+                    continue;
+                }
+                return;
+            }
+            let w = self.awaiting_cert.pop_front().expect("front");
+            let signers = match verify_cert(&w.pi, &w.sigs, &self.settle_members, 1) {
+                Ok(n) => n,
+                Err(_) => {
+                    self.violations.cert_rejected += 1;
+                    0
+                }
+            };
+            if let Some(row) = self
+                .windows
+                .iter_mut()
+                .rev()
+                .find(|r| r.window_id == w.pi.window_id)
+            {
+                row.cert_signers = signers;
+            }
+            if signers > 0 {
+                self.pending_accept
+                    .push_back((now + self.cfg.l1_delay_ms * MS, w.pi.window_id));
+            }
+        }
     }
 
     fn accept_windows(&mut self, now: u64) {
@@ -1078,6 +1220,7 @@ impl Soak {
         self.sim.run_until(now + MS, 250_000);
         let now = self.sim.now;
         self.follow(now);
+        self.collect_certs(now);
         self.accept_windows(now);
         if ms % 100 == 0 {
             self.check_safety();
@@ -1163,6 +1306,13 @@ impl Soak {
                 .map(|r| r.checkpoint_installs)
                 .collect(),
             unchecked_batches: self.unchecked_batches,
+            window_signatures: self
+                .sim
+                .replicas
+                .iter()
+                .map(|r| r.attestor().map_or(0, |a| a.signatures))
+                .collect(),
+            window_attest_abstained: self.attest_abstained,
             retained: self.sim.replicas.iter().map(|r| r.retained()).collect(),
             sim_commit_latency_us: [p50 / 1_000, p99 / 1_000, max / 1_000],
             rss_bytes: self.rss_samples.clone(),
@@ -1492,6 +1642,10 @@ pub struct Report {
     pub checkpoint_installs: Vec<u64>,
     /// Batches pruned before the cross-replica header check reached them (coverage, not safety).
     pub unchecked_batches: u64,
+    /// Window signatures each replica gave after checking the public inputs against its own
+    /// state (S3), and answers where a replica abstained for lack of a record.
+    pub window_signatures: Vec<u64>,
+    pub window_attest_abstained: u64,
     /// Per replica at the end of the run: [log batches, receipts, request digests, roots,
     /// vote sets, snapshots, unspent requests].
     pub retained: Vec<[usize; 7]>,

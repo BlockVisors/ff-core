@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 ff-book = { workspace = true }
+ff-settle = { workspace = true }
 ff-wire = { workspace = true }
 sha2 = { workspace = true }
 k256 = { workspace = true }

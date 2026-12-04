@@ -131,13 +131,15 @@ pub struct Replica {
     peers: Vec<VerifyingKey>,
     /// Simulation only: signature results shared with the other in-process replicas.
     memo: Option<std::sync::Arc<VerifyMemo>>,
+    /// Window attestation (S3); `None` unless set.
+    pub(crate) attestor: Option<crate::attest::Attestor>,
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
     /// batch_seq of the last pruned batch: `log[i]` holds batch `log_base + i + 1`.
     log_base: u64,
     last_header_hash: [u8; 32],
-    chain: [u8; 32],
+    pub(crate) chain: [u8; 32],
     spec: Option<Spec>,
     locked: Option<(Qc, BatchHeader, BatchBody)>,
     votes: BTreeMap<(u8, u64, [u8; 32]), BTreeMap<u32, Vote>>,
@@ -243,6 +245,7 @@ impl Replica {
             key,
             peers,
             memo: None,
+            attestor: None,
             engine,
             epoch: 0,
             log: Vec::new(),
@@ -940,6 +943,9 @@ impl Replica {
         self.progress_mark = true;
         let root = self.engine.state_root();
         self.roots.push((seq, root));
+        if let Some(a) = self.attestor.as_mut() {
+            a.record(seq, root, self.chain, &self.engine);
+        }
         if seq % self.cfg.checkpoint_every == 0 {
             let image = self
                 .engine
