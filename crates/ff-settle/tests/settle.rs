@@ -324,3 +324,45 @@ fn incremental_exit_tree_matches_full_rebuild() {
     }
     // ff:synthetic-end
 }
+
+#[test]
+fn batched_exit_tree_update_matches_full_rebuild() {
+    use ff_settle::exit_tree::{ExitEntry, ExitTree};
+    // ff:synthetic-begin: synthetic accounts and balances.
+    for n in [1usize, 2, 3, 7, 32, 33, 100, 1_000] {
+        let mut entries: Vec<ExitEntry> = (0..n)
+            .map(|i| ExitEntry {
+                account: [(i % 251) as u8 + 1; 20],
+                token: [(i / 251) as u8 + 0x70; 20],
+                domain: 1,
+                available: i as u128,
+                locked: 0,
+            })
+            .collect();
+        let mut t = ExitTree::build(entries.clone());
+        let mut x = 0x5eed_u64 ^ n as u64;
+        for step in 0..100u64 {
+            let mut changes = Vec::new();
+            for _ in 0..(step % 9) {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let i = (x >> 33) as usize % n;
+                let (av, lk) = ((x >> 7) as u128 % 1_000, step as u128 % 2);
+                let idx = t
+                    .find(&entries[i].account, &entries[i].token, 1)
+                    .expect("present");
+                changes.push((idx, av, lk));
+                entries[i].available = av;
+                entries[i].locked = lk;
+            }
+            t.set_balances(&changes);
+            assert_eq!(
+                t.root(),
+                ExitTree::build(entries.clone()).root(),
+                "n={n} step={step}"
+            );
+        }
+    }
+    // ff:synthetic-end
+}

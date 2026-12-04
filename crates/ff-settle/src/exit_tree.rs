@@ -120,6 +120,45 @@ impl ExitTree {
         }
     }
 
+    /// Applies several balance changes and rehashes each affected node once: a parent shared by
+    /// several changed leaves is hashed once per call, not once per leaf. Equivalent to calling
+    /// [`ExitTree::set_balance`] for each change in order (a later change to the same index
+    /// wins).
+    pub fn set_balances(&mut self, changes: &[(usize, u128, u128)]) {
+        let mut dirty: Vec<usize> = Vec::with_capacity(changes.len());
+        for &(idx, available, locked) in changes {
+            let e = &mut self.entries[idx];
+            if e.available == available && e.locked == locked {
+                continue;
+            }
+            e.available = available;
+            e.locked = locked;
+            dirty.push(idx);
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        for &i in &dirty {
+            self.levels[0][i] = leaf(&self.entries[i]);
+        }
+        for lv in 1..self.levels.len() {
+            if dirty.is_empty() {
+                break;
+            }
+            for d in dirty.iter_mut() {
+                *d /= 2;
+            }
+            dirty.dedup();
+            for &i in &dirty {
+                let below = &self.levels[lv - 1];
+                let h = match below.get(2 * i + 1) {
+                    Some(b) => node(&below[2 * i], b),
+                    None => below[2 * i],
+                };
+                self.levels[lv][i] = h;
+            }
+        }
+    }
+
     pub fn find(&self, account: &Address, token: &Address, domain: u32) -> Option<usize> {
         self.entries
             .iter()
