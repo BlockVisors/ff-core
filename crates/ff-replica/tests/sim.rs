@@ -571,7 +571,7 @@ fn unspent_set_pruned_after_expiry() {
 
 // ---- S3: replicas check a proposed proof window against their own state before signing ----
 
-use ff_replica::attest::{Attestor, Refusal, SettlementView, ViewFn};
+use ff_replica::attest::{Attestor, ExitTreeTracker, Refusal, SettlementView};
 use ff_settle::eth::{address_of, Address};
 use ff_settle::exit_tree::{ExitEntry, ExitTree};
 use ff_settle::pi::{verify_cert, PublicInputs};
@@ -594,34 +594,24 @@ fn token(asset: u8) -> Address {
 }
 // ff:synthetic-end
 
-fn capture(e: &Engine) -> Vec<u128> {
-    let mut v = Vec::new();
-    for a in 1..=16 {
+fn view_of(e: &Engine) -> SettlementView {
+    // Full rebuild, independent of the replica's incremental tracker.
+    let mut entries = Vec::new();
+    for a in 1..=16u32 {
         for asset in 0..2u8 {
             let (av, lk) = e.balance(a, asset);
-            v.extend([av as u128, lk as u128]);
-        }
-    }
-    v.extend((0..2u8).map(|a| e.total(a)));
-    v
-}
-
-fn derive(c: &[u128]) -> SettlementView {
-    let mut entries = Vec::new();
-    for a in 0..16usize {
-        for asset in 0..2usize {
             entries.push(ExitEntry {
-                account: account(a as u32 + 1),
-                token: token(asset as u8),
+                account: account(a),
+                token: token(asset),
                 domain: 1,
-                available: c[a * 4 + asset * 2],
-                locked: c[a * 4 + asset * 2 + 1],
+                available: av as u128,
+                locked: lk as u128,
             });
         }
     }
     SettlementView {
         exit_root: ExitTree::build(entries).root(),
-        domain_totals: c[64..].to_vec(),
+        domain_totals: (0..2u8).map(|a| e.total(a)).collect(),
         deposit_chain_head: [0; 32],
         withdrawal_chain_head: [0; 32],
         forced_covered: [0; 32],
@@ -634,10 +624,11 @@ fn attestor(i: u8, keep: usize) -> Attestor {
         settle_key(i),
         31_337,
         VERIFIER,
-        ViewFn {
-            capture: Box::new(capture),
-            derive: Box::new(derive),
-        },
+        Box::new(ExitTreeTracker::new(
+            (1..=16).map(|a| (a, account(a))).collect(),
+            (0..2u8).map(|a| (a, token(a))).collect(),
+            1,
+        )),
         keep,
     )
 }
@@ -656,7 +647,7 @@ fn attested_run(keep: [usize; 4]) -> (Sim, PublicInputs) {
     assert!(last > 10);
     assert!(s.replicas.iter().all(|r| r.committed_seq() == last));
     let r = &s.replicas[0];
-    let view = derive(&capture(&r.engine));
+    let view = view_of(&r.engine);
     let pi = PublicInputs {
         chain_id: 31_337,
         verifier: VERIFIER,

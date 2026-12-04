@@ -944,7 +944,8 @@ impl Replica {
         let root = self.engine.state_root();
         self.roots.push((seq, root));
         if let Some(a) = self.attestor.as_mut() {
-            a.record(seq, root, self.chain, &self.engine);
+            let body = &self.log.last().expect("just pushed").1;
+            a.record(seq, root, self.chain, &self.engine, Some((body, &outcomes)));
         }
         if seq % self.cfg.checkpoint_every == 0 {
             let image = self
@@ -1164,6 +1165,9 @@ impl Replica {
         self.spec = None;
         self.engine = Engine::from_image(&c.snapshot, self.engine.journal.capacity());
         self.chain = c.chain;
+        if let Some(a) = self.attestor.as_mut() {
+            a.record(c.batch_seq, c.state_root, c.chain, &self.engine, None);
+        }
         self.last_header_hash = c.header_hash;
         self.log.clear();
         self.log_base = c.batch_seq;

@@ -95,6 +95,31 @@ impl ExitTree {
         p
     }
 
+    /// Changes the balances of entry `idx` and recomputes only its path to the root:
+    /// O(log n) hashes. Entries are ordered by (account, token, domain), which are unique, so a
+    /// balance change never moves an entry and the result equals [`ExitTree::build`] over the
+    /// updated entries.
+    pub fn set_balance(&mut self, idx: usize, available: u128, locked: u128) {
+        let e = &mut self.entries[idx];
+        if e.available == available && e.locked == locked {
+            return;
+        }
+        e.available = available;
+        e.locked = locked;
+        let mut i = idx;
+        self.levels[0][i] = leaf(e);
+        for lv in 1..self.levels.len() {
+            let below = &self.levels[lv - 1];
+            let left = i & !1;
+            let h = match below.get(left + 1) {
+                Some(b) => node(&below[left], b),
+                None => below[left],
+            };
+            i /= 2;
+            self.levels[lv][i] = h;
+        }
+    }
+
     pub fn find(&self, account: &Address, token: &Address, domain: u32) -> Option<usize> {
         self.entries
             .iter()

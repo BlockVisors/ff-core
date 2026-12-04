@@ -14,11 +14,15 @@
 //!   window it signs starts right after the last window it signed when the ids are consecutive.
 //!
 //! The replica records its settlement state after every committed batch, for a bounded number of
-//! batches, so a check never needs the engine to rewind. A replica that skipped batches by
-//! installing a checkpoint has no record for them and abstains from windows that need one.
+//! batches, so a check never needs the engine to rewind. The state comes from a
+//! [`SettlementTracker`], which keeps the exit tree incrementally: per batch it updates only the
+//! accounts the batch touched, so a record is a root and the totals, whatever the number of
+//! accounts. A replica that skipped batches by installing a checkpoint has no record for them and
+//! abstains from windows that need one; its tracker rebuilds from the installed state.
 
+use crate::msg::BatchBody;
 use crate::Replica;
-use ff_book::Engine;
+use ff_book::{Engine, Outcome};
 use ff_settle::eth::Address;
 use ff_settle::pi::{sign_window, PublicInputs};
 use k256::ecdsa::SigningKey;
@@ -35,22 +39,26 @@ pub struct SettlementView {
     pub forced_processed: u64,
 }
 
-/// How a replica derives its [`SettlementView`] (account and token addressing live outside the
-/// replica). It runs in two parts so the per-batch cost stays small: `capture` copies what the
-/// view needs out of the engine after every committed batch (balances, totals), and `derive`
-/// builds the view (the exit tree) from a capture only when a window is checked.
-pub struct ViewFn {
-    pub capture: CaptureFn,
-    pub derive: DeriveFn,
+/// Keeps a replica's [`SettlementView`] up to date as batches commit. Account and token
+/// addressing live outside the replica, in the tracker the operator supplies.
+pub trait SettlementTracker: Send + Sync {
+    /// Rebuilds from scratch: at start-up and after a checkpoint install.
+    fn reset(&mut self, engine: &Engine) -> SettlementView;
+    /// After a committed batch: `engine` is the state after it. An implementation may update
+    /// only the accounts the batch touched.
+    fn on_commit(
+        &mut self,
+        engine: &Engine,
+        body: &BatchBody,
+        outcomes: &[Outcome],
+    ) -> SettlementView;
 }
-pub type CaptureFn = Box<dyn Fn(&Engine) -> Vec<u128> + Send + Sync>;
-pub type DeriveFn = Box<dyn Fn(&[u128]) -> SettlementView + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct Recorded {
     sigma: [u8; 32],
     chain: [u8; 32],
-    capture: Vec<u128>,
+    view: SettlementView,
 }
 
 /// Why a replica does not sign a proposed window.
@@ -75,7 +83,7 @@ pub struct Attestor {
     key: SigningKey,
     chain_id: u64,
     verifier: Address,
-    view: ViewFn,
+    tracker: Box<dyn SettlementTracker>,
     keep: usize,
     records: BTreeMap<u64, Recorded>,
     /// window_id → (pi_hash, first_batch_seq, last_batch_seq) of windows signed, bounded.
@@ -93,14 +101,14 @@ impl Attestor {
         key: SigningKey,
         chain_id: u64,
         verifier: Address,
-        view: ViewFn,
+        tracker: Box<dyn SettlementTracker>,
         keep: usize,
     ) -> Self {
         Self {
             key,
             chain_id,
             verifier,
-            view,
+            tracker,
             keep: keep.max(2),
             records: BTreeMap::new(),
             signed: BTreeMap::new(),
@@ -109,16 +117,21 @@ impl Attestor {
         }
     }
 
-    pub(crate) fn record(&mut self, seq: u64, sigma: [u8; 32], chain: [u8; 32], engine: &Engine) {
-        let capture = (self.view.capture)(engine);
-        self.records.insert(
-            seq,
-            Recorded {
-                sigma,
-                chain,
-                capture,
-            },
-        );
+    /// Records the state after batch `seq`. `batch` is the committed batch, or `None` when the
+    /// engine was replaced wholesale (start-up, checkpoint install).
+    pub(crate) fn record(
+        &mut self,
+        seq: u64,
+        sigma: [u8; 32],
+        chain: [u8; 32],
+        engine: &Engine,
+        batch: Option<(&BatchBody, &[Outcome])>,
+    ) {
+        let view = match batch {
+            Some((body, outcomes)) => self.tracker.on_commit(engine, body, outcomes),
+            None => self.tracker.reset(engine),
+        };
+        self.records.insert(seq, Recorded { sigma, chain, view });
         while self.records.len() > self.keep {
             self.records.pop_first();
         }
@@ -175,7 +188,7 @@ impl Attestor {
         if pi.batch_chain_commitment != end.chain {
             return Err(Refusal::Mismatch("batch_chain_commitment"));
         }
-        let v = (self.view.derive)(&end.capture);
+        let v = &end.view;
         let checks: [(&'static str, bool); 6] = [
             ("exit_root", pi.exit_root == v.exit_root),
             ("domain_totals", pi.domain_totals == v.domain_totals),
@@ -209,6 +222,7 @@ impl Replica {
             self.engine.state_root(),
             self.chain,
             &self.engine,
+            None,
         );
         self.attestor = Some(a);
     }
@@ -240,5 +254,116 @@ impl Replica {
                 Err(e)
             }
         }
+    }
+}
+
+/// A [`SettlementTracker`] over a fixed set of accounts and assets: one exit leaf per (account,
+/// asset) in domain `domain`. Per committed batch it updates only the leaves of the accounts the
+/// batch touched (each request's trader, each fill's maker, and the fee account when there were
+/// fills), O(touched × log n). It has no
+/// deposit or withdrawal chain and no forced-inclusion queue, so those inputs stay zero.
+pub struct ExitTreeTracker {
+    /// (engine account handle, settlement address).
+    accounts: Vec<(u32, Address)>,
+    /// (engine asset id, token address).
+    assets: Vec<(u8, Address)>,
+    domain: u32,
+    tree: ff_settle::exit_tree::ExitTree,
+    /// handle → per-asset leaf index in `tree`.
+    index: BTreeMap<u32, Vec<usize>>,
+}
+
+impl ExitTreeTracker {
+    pub fn new(accounts: Vec<(u32, Address)>, assets: Vec<(u8, Address)>, domain: u32) -> Self {
+        Self {
+            accounts,
+            assets,
+            domain,
+            tree: ff_settle::exit_tree::ExitTree::build(Vec::new()),
+            index: BTreeMap::new(),
+        }
+    }
+
+    fn view(&self, engine: &Engine) -> SettlementView {
+        SettlementView {
+            exit_root: self.tree.root(),
+            domain_totals: self.assets.iter().map(|&(a, _)| engine.total(a)).collect(),
+            deposit_chain_head: [0; 32],
+            withdrawal_chain_head: [0; 32],
+            forced_covered: [0; 32],
+            forced_processed: 0,
+        }
+    }
+
+    fn refresh(&mut self, engine: &Engine, handle: u32) {
+        let Some(idx) = self.index.get(&handle) else {
+            return;
+        };
+        for (&i, &(asset, _)) in idx.iter().zip(&self.assets) {
+            let (avail, locked) = engine.balance(handle, asset);
+            self.tree.set_balance(i, avail as u128, locked as u128);
+        }
+    }
+}
+
+impl SettlementTracker for ExitTreeTracker {
+    fn reset(&mut self, engine: &Engine) -> SettlementView {
+        use ff_settle::exit_tree::{ExitEntry, ExitTree};
+        let mut entries = Vec::with_capacity(self.accounts.len() * self.assets.len());
+        for &(h, account) in &self.accounts {
+            for &(asset, token) in &self.assets {
+                let (avail, locked) = engine.balance(h, asset);
+                entries.push(ExitEntry {
+                    account,
+                    token,
+                    domain: self.domain,
+                    available: avail as u128,
+                    locked: locked as u128,
+                });
+            }
+        }
+        self.tree = ExitTree::build(entries);
+        self.index = self
+            .accounts
+            .iter()
+            .map(|&(h, account)| {
+                let idx = self
+                    .assets
+                    .iter()
+                    .map(|(_, token)| {
+                        let key = (account, *token, self.domain);
+                        self.tree
+                            .entries
+                            .binary_search_by(|e| (e.account, e.token, e.domain).cmp(&key))
+                            .expect("entry just built")
+                    })
+                    .collect();
+                (h, idx)
+            })
+            .collect();
+        self.view(engine)
+    }
+
+    fn on_commit(
+        &mut self,
+        engine: &Engine,
+        body: &BatchBody,
+        outcomes: &[Outcome],
+    ) -> SettlementView {
+        let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for r in &body.requests {
+            touched.insert(r.req.trader_handle);
+        }
+        for o in outcomes {
+            touched.extend(o.fills.iter().map(|f| f.maker_account));
+        }
+        if outcomes.iter().any(|o| !o.fills.is_empty()) {
+            // Fills pay fees into the fee account.
+            touched.insert(engine.fee_account());
+        }
+        for h in touched {
+            self.refresh(engine, h);
+        }
+        self.view(engine)
     }
 }
