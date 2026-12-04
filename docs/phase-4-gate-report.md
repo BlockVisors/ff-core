@@ -118,3 +118,29 @@ Replica 3 signed fewest because it was usually the last to commit, and the harne
 Tests: `replicas_sign_a_window_that_matches_their_own_state` (4 signatures verify as a certificate), `replicas_refuse_windows_that_differ_from_their_state` (10 refusal cases, equivocation, a gap between windows) and `replica_without_a_record_abstains`. 174 Rust tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `ff-soak 300`; `docs/evidence/s3-window-attestation-soak.json`.
+
+## Follow-up: window checks that scale with the account set (2026-12-04)
+
+The S3 change above had each replica copy every account's balances after every batch and build the exit tree only when a window was checked. That does not scale to a production account set. Replicas now keep their exit tree current as batches commit:
+
+- **`ExitTree::set_balance`** changes one entry and rehashes only its path to the root, O(log n). Entries are ordered by (account, token, domain), so a balance change never moves an entry. A randomized test (`incremental_exit_tree_matches_full_rebuild`, 7 tree sizes from 1 to 100 entries, 200 updates each) checks the root against a full rebuild after every update.
+- **`SettlementTracker`** replaces the capture/derive pair. The replica calls `reset` at start-up and after a checkpoint install, and `on_commit` after every committed batch. The provided `ExitTreeTracker` updates only the accounts the batch touched: each request's trader, each fill's maker, and the engine's fee account when the batch had fills. A per-batch record is now the state root, the chain value, the exit root and the totals, whatever the number of accounts.
+
+This was the follow-up named above. It uses the exit tree itself rather than the `ff-accum` accumulator: the exit root is a keccak tree that mirrors `ExitMerkle.sol`, separate from the accumulator's SMT.
+
+**Correctness in the soak.** Every window the replicas sign is checked against the follower's full rebuild, so a drift in the incremental tree would show as a refusal. The 303-second soak (seed 0x5eed) matches the S3 run exactly: 5,014,047 requests committed, 250 windows accepted, 5,002,862 receipts GLOBALLY_FINAL, the same final state root, the same signatures per replica (251 / 224 / 228 / 50) and 24 abstentions. All 14 invariant counters are zero. Resident memory is lower: 116 MiB at 60 s and 133 MiB at 303 s, against 131 and 143 MiB before.
+
+**Cost at larger account sets** (`cargo run --release -p ff-settle --example exit_tree_update`; dev VM, measured while a soak ran on the same cores, so read these as upper bounds, not reference-hardware figures):
+
+| Exit entries | Full rebuild | Incremental, per batch |
+| ---: | ---: | ---: |
+| 200,000 | 182 ms | 0.60 ms (64 touched leaves) |
+| 1,000,000 | 1.10 s | 1.52 ms (128 touched leaves) |
+
+The incremental update is 300 to 700 times cheaper than a rebuild at these sizes. At about 850 batches per second, 0.6 ms per batch is still a real share of one core. Hashing shared ancestors once per batch, instead of once per touched leaf, would cut it further. That is worth doing before a pilot with a large account set; it is not needed for the dev soak.
+
+**Assumption to keep in mind.** The tracker assumes a batch changes the balances only of its traders, its fill makers and the fee account. In the engine today, fills move balances among taker, maker and fee account, and every other change is made by the requester's own request. If a new kind of change is added, for example time-based order expiry or rebates to a third account, the tracker must mark those accounts too. The soak would catch a miss as `window_attest_refused`.
+
+Tests: 175 Rust tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `ff-soak 300`; `docs/evidence/s3-incremental-exit-tree-soak.json`.

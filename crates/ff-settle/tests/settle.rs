@@ -286,3 +286,41 @@ fn golden_settlement_vectors() {
         std::fs::read_to_string(path).expect("golden present (run with FF_WRITE_GOLDEN=1)");
     assert_eq!(on_disk, text, "settlement golden drifted from ff-settle");
 }
+
+#[test]
+fn incremental_exit_tree_matches_full_rebuild() {
+    use ff_settle::exit_tree::{ExitEntry, ExitTree};
+    // ff:synthetic-begin: synthetic accounts and balances.
+    for n in [1usize, 2, 3, 7, 32, 33, 100] {
+        let mut entries: Vec<ExitEntry> = (0..n)
+            .map(|i| ExitEntry {
+                account: [(i % 251) as u8 + 1; 20],
+                token: [(i / 251) as u8 + 0x70; 20],
+                domain: 1,
+                available: i as u128 * 10,
+                locked: 0,
+            })
+            .collect();
+        let mut t = ExitTree::build(entries.clone());
+        let mut x = 0x9e37_79b9_u64 ^ n as u64;
+        for step in 0..200u64 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let i = (x >> 33) as usize % n;
+            let (av, lk) = ((x >> 7) as u128 % 1_000_000, step as u128 % 3);
+            let idx = t
+                .find(&entries[i].account, &entries[i].token, 1)
+                .expect("present");
+            t.set_balance(idx, av, lk);
+            entries[i].available = av;
+            entries[i].locked = lk;
+            assert_eq!(
+                t.root(),
+                ExitTree::build(entries.clone()).root(),
+                "n={n} step={step}"
+            );
+        }
+    }
+    // ff:synthetic-end
+}

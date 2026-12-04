@@ -241,6 +241,11 @@ impl Engine {
 
     // ---------- reads ----------
 
+    /// Account that receives trading fees.
+    pub fn fee_account(&self) -> u32 {
+        self.fee_account
+    }
+
     pub fn balance(&self, a: u32, asset: u8) -> (u64, u64) {
         self.accounts[a as usize].bal[asset as usize]
     }

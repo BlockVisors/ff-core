@@ -26,7 +26,7 @@ use ed25519_dalek::SigningKey as EdKey;
 use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
-use ff_replica::attest::{Attestor, Refusal, SettlementView, ViewFn};
+use ff_replica::attest::{Attestor, ExitTreeTracker, Refusal};
 use ff_replica::gateway::{Gateway, Reply};
 use ff_replica::msg::{BatchBody, BatchHeader, Qc};
 use ff_replica::receipt::{Finality, FinalityReceipt, Global};
@@ -207,47 +207,6 @@ fn exit_entries(engine: &Engine, accounts: &[Address]) -> Vec<ExitEntry> {
         }
     }
     entries
-}
-
-/// What a replica copies out of its engine after each committed batch: per trader and asset,
-/// (available, locked), then the per-asset totals.
-fn settlement_capture(engine: &Engine) -> Vec<u128> {
-    let mut v = Vec::with_capacity(TRADERS as usize * ASSETS.len() * 2 + ASSETS.len());
-    for a in 1..=TRADERS {
-        for &asset in &ASSETS {
-            let (avail, locked) = engine.balance(a, asset);
-            v.push(avail as u128);
-            v.push(locked as u128);
-        }
-    }
-    v.extend(ASSETS.iter().map(|&a| engine.total(a)));
-    v
-}
-
-/// The settlement view a replica derives from a capture when it checks a window. The soak has
-/// no deposit or withdrawal chain and no forced-inclusion queue, so those inputs are zero.
-fn settlement_view(capture: &[u128], accounts: &[Address]) -> SettlementView {
-    let per = ASSETS.len() * 2;
-    let mut entries = Vec::with_capacity(accounts.len() * ASSETS.len());
-    for (i, acct) in accounts.iter().enumerate() {
-        for (j, &asset) in ASSETS.iter().enumerate() {
-            entries.push(ExitEntry {
-                account: *acct,
-                token: token_address(asset),
-                domain: 1,
-                available: capture[i * per + 2 * j],
-                locked: capture[i * per + 2 * j + 1],
-            });
-        }
-    }
-    SettlementView {
-        exit_root: ExitTree::build(entries).root(),
-        domain_totals: capture[accounts.len() * per..].to_vec(),
-        deposit_chain_head: [0; 32],
-        withdrawal_chain_head: [0; 32],
-        forced_covered: [0; 32],
-        forced_processed: 0,
-    }
 }
 
 /// A closed window waiting for 2f+1 replica signatures.
@@ -508,19 +467,19 @@ impl Soak {
                 r
             })
             .collect();
-        let accounts: std::sync::Arc<Vec<Address>> =
-            std::sync::Arc::new((1..=TRADERS).map(account_address).collect());
+        let accounts: Vec<Address> = (1..=TRADERS).map(account_address).collect();
         let mut reps: Vec<Replica> = reps;
         for (i, r) in reps.iter_mut().enumerate() {
-            let accts = accounts.clone();
+            let tracker = ExitTreeTracker::new(
+                (1..=TRADERS).zip(accounts.iter().copied()).collect(),
+                ASSETS.iter().map(|&a| (a, token_address(a))).collect(),
+                1,
+            );
             r.set_attestor(Attestor::new(
                 settle_key(i as u8),
                 CHAIN_ID,
                 VERIFIER,
-                ViewFn {
-                    capture: Box::new(settlement_capture),
-                    derive: Box::new(move |c: &[u128]| settlement_view(c, &accts)),
-                },
+                Box::new(tracker),
                 ATTEST_RECORDS,
             ));
         }
@@ -581,7 +540,7 @@ impl Soak {
             open_since: None,
             settle_members,
             verifier: VERIFIER,
-            accounts: (*accounts).clone(),
+            accounts,
             awaiting_cert: VecDeque::new(),
             attest_abstained: 0,
             violations: Violations::default(),
