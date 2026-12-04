@@ -260,7 +260,7 @@ impl Replica {
 /// A [`SettlementTracker`] over a fixed set of accounts and assets: one exit leaf per (account,
 /// asset) in domain `domain`. Per committed batch it updates only the leaves of the accounts the
 /// batch touched (each request's trader, each fill's maker, and the fee account when there were
-/// fills), O(touched × log n). It has no
+/// fills), hashing each affected node of the exit tree once per batch. It has no
 /// deposit or withdrawal chain and no forced-inclusion queue, so those inputs stay zero.
 pub struct ExitTreeTracker {
     /// (engine account handle, settlement address).
@@ -295,13 +295,13 @@ impl ExitTreeTracker {
         }
     }
 
-    fn refresh(&mut self, engine: &Engine, handle: u32) {
+    fn changes_for(&self, engine: &Engine, handle: u32, out: &mut Vec<(usize, u128, u128)>) {
         let Some(idx) = self.index.get(&handle) else {
             return;
         };
         for (&i, &(asset, _)) in idx.iter().zip(&self.assets) {
             let (avail, locked) = engine.balance(handle, asset);
-            self.tree.set_balance(i, avail as u128, locked as u128);
+            out.push((i, avail as u128, locked as u128));
         }
     }
 }
@@ -361,9 +361,11 @@ impl SettlementTracker for ExitTreeTracker {
             // Fills pay fees into the fee account.
             touched.insert(engine.fee_account());
         }
+        let mut changes = Vec::with_capacity(touched.len() * self.assets.len());
         for h in touched {
-            self.refresh(engine, h);
+            self.changes_for(engine, h, &mut changes);
         }
+        self.tree.set_balances(&changes);
         self.view(engine)
     }
 }

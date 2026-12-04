@@ -32,20 +32,35 @@ fn main() {
     let mut tree = ExitTree::build(entries);
     let full_us = t.elapsed().as_micros();
     let rounds = 1_000u64;
-    let t = Instant::now();
     let mut x = 0x5eed_u64;
+    let mut batches: Vec<Vec<(usize, u128, u128)>> = Vec::new();
     for r in 0..rounds {
+        let mut b = Vec::with_capacity(touched);
         for _ in 0..touched {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let idx = (x >> 33) as usize % n;
-            tree.set_balance(idx, u128::from(r) + 1, 0);
+            b.push(((x >> 33) as usize % n, u128::from(r) + 1, 0));
+        }
+        batches.push(b);
+    }
+    let t = Instant::now();
+    for b in &batches {
+        for &(i, av, lk) in b {
+            tree.set_balance(i, av, lk);
         }
         std::hint::black_box(tree.root());
     }
-    let per_batch_ns = t.elapsed().as_nanos() / u128::from(rounds);
+    let per_leaf_ns = t.elapsed().as_nanos() / u128::from(rounds);
+    let mut tree = ExitTree::build(tree.entries.clone());
+    let t = Instant::now();
+    for (r, b) in batches.iter().enumerate() {
+        let b: Vec<_> = b.iter().map(|&(i, _, lk)| (i, r as u128 + 2, lk)).collect();
+        tree.set_balances(&b);
+        std::hint::black_box(tree.root());
+    }
+    let batched_ns = t.elapsed().as_nanos() / u128::from(rounds);
     println!(
-        "entries {n}: full rebuild {full_us} µs; incremental, {touched} touched leaves per batch: {per_batch_ns} ns per batch"
+        "entries {n}, {touched} touched leaves per batch: full rebuild {full_us} µs; per-leaf update {per_leaf_ns} ns per batch; batched update {batched_ns} ns per batch"
     );
 }
