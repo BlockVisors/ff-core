@@ -104,3 +104,36 @@ The 5-second soak goes from 36 s to 12 s. Memory is about 11 MiB higher: the mem
 What is left in the profile, single-threaded: ECDSA vote verification at the leader (20%), vote signing (13%), the clients' own request signing (12%) and SHA-256 request digests (11%). These are the next candidates if a faster harness is needed. Real-time speed and torn-read measurements (T-1) still need the multi-process deployment on `perf`.
 
 Tests: `memo_returns_what_the_check_returns` (a valid signature moved onto another request does not hit), `memory_is_bounded_and_aged_entries_are_checked_again`, and `shared_verification_changes_nothing_but_speed` (a short soak with the memo on and off gives the same report). 171 Rust tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+## Follow-up: 900-second soak (2026-12-04)
+
+The longest end-to-end soak so far: the same scenario as the gate run (seed 0x5eed, 30 requests per virtual millisecond, 0.2% message loss, a replica partition every 7 s, a forced breaker trip every 9 s, 2 s modeled L1 delay), three times as long, on the code merged in P5-5. It ran in 44.5 minutes of wall time on the dev VM, so the harness now runs about 3× slower than real time on this workload.
+
+| | Gate run (303 s, 2026-12-01) | This run (903 s) |
+| :--- | ---: | ---: |
+| Requests committed | 5,620,690 | 14,950,186 |
+| Batches committed (each replica) | 252,713 | 763,366 |
+| Proof windows certified / accepted on the modeled L1 | 281 / 280 | 748 / 747 |
+| Receipts GLOBALLY_FINAL (none early) | 5,603,586 | 14,948,996 |
+| View changes (epochs) / state transfers | 2,157 / 22,480 | 6,038 / 7,897 |
+| Breaker trips | 33 | 100 |
+| Simulated commit latency p50 / p99 / max | 281 µs / 399 µs / 141 ms | 294 µs / 425 µs / 301 ms |
+| Resident memory at the end | 10.9 GB | 130 MiB |
+| Invariant counters above zero | 0 of 10 | **0 of 12** |
+
+**All 12 invariant counters are zero**: the 10 from the gate run plus `receipts_lost` and `liveness_stall`, added since. Mempools drained, all four replicas end on the same batch count, and the final state root is `0xdb794f6d…c2d00a`.
+
+**Memory.** Resident memory reaches 109 MiB at 60 s and 118 MiB at 120 s, then rises slowly to 130 MiB at 900 s (peak 136 MiB at 720 s). That is about 0.8 MiB per virtual minute after the warm-up, against 35 MB per virtual second in the gate run (P5-1). The run cannot tell a slow leak from allocator fragmentation and the gateway's retained-ID set (peak 103,593 entries, 85,171 at the end). A run several hours long is the way to tell; it is not needed before the pilot.
+
+**Other observations.**
+
+- Worst-case commit latency doubled to 301 ms. It falls on a partition overlapping a breaker trip, which is more likely to happen over a longer run. The p50 and p99 barely moved.
+- There were fewer state transfers than in the gate run (7,897 against 22,480), even though this run was three times as long. 128 of them were checkpoint transfers. I have not traced why the count fell; the checkpoint and pruning work merged since the gate run is the likely cause, but that is unconfirmed.
+- The gateway answered 391 duplicate submissions from its retained set and 0 from committed-ID stubs (G-1).
+- Stale-nonce rejects are 9.2% of committed requests, in line with P5-2.
+
+These are simulation figures on the shared dev VM, not reference-hardware measurements (A13).
+
+**Running long soaks here.** The first two attempts stopped at 120 virtual seconds with no violations. Both times the cause was the development machine being reclaimed while idle, not the harness. A long run has to be kept attended, or run on `perf`.
+
+Evidence: `ff-soak 900`; `docs/evidence/phase-5-soak-900s.json` (full report, including resident memory once per virtual second).
