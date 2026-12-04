@@ -144,3 +144,14 @@ The incremental update is 300 to 700 times cheaper than a rebuild at these sizes
 Tests: 175 Rust tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `ff-soak 300`; `docs/evidence/s3-incremental-exit-tree-soak.json`.
+
+### Batched exit-tree updates (2026-12-04)
+
+`ExitTree::set_balances` applies all of a batch's balance changes together and rehashes each affected node once, instead of once per changed leaf. `ExitTreeTracker` now uses it. A randomized test (`batched_exit_tree_update_matches_full_rebuild`) covers 8 tree sizes from 1 to 1,000 entries and batches of 0 to 8 changes, some repeating an index. It checks the root against a full rebuild after every batch. A 30-second soak gives the same final state root, requests, windows, receipts and signatures as before, with 0 violations.
+
+| Exit entries, touched leaves per batch (dev VM, idle) | Full rebuild | Per-leaf update | Batched update |
+| :--- | ---: | ---: | ---: |
+| 200,000, 64 | 182 ms | 0.60 ms | 0.41 ms |
+| 1,000,000, 128 | 0.94 s | 1.45 ms | 0.95 ms |
+
+The saving is about a third. Randomly spread accounts share ancestors mainly near the root, so most of the cost is still one hash per level for each touched leaf. Going further would take a cheaper hash or a tree laid out so active accounts sit together. Neither is worth doing before the circuit hash is fixed (A9).
