@@ -137,3 +137,21 @@ These are simulation figures on the shared dev VM, not reference-hardware measur
 **Running long soaks here.** The first two attempts stopped at 120 virtual seconds with no violations. Both times the cause was the development machine being reclaimed while idle, not the harness. A long run has to be kept attended, or run on `perf`.
 
 Evidence: `ff-soak 900`; `docs/evidence/phase-5-soak-900s.json` (full report, including resident memory once per virtual second).
+
+## Follow-up: memory creep in the 900-second soak (2026-12-04)
+
+**Result: not a leak.** In the 900-second soak, resident memory rose by about 0.8 MiB per virtual minute after warm-up. A new example, `heap_growth`, runs the same soak (seed 0x5eed) under jemalloc. Every 30 virtual seconds it records the bytes the program actually holds, alongside the allocator's pages and the process RSS.
+
+| 600-second soak under jemalloc, 30 s to 600 s | Live heap | Process RSS |
+| :--- | ---: | ---: |
+| Range | 70 to 83 MiB | 88 to 99 MiB |
+| Mean | 75 MiB | — |
+| Trend (least-squares) | −0.1 MiB per minute | −0.1 MiB per minute |
+
+The live heap is flat from 30 s onward: nothing the soak keeps (log, receipts, digests, gateway cache, signature memo) grows. Under jemalloc, RSS stays flat too, at about 90 MiB. Under the default glibc allocator, the 900-second run reached 125 MiB at 600 s and kept rising. So the creep is in the allocator, not in memory the program holds. The most likely cause is glibc keeping freed pages in its per-thread arenas: the up-front verification threads from P5-5 add arenas. That mechanism is inferred, not measured. The run had 0 violations.
+
+What it means for the pilot: nothing blocks. If a long-running replica shows the same drift, there are two ways to fix it. One is to run it with jemalloc, which this example shows works with no code change beyond the allocator line. The other is to cap glibc's arenas (`MALLOC_ARENA_MAX`). The choice belongs to the deployment work, so this change does not switch the allocator anywhere.
+
+`jemalloc` is a dev-dependency of `ff-soak` only, used by this example. No library or binary changes allocator.
+
+Evidence: `cargo run --release -p ff-soak --example heap_growth -- 600`; `docs/evidence/phase-5-heap-growth-600s.csv`.
