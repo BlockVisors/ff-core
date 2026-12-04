@@ -21,6 +21,7 @@
 //! permutation is fixed with the cryptographer (A9). Votes and QCs are secp256k1 ECDSA (OD-7).
 
 pub mod attest;
+pub mod bridge;
 pub mod gateway;
 pub mod memo;
 pub mod msg;

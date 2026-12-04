@@ -20,6 +20,7 @@
 //! measurements; the wall-clock figures in the report are for this harness on this VM only.
 
 pub mod clients;
+pub mod l1;
 
 use clients::Clients;
 use ed25519_dalek::SigningKey as EdKey;
@@ -27,19 +28,21 @@ use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
 use ff_replica::attest::{Attestor, ExitTreeTracker, Refusal};
+use ff_replica::bridge::L1View;
 use ff_replica::gateway::{Gateway, Reply};
 use ff_replica::msg::{BatchBody, BatchHeader, Qc};
 use ff_replica::receipt::{Finality, FinalityReceipt, Global};
 use ff_replica::replica::Config;
 use ff_replica::sim::Sim;
 use ff_replica::Replica;
+use ff_settle::chains::{withdrawal_next, Withdrawal};
 use ff_settle::eth::{address_of, hex, keccak, Address};
 use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
 use ff_settle::pi::{verify_cert, PublicInputs};
 use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
 use ff_telemetry::export::Snapshot;
-use ff_wire::{Request, SignedRequest};
+use ff_wire::{Kind, Request, SignedRequest};
 use k256::ecdsa::SigningKey;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -98,8 +101,52 @@ pub struct SoakConfig {
     /// memo off (every check runs in place, as before). The run's results are identical either
     /// way; only wall time changes.
     pub verify_threads: usize,
+    /// Bridge flows: L1 deposits and withdrawals (see [`BridgeCfg`]).
+    pub bridge: BridgeCfg,
     #[serde(skip)]
     pub window: WindowParams,
+}
+
+/// Bridge flows over the run, per asset where a list.
+#[derive(Clone, Debug, Serialize)]
+pub struct BridgeReport {
+    pub deposits_on_l1: u64,
+    pub deposits_consumed: u64,
+    pub credited: Vec<u128>,
+    pub unclaimed: Vec<u128>,
+    pub withdrawals: u64,
+    pub withdrawn: Vec<u128>,
+    pub paid_out: Vec<u128>,
+    pub reserves: Vec<u128>,
+}
+
+/// Bridge traffic in the soak.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct BridgeCfg {
+    /// A deposit lands on L1 every this many ms of load (0: no deposits).
+    pub deposit_every_ms: u64,
+    /// Confirmations a replica waits for before a deposit may enter a batch, as time.
+    pub confirm_ms: u64,
+    /// Of every 1,000 taker intents, this many are withdrawals (0: none).
+    pub withdraw_per_mille: u64,
+}
+
+impl BridgeCfg {
+    pub const OFF: Self = Self {
+        deposit_every_ms: 0,
+        confirm_ms: 0,
+        withdraw_per_mille: 0,
+    };
+}
+
+impl Default for BridgeCfg {
+    fn default() -> Self {
+        Self {
+            deposit_every_ms: 25,
+            confirm_ms: 400,
+            withdraw_per_mille: 4,
+        }
+    }
 }
 
 impl Default for SoakConfig {
@@ -117,6 +164,7 @@ impl Default for SoakConfig {
             l1_delay_ms: 2_000,
             retain_batches: RETAIN_BATCHES,
             verify_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            bridge: BridgeCfg::default(),
             window: WindowParams {
                 n_max: 20_000,
                 n_max_backlogged: 60_000,
@@ -166,6 +214,10 @@ pub fn genesis_engine() -> Engine {
         );
         e.config_credit(a, 0, 10_000_000);
         e.config_credit(a, 1, 10_000_000_000);
+        e.config_settlement_address(a, account_address(a));
+    }
+    for &asset in &ASSETS {
+        e.config_bridged_asset(asset, token_address(asset), BRIDGE_DOMAIN);
     }
     e
 }
@@ -182,6 +234,11 @@ fn token_address(asset: u8) -> Address {
     x[19] = asset;
     x
 }
+
+/// Bridge domain of every soak asset.
+const BRIDGE_DOMAIN: u32 = 1;
+/// A settlement address no account is bound to: deposits from it stay unclaimed (synthetic).
+const UNBOUND_ADDRESS: Address = [0xee; 20];
 
 /// Proof-window verifier address on the local chain (synthetic).
 const VERIFIER: Address = [0x5e; 20];
@@ -275,6 +332,14 @@ pub struct Violations {
     pub window_attest_refused: u64,
     /// A window every replica answered without 2f+1 signatures.
     pub window_quorum_missed: u64,
+    /// A window's deposit chain head is not the L1 chain's head after the deposits consumed.
+    pub deposit_chain_mismatch: u64,
+    /// A window's withdrawal chain head does not fold from the previous one over its payouts.
+    pub withdrawal_chain_mismatch: u64,
+    /// At L1 acceptance, reserves did not cover post-window totals plus the window's payouts.
+    pub reserves_short: u64,
+    /// At the end: reserves ≠ balances + unclaimed deposits + withdrawals not yet paid.
+    pub bridge_accounting: u64,
 }
 
 impl Violations {
@@ -293,6 +358,10 @@ impl Violations {
             + self.liveness_stall
             + self.window_attest_refused
             + self.window_quorum_missed
+            + self.deposit_chain_mismatch
+            + self.withdrawal_chain_mismatch
+            + self.reserves_short
+            + self.bridge_accounting
     }
 }
 
@@ -433,6 +502,22 @@ pub struct Soak {
     pub unchecked_batches: u64,
     accounts: Vec<Address>,
     awaiting_cert: VecDeque<AwaitingCert>,
+    l1: std::sync::Arc<l1::L1Bridge>,
+    /// Per asset (index into ASSETS): bridge reserves on L1, deposits credited to accounts,
+    /// deposits nobody could claim, withdrawals debited, withdrawals paid out.
+    reserves: Vec<u128>,
+    credited: Vec<u128>,
+    unclaimed: Vec<u128>,
+    withdrawn: Vec<u128>,
+    paid: Vec<u128>,
+    withdrawals: u64,
+    /// Withdrawals debited by the follower and not yet in a closed window: (batch_seq, asset
+    /// index, withdrawal).
+    open_withdrawals: VecDeque<(u64, usize, Withdrawal)>,
+    /// Withdrawal chain head as of the last closed window.
+    window_withdrawal_head: [u8; 32],
+    /// Per closed window waiting for L1: (post-window totals, payouts) per asset.
+    window_payouts: std::collections::BTreeMap<u64, (Vec<u128>, Vec<u128>)>,
     /// Replica answers of `Unavailable` (no record for a needed batch: skipped by a checkpoint
     /// install, or pruned). The replica abstains; the others can still certify.
     pub attest_abstained: u64,
@@ -483,12 +568,18 @@ impl Soak {
                 ATTEST_RECORDS,
             ));
         }
+        let l1 = std::sync::Arc::new(l1::L1Bridge::new(cfg.bridge.confirm_ms * MS));
+        for r in reps.iter_mut() {
+            r.set_l1_view(l1.clone());
+        }
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
         let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
         let follower = genesis_engine();
         let genesis_root = follower.state_root();
-        let genesis_totals = ASSETS.iter().map(|&a| follower.total(a)).collect();
+        let genesis_totals: Vec<u128> = ASSETS.iter().map(|&a| follower.total(a)).collect();
+        // The bridge holds exactly what the genesis book holds.
+        let genesis_reserves = genesis_totals.clone();
         let settle_members = (0..4u8)
             .map(|i| address_of(settle_key(i).verifying_key()))
             .collect();
@@ -542,6 +633,16 @@ impl Soak {
             verifier: VERIFIER,
             accounts,
             awaiting_cert: VecDeque::new(),
+            l1,
+            reserves: genesis_reserves,
+            credited: vec![0; ASSETS.len()],
+            unclaimed: vec![0; ASSETS.len()],
+            withdrawn: vec![0; ASSETS.len()],
+            paid: vec![0; ASSETS.len()],
+            withdrawals: 0,
+            open_withdrawals: VecDeque::new(),
+            window_withdrawal_head: [0; 32],
+            window_payouts: Default::default(),
             attest_abstained: 0,
             violations: Violations::default(),
             submitted: 0,
@@ -585,8 +686,22 @@ impl Soak {
     }
 
     fn gen_request(&mut self, t: u32) -> SignedRequest {
+        let per_mille = self.cfg.bridge.withdraw_per_mille;
         let rng = &mut self.rng;
-        let it = self.clients.next(t, || rng.next());
+        let it = if per_mille > 0 && t > clients::MAKERS && rng.next() % 1_000 < per_mille {
+            // A taker withdraws a little of one asset (price_ticks names the asset).
+            let asset = ASSETS[(rng.next() % ASSETS.len() as u64) as usize];
+            clients::Intent {
+                kind: Kind::Withdraw,
+                order_type: ff_wire::OrderType::Limit,
+                side: ff_wire::Side::Buy,
+                price: u64::from(asset),
+                qty: 1 + rng.next() % if asset == 0 { 50 } else { 50_000 },
+                client_ref: 0,
+            }
+        } else {
+            self.clients.next(t, || rng.next())
+        };
         let req = Request {
             trader_handle: t,
             nonce: self.nonces[t as usize],
@@ -838,14 +953,46 @@ impl Soak {
             self.hot
                 .seq_skipped
                 .add(body.skipped.iter().filter(|&&k| k).count() as u64);
-            for (r, &skip) in body.requests.iter().zip(&body.skipped) {
+            // The harness's own bookkeeping of the bridge, independent of the engine's mapping.
+            for d in &body.deposits {
+                let asset = ASSETS.iter().position(|&a| token_address(a) == d.token);
+                let bound = self.accounts.contains(&d.account) && d.domain == BRIDGE_DOMAIN;
+                match asset {
+                    Some(i) if bound => self.credited[i] += d.amount,
+                    Some(i) => self.unclaimed[i] += d.amount,
+                    None => {}
+                }
+            }
+            let outcomes = ff_replica::bridge::execute_body(
+                &mut self.follower,
+                body,
+                h.batch_time_ns,
+                self.memo.as_deref(),
+            );
+            for (r, o) in body.requests.iter().zip(&outcomes) {
+                if o.status == Status::Withdrawn {
+                    let i = ASSETS
+                        .iter()
+                        .position(|&a| u64::from(a) == r.req.price_ticks)
+                        .expect("withdrawals name soak assets");
+                    let w = Withdrawal {
+                        account: account_address(r.req.trader_handle),
+                        token: token_address(ASSETS[i]),
+                        domain: BRIDGE_DOMAIN,
+                        amount: u128::from(r.req.qty),
+                    };
+                    self.withdrawn[i] += w.amount;
+                    self.withdrawals += 1;
+                    self.open_withdrawals.push_back((h.batch_seq, i, w));
+                }
+            }
+            for ((r, &skip), o) in body.requests.iter().zip(&body.skipped).zip(outcomes) {
                 let v = ff_replica::replica::verdict_with(
                     r,
                     skip,
                     h.batch_time_ns,
                     self.memo.as_deref(),
                 );
-                let o = self.follower.apply(&r.req, v);
                 self.clients.observe(&r.req, &o);
                 let key = match o.status {
                     Status::Rejected(why) => format!("{v:?}/Rejected({why:?})"),
@@ -874,7 +1021,8 @@ impl Soak {
             let (seq, count, bt) = (h.batch_seq, h.request_count as u64, h.batch_time_ns);
             self.followed = seq;
             for (i, &a) in ASSETS.iter().enumerate() {
-                if self.follower.total(a) != self.genesis_totals[i] {
+                let expected = self.genesis_totals[i] + self.credited[i] - self.withdrawn[i];
+                if self.follower.total(a) != expected {
                     self.violations.conservation += 1;
                 }
             }
@@ -927,6 +1075,27 @@ impl Soak {
         if !exit_tree::verify(&tree.root(), leaf(e), &tree.proof(idx)) {
             self.violations.exit_proof_failed += 1;
         }
+        // Bridge checks the verifier makes: the consumed deposit head is on the L1 chain, and the
+        // withdrawal head folds from the last window's over exactly this window's payouts.
+        let bridge = self.follower.bridge();
+        if self.l1.head_at(bridge.deposits_consumed) != Some(bridge.deposit_head) {
+            self.violations.deposit_chain_mismatch += 1;
+        }
+        let mut payouts = vec![0u128; ASSETS.len()];
+        let mut wh = self.window_withdrawal_head;
+        while self
+            .open_withdrawals
+            .front()
+            .is_some_and(|x| x.0 <= c.last_batch_seq)
+        {
+            let (_, i, w) = self.open_withdrawals.pop_front().expect("front");
+            payouts[i] += w.amount;
+            wh = withdrawal_next(&wh, &w);
+        }
+        if wh != bridge.withdrawal_head {
+            self.violations.withdrawal_chain_mismatch += 1;
+        }
+        self.window_withdrawal_head = bridge.withdrawal_head;
         let pi = PublicInputs {
             chain_id: CHAIN_ID,
             verifier: self.verifier,
@@ -936,13 +1105,15 @@ impl Soak {
             sigma_prev,
             sigma_next,
             batch_chain_commitment: last_header.batch_chain_commitment,
-            deposit_chain_head: [0; 32],
-            withdrawal_chain_head: [0; 32],
+            deposit_chain_head: bridge.deposit_head,
+            withdrawal_chain_head: bridge.withdrawal_head,
             exit_root: tree.root(),
             domain_totals: ASSETS.iter().map(|&a| self.follower.total(a)).collect(),
             forced_covered: [0; 32],
             forced_processed: 0,
         };
+        self.window_payouts
+            .insert(c.window_id, (pi.domain_totals.clone(), payouts));
         self.exits
             .closed(c.window_id, c.last_batch_seq, pi.hash(), tree);
         // Roots older than this window are no longer needed for public inputs; keep a margin
@@ -1049,6 +1220,15 @@ impl Soak {
                 continue;
             };
             self.windows_accepted += 1;
+            if let Some((totals, payouts)) = self.window_payouts.remove(&id) {
+                for i in 0..ASSETS.len() {
+                    if totals[i] + payouts[i] > self.reserves[i] {
+                        self.violations.reserves_short += 1;
+                    }
+                    self.reserves[i] = self.reserves[i].saturating_sub(payouts[i]);
+                    self.paid[i] += payouts[i];
+                }
+            }
             let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
             w.accepted_ns = Some(now);
             w.l1_tx = Some(hex(&tx));
@@ -1164,6 +1344,10 @@ impl Soak {
         }
         if ms < self.cfg.load_ms {
             self.ingress_ms(now);
+            let every = self.cfg.bridge.deposit_every_ms;
+            if every > 0 && ms % every == 0 {
+                self.l1_deposit(now);
+            }
         } else if ms == self.cfg.load_ms {
             // Drain: release held requests now so the mempool can empty.
             while let Some((_, s)) = self.delayed.pop_front() {
@@ -1207,7 +1391,46 @@ impl Soak {
             self.step();
         }
         self.check_safety();
+        self.check_bridge_accounting();
         self.report()
+    }
+
+    /// A deposit lands on the modeled L1 from a random trader (1 in 16 from an address no account
+    /// is bound to, which stays unclaimed in the book).
+    fn l1_deposit(&mut self, now: u64) {
+        let t = 1 + (self.rng.next() % u64::from(TRADERS)) as u32;
+        let i = (self.rng.next() % ASSETS.len() as u64) as usize;
+        let amount = u128::from(1 + self.rng.next() % if i == 0 { 100 } else { 100_000 });
+        let from = if self.rng.next() % 16 == 0 {
+            UNBOUND_ADDRESS
+        } else {
+            self.accounts[t as usize - 1]
+        };
+        self.l1
+            .deposit(now, from, token_address(ASSETS[i]), BRIDGE_DOMAIN, amount);
+        self.reserves[i] += amount;
+    }
+
+    /// End of run: what the bridge holds equals what the book holds, plus deposits nobody could
+    /// claim, plus withdrawals debited but not yet paid out (their windows not yet accepted).
+    /// Deposits still waiting for confirmations count as not yet consumed.
+    fn check_bridge_accounting(&mut self) {
+        let consumed = self.follower.bridge().deposits_consumed;
+        let mut waiting = vec![0u128; ASSETS.len()];
+        for id in consumed + 1..=self.l1.count() {
+            if let Some(d) = self.l1.confirmed_deposit(id, u64::MAX) {
+                if let Some(i) = ASSETS.iter().position(|&a| token_address(a) == d.token) {
+                    waiting[i] += d.amount;
+                }
+            }
+        }
+        for (i, &a) in ASSETS.iter().enumerate() {
+            let unpaid = self.withdrawn[i] - self.paid[i];
+            let expect = self.follower.total(a) + self.unclaimed[i] + unpaid + waiting[i];
+            if self.reserves[i] != expect {
+                self.violations.bridge_accounting += 1;
+            }
+        }
     }
 
     fn commit_latencies(&self) -> (u64, u64, u64) {
@@ -1272,6 +1495,16 @@ impl Soak {
                 .map(|r| r.attestor().map_or(0, |a| a.signatures))
                 .collect(),
             window_attest_abstained: self.attest_abstained,
+            bridge: BridgeReport {
+                deposits_on_l1: self.l1.count(),
+                deposits_consumed: self.follower.bridge().deposits_consumed,
+                credited: self.credited.clone(),
+                unclaimed: self.unclaimed.clone(),
+                withdrawals: self.withdrawals,
+                withdrawn: self.withdrawn.clone(),
+                paid_out: self.paid.clone(),
+                reserves: self.reserves.clone(),
+            },
             retained: self.sim.replicas.iter().map(|r| r.retained()).collect(),
             sim_commit_latency_us: [p50 / 1_000, p99 / 1_000, max / 1_000],
             rss_bytes: self.rss_samples.clone(),
@@ -1605,6 +1838,7 @@ pub struct Report {
     /// state (S3), and answers where a replica abstained for lack of a record.
     pub window_signatures: Vec<u64>,
     pub window_attest_abstained: u64,
+    pub bridge: BridgeReport,
     /// Per replica at the end of the run: [log batches, receipts, request digests, roots,
     /// vote sets, snapshots, unspent requests].
     pub retained: Vec<[usize; 7]>,

@@ -155,3 +155,43 @@ Evidence: `ff-soak 300`; `docs/evidence/s3-incremental-exit-tree-soak.json`.
 | 1,000,000, 128 | 0.94 s | 1.45 ms | 0.95 ms |
 
 The saving is about a third. Randomly spread accounts share ancestors mainly near the root, so most of the cost is still one hash per level for each touched leaf. Going further would take a cheaper hash or a tree laid out so active accounts sit together. Neither is worth doing before the circuit hash is fixed (A9).
+
+## Follow-up: deposits and withdrawals end to end (2026-12-04)
+
+Until now the deposit and withdrawal chains in the window public inputs were fixed at genesis, so the contracts' bridge checks were never exercised with real traffic. Funds now move both ways through the same path the contracts verify. Forced inclusion is the next follow-up and is not in this change.
+
+**Engine (`ff-book`).**
+
+- `Engine::deposit(account, asset, amount)` credits available balance and writes a DEPOSIT result record. An unknown account or asset, or an overflow, changes nothing.
+- A new request kind, `Withdraw` (wire kind 3), debits available balance only, never reserved margin. It needs a settlement address on the account and a bridged token for the asset; otherwise it is rejected with `NotBridged`, or `UnknownAsset` for an asset that does not exist.
+- Bridge registers (deposits consumed, deposit chain head, withdrawals, withdrawal chain head) are journaled, restored exactly on revert, and part of the state root. With no bridge traffic the state root is unchanged, so earlier evidence still reproduces.
+
+**Replicas (`ff-replica`).**
+
+- A leader puts up to 16 confirmed L1 deposits in each batch, in order from the consumed cursor. A follower checks them against its own L1 view and refuses the proposal if any deposit is not contiguous or does not match what it sees confirmed. Deposits enter the batch's request hash and the chain commitment.
+- Executing a batch applies its deposits first, then its requests. Each successful withdrawal extends the withdrawal chain with the account's settlement address and the asset's token. A deposit to an address with no bound account still advances the chain but credits no one, so the contract and the replicas agree on the head.
+- Window attestation takes the deposit and withdrawal heads from replica state, and the exit tree tracker also updates accounts that received deposits.
+
+**Soak.** The soak now models an L1 bridge: a deposit lands every 25 ms of load and becomes usable after a 400 ms confirmation delay, 1 in 16 deposits comes from an unbound address, and 4 in 1,000 taker intents are withdrawals. For every window the follower checks the deposit head against the L1 record and folds that window's withdrawals into its payouts; acceptance checks reserves before paying out. At the end of the run the reserves must equal account balances plus unclaimed deposits plus withdrawals not yet paid out. Four new counters cover this: `deposit_chain_mismatch`, `withdrawal_chain_mismatch`, `reserves_short` and `bridge_accounting`.
+
+The 303-second soak (seed 0x5eed, bridge on):
+
+| Measure | Result |
+| --- | ---: |
+| Requests committed | 4,894,938 |
+| Windows accepted | 244 of 245 |
+| Receipts GLOBALLY_FINAL | 4,883,666 |
+| Deposits on L1 / consumed | 12,000 / 12,000 |
+| Withdrawals | 5,844 |
+| Invariant counters (18) | all zero |
+| Resident memory | 139 MiB at end, 141 MiB peak |
+
+Every deposit on L1 was consumed and every window's deposit and withdrawal heads matched. Withdrawals from the last window were still waiting to be paid out when the run stopped, and the end-of-run accounting includes them. Requests committed are 2.4% fewer than the no-bridge run (5,014,047). The traffic mix differs too, so this is not a measured cost of the bridge; it is a soak figure on the dev VM, not a reference-hardware measurement.
+
+**Fix found by the new traffic.** After a checkpoint install a replica kept its old per-batch roots, so retention could exceed its bound. It now clears them on install.
+
+**SDK.** The TypeScript SDK has `Kind.Withdraw` and `withdrawalRequest()`. A Withdraw request was added to the shared golden vectors, and the dev API exit-path golden was regenerated because the dev API soak now includes bridge traffic.
+
+**Not done yet.** Forced inclusion (a user's request queued on L1 that the replicas must include or prove invalid) is the next follow-up. Deposits are confirmed here by a modeled delay; the confirmation depth on a real chain is a deployment parameter and is still open.
+
+Evidence: `ff-soak 300`; `docs/evidence/bridge-flows-soak-300s.json`.

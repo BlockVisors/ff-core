@@ -9,6 +9,10 @@ pub mod kind {
     pub const REST: u8 = 2;
     pub const CANCEL: u8 = 3;
     pub const REJECT: u8 = 4;
+    /// An L1 deposit credited to an account (bridge flow).
+    pub const DEPOSIT: u8 = 5;
+    /// A withdrawal debited from an account's available balance (bridge flow).
+    pub const WITHDRAW: u8 = 6;
     pub const B_BALANCE: u8 = 16;
     pub const B_ACCOUNT: u8 = 17;
     pub const B_ORDER: u8 = 18;
@@ -16,8 +20,10 @@ pub mod kind {
     pub const B_FREE: u8 = 20;
     pub const B_IDMAP: u8 = 21;
     pub const B_MARKET: u8 = 22;
+    /// Before-image of four 64-bit words of the bridge state; `target_slot` is the chunk.
+    pub const B_BRIDGE: u8 = 23;
     pub fn is_result(k: u8) -> bool {
-        k <= REJECT
+        k <= WITHDRAW
     }
 }
 

@@ -757,3 +757,134 @@ fn replica_without_a_record_abstains() {
     assert_eq!(s.replicas[2].attest_window(&pi), Err(Refusal::Unavailable));
     assert!(s.replicas[0].attest_window(&pi).is_ok());
 }
+
+// ---- Bridge flows: L1 deposits in batches ----
+
+use ff_replica::bridge::{deposits_valid, L1View, MAX_DEPOSITS_PER_BATCH};
+use ff_settle::chains::{deposit_next, Deposit};
+
+struct TestL1 {
+    deposits: Vec<(u64, Deposit)>,
+    confirm_ns: u64,
+}
+
+impl L1View for TestL1 {
+    fn confirmed_deposit(&self, id: u64, at_ns: u64) -> Option<Deposit> {
+        let (t, d) = self.deposits.get(id.checked_sub(1)? as usize)?;
+        (t + self.confirm_ns <= at_ns).then_some(*d)
+    }
+}
+
+fn l1_deposit(id: u64, a: u32, asset: u8, amount: u128) -> Deposit {
+    Deposit {
+        id,
+        account: account(a),
+        token: token(asset),
+        domain: 1,
+        amount,
+    }
+}
+
+fn bridged(e: &mut Engine) {
+    for a in 1..=16 {
+        e.config_settlement_address(a, account(a));
+    }
+    for asset in 0..2u8 {
+        e.config_bridged_asset(asset, token(asset), 1);
+    }
+}
+
+#[test]
+fn deposits_enter_batches_and_every_replica_credits_them() {
+    // 40 deposits, one from an address no account is bound to (it advances the chain only).
+    let mut deposits: Vec<(u64, Deposit)> = (1..=40u64)
+        .map(|id| {
+            (
+                id * MS,
+                l1_deposit(id, 1 + (id % 16) as u32, (id % 2) as u8, 1_000 + id as u128),
+            )
+        })
+        .collect();
+    deposits[9].1.account = [0xee; 20];
+    let view = std::sync::Arc::new(TestL1 {
+        deposits: deposits.clone(),
+        confirm_ns: 5 * MS,
+    });
+    let mut s = sim(17, &[]);
+    for r in &mut s.replicas {
+        bridged(&mut r.engine);
+        r.set_l1_view(view.clone());
+    }
+    let totals_before: Vec<u128> = (0..2u8).map(|a| s.replicas[0].engine.total(a)).collect();
+    // Requests keep leaders proposing; deposits also trigger proposals on their own.
+    feed(&mut s, &workload(500, 9), 5, 100);
+    s.run_until(s.now + 200 * MS, 250_000);
+    let head = deposits
+        .iter()
+        .fold([0u8; 32], |h, (_, d)| deposit_next(&h, d));
+    for r in &s.replicas {
+        let b = r.engine.bridge();
+        assert_eq!(b.deposits_consumed, 40);
+        assert_eq!(b.deposit_head, head);
+    }
+    let roots: Vec<[u8; 32]> = s.replicas.iter().map(|r| r.engine.state_root()).collect();
+    assert!(roots.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(assert_safety(&s), 0);
+    // No batch carried more than the cap.
+    let r = &s.replicas[0];
+    assert!(r
+        .log()
+        .iter()
+        .all(|(_, b, _)| b.deposits.len() <= MAX_DEPOSITS_PER_BATCH));
+    // Every bound deposit is credited; the unbound one (id 10) is not.
+    for asset in 0..2u8 {
+        let credited: u128 = deposits
+            .iter()
+            .filter(|(_, d)| d.token == token(asset) && d.id != 10)
+            .map(|(_, d)| d.amount)
+            .sum();
+        assert_eq!(
+            r.engine.total(asset),
+            totals_before[asset as usize] + credited
+        );
+    }
+}
+
+#[test]
+fn followers_check_deposits_against_their_own_l1_view() {
+    let mut e = engine();
+    bridged(&mut e);
+    let d1 = l1_deposit(1, 3, 1, 500);
+    let d2 = l1_deposit(2, 4, 0, 7);
+    let view = TestL1 {
+        deposits: vec![(10 * MS, d1), (20 * MS, d2)],
+        confirm_ns: 5 * MS,
+    };
+    let at = 30 * MS;
+    assert!(deposits_valid(&e, Some(&view), &[], at));
+    assert!(deposits_valid(&e, Some(&view), &[d1, d2], at));
+    // Not confirmed yet at the batch time.
+    assert!(!deposits_valid(&e, Some(&view), &[d1, d2], 22 * MS));
+    // Skips the cursor, or repeats a deposit.
+    assert!(!deposits_valid(&e, Some(&view), &[d2], at));
+    assert!(!deposits_valid(&e, Some(&view), &[d1, d1], at));
+    // Differs from what L1 says.
+    let mut forged = d1;
+    forged.amount += 1;
+    assert!(!deposits_valid(&e, Some(&view), &[forged], at));
+    let mut redirected = d1;
+    redirected.account = account(9);
+    assert!(!deposits_valid(&e, Some(&view), &[redirected], at));
+    // No L1 view: no deposits accepted.
+    assert!(!deposits_valid(&e, None, &[d1], at));
+    // Once consumed, the cursor moves on.
+    let body = ff_replica::BatchBody {
+        requests: Vec::new(),
+        skipped: Vec::new(),
+        deposits: vec![d1],
+    };
+    ff_replica::bridge::execute_body(&mut e, &body, at, None);
+    assert_eq!(e.balance(3, 1).0, 10_000_000_000 + 500);
+    assert!(deposits_valid(&e, Some(&view), &[d2], at));
+    assert!(!deposits_valid(&e, Some(&view), &[d1], at));
+}

@@ -414,3 +414,115 @@ fn long_speculative_window_reverts_to_golden_root() {
     e.revert_to(mark);
     assert_eq!(e.state_root(), golden);
 }
+
+// ---- Bridge flows: L1 deposits and withdrawals ----
+
+#[test]
+fn deposits_credit_available_and_unknown_targets_change_nothing() {
+    let mut e = engine(0, 0);
+    let before = e.state_root();
+    let total = e.total(QUOTE);
+    assert!(e.deposit(3, QUOTE, 5_000));
+    assert_eq!(e.balance(3, QUOTE), (1_000_005_000, 0));
+    assert_eq!(e.total(QUOTE), total + 5_000);
+    assert_ne!(e.state_root(), before);
+    let root = e.state_root();
+    // Unknown account, unknown asset, an amount beyond u64, and an overflowing credit.
+    assert!(!e.deposit(40, QUOTE, 1));
+    assert!(!e.deposit(3, 200, 1));
+    assert!(!e.deposit(3, QUOTE, u128::from(u64::MAX) + 1));
+    assert!(!e.deposit(3, QUOTE, u128::from(u64::MAX)));
+    assert_eq!(e.state_root(), root);
+}
+
+#[test]
+fn withdrawals_debit_available_only() {
+    let mut e = engine(0, 0);
+    let mut t = Trader { id: 2, nonce: 0 };
+    // Rest a buy so part of the quote balance is locked.
+    let o = e.apply(
+        &t.req(Side::Buy, OrderType::Limit, Kind::New, 1_100, 100, 1),
+        Verdict::Valid,
+    );
+    assert_eq!(o.status, Status::Accepted);
+    let (av, lk) = e.balance(2, QUOTE);
+    assert_eq!(lk, 110_000);
+    let total = e.total(QUOTE);
+
+    // Not bridged yet: no settlement address, no L1 token.
+    let probe = t.req(
+        Side::Buy,
+        OrderType::Limit,
+        Kind::Withdraw,
+        QUOTE as u64,
+        1,
+        8,
+    );
+    let o = e.apply(&probe, Verdict::Valid);
+    assert_eq!(o.status, Status::Rejected(RejectReason::NotBridged));
+    e.config_settlement_address(2, [0xa2; 20]);
+    e.config_bridged_asset(QUOTE, [0x71; 20], 1);
+    assert_eq!(e.account_of_address(&[0xa2; 20]), Some(2));
+    assert_eq!(e.asset_of_token(&[0x71; 20], 1), Some(QUOTE));
+    assert_eq!(e.asset_of_token(&[0x71; 20], 2), None);
+    let w = |t: &mut Trader, asset: u64, qty: u64| {
+        t.req(Side::Buy, OrderType::Limit, Kind::Withdraw, asset, qty, 9)
+    };
+    // More than the available balance (the locked part does not count).
+    let o = e.apply(&w(&mut t, QUOTE as u64, av + 1), Verdict::Valid);
+    assert_eq!(o.status, Status::Rejected(RejectReason::Insufficient));
+    let o = e.apply(&w(&mut t, 99, 1), Verdict::Valid);
+    assert_eq!(o.status, Status::Rejected(RejectReason::UnknownAsset));
+    let o = e.apply(&w(&mut t, QUOTE as u64, 0), Verdict::Valid);
+    assert_eq!(o.status, Status::Rejected(RejectReason::ZeroQty));
+    // A rejected withdrawal still consumes its nonce, like any other rejected valid request.
+    let n = e.nonce(2);
+    let o = e.apply(&w(&mut t, QUOTE as u64, av), Verdict::Valid);
+    assert_eq!(o.status, Status::Withdrawn);
+    assert_eq!(e.balance(2, QUOTE), (0, lk));
+    assert_eq!(e.total(QUOTE), total - u128::from(av));
+    assert_eq!(e.nonce(2), n + 1);
+}
+
+#[test]
+fn bridge_flows_revert_exactly() {
+    let mut e = engine(0, 0);
+    let root = e.state_root();
+    e.config_settlement_address(1, [0xa1; 20]);
+    e.config_bridged_asset(BASE, [0x70; 20], 1);
+    let mark = e.journal.producer_idx();
+    assert!(e.deposit(1, BASE, 777));
+    let mut t = Trader { id: 1, nonce: 0 };
+    let o = e.apply(
+        &t.req(
+            Side::Sell,
+            OrderType::Limit,
+            Kind::Withdraw,
+            BASE as u64,
+            500,
+            3,
+        ),
+        Verdict::Valid,
+    );
+    assert_eq!(o.status, Status::Withdrawn);
+    let b = ff_book::BridgeState {
+        deposits_consumed: 7,
+        deposit_head: [0xd1; 32],
+        withdrawals: 1,
+        withdrawal_head: [0x3e; 32],
+    };
+    e.set_bridge(b);
+    assert_eq!(e.bridge(), b);
+    let with_bridge = e.state_root();
+    e.revert_to(mark);
+    assert_eq!(e.bridge(), ff_book::BridgeState::default());
+    assert_eq!(e.state_root(), root);
+    // The registers are part of the state root.
+    e.set_bridge(b);
+    assert_ne!(e.state_root(), root);
+    assert_ne!(
+        e.state_root(),
+        with_bridge,
+        "balances differ from the reverted run"
+    );
+}

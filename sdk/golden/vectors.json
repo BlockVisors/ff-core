@@ -143,6 +143,25 @@
       },
       "seed": "0xb08369dc8ba4f46037826ce338ee912c99d93aff4d30fc0923eeed5b0719aed5",
       "signature": "0xdcea0f024ee6ad2a0f4c41f72fa92766f3ce7234c267ec76a37507435442aaa67a69e302a3a2e3c2d69eab1cbccaa55acfa2b3a7d37995045a45e3ee9057d20d"
+    },
+    {
+      "digest": "0xe24cb1aa7af6a61d707210dea7f6bc952e37d69b44647f02943f9a387a67daac",
+      "encoded": "0x020000000a000000000000006700000003010003000000000000044f000000000000000800000000dead0003187d3ce999885e00",
+      "pubkey": "0x1ff068f4730f115ecf35f0b81054593acc60ad0485e09d4de30cc048a330e03b",
+      "request": {
+        "client_ref": "3735879683",
+        "expires_at_ns": "1764633603000000000",
+        "kind": 3,
+        "market_id": 3,
+        "nonce": "103",
+        "order_type": 0,
+        "price_ticks": "1103",
+        "qty": "8",
+        "side": 1,
+        "trader_handle": 10
+      },
+      "seed": "0x588d822e1c14b6558712839fc7808843cba85e417f300a6cf5160513f1665544",
+      "signature": "0xb2344ddd9929419d12b685d6213d995d0739e5688b74882a161a7e0b2cbdc25a79612f4ade98e8ab80923a19164e4d91c324061dfc5dd4c2ac571ef6ff151c00"
     }
   ],
   "window": {

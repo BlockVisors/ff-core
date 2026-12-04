@@ -48,6 +48,9 @@ pub enum Kind {
     New = 0,
     Cancel = 1,
     Replace = 2,
+    /// Withdraw `qty` of asset `price_ticks` from the trader's available balance to its
+    /// settlement address on L1. Paid out when the covering proof window is accepted.
+    Withdraw = 3,
 }
 
 impl Side {
@@ -64,7 +67,7 @@ impl OrderType {
 }
 impl Kind {
     pub fn from_u8(v: u8) -> Option<Self> {
-        [Self::New, Self::Cancel, Self::Replace]
+        [Self::New, Self::Cancel, Self::Replace, Self::Withdraw]
             .into_iter()
             .find(|x| *x as u8 == v)
     }

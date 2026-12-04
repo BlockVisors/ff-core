@@ -21,6 +21,6 @@ pub mod journal;
 
 pub use engine::Verdict;
 pub use engine::{
-    AccountLimits, Engine, FillInfo, MarketCfg, Outcome, RejectReason, Status, ASSETS,
+    AccountLimits, BridgeState, Engine, FillInfo, MarketCfg, Outcome, RejectReason, Status, ASSETS,
 };
 pub use journal::Journal;
