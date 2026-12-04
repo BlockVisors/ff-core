@@ -133,6 +133,8 @@ pub struct Replica {
     memo: Option<std::sync::Arc<VerifyMemo>>,
     /// Window attestation (S3); `None` unless set.
     pub(crate) attestor: Option<crate::attest::Attestor>,
+    /// This replica's view of the L1 bridge; `None` without bridge flows.
+    l1: Option<std::sync::Arc<dyn crate::bridge::L1View>>,
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
@@ -246,6 +248,7 @@ impl Replica {
             peers,
             memo: None,
             attestor: None,
+            l1: None,
             engine,
             epoch: 0,
             log: Vec::new(),
@@ -372,16 +375,13 @@ impl Replica {
     }
 
     fn execute(&mut self, body: &BatchBody, batch_time_ns: u64) -> Vec<Outcome> {
-        body.requests
-            .iter()
-            .zip(&body.skipped)
-            .map(|(r, &skip)| {
-                self.engine.apply(
-                    &r.req,
-                    verdict_with(r, skip, batch_time_ns, self.memo.as_deref()),
-                )
-            })
-            .collect()
+        crate::bridge::execute_body(&mut self.engine, body, batch_time_ns, self.memo.as_deref())
+    }
+
+    /// Sets the replica's view of the L1 bridge. Without one it proposes no deposits and
+    /// refuses proposals that carry any.
+    pub fn set_l1_view(&mut self, view: std::sync::Arc<dyn crate::bridge::L1View>) {
+        self.l1 = Some(view);
     }
 
     fn revert_spec(&mut self) {
@@ -423,7 +423,11 @@ impl Replica {
                     return;
                 }
             }
-            if !self.mempool.is_empty() {
+            let deposits_waiting = self.l1.as_ref().is_some_and(|v| {
+                v.confirmed_deposit(self.engine.bridge().deposits_consumed + 1, now)
+                    .is_some()
+            });
+            if !self.mempool.is_empty() || deposits_waiting {
                 self.propose(None, now, out);
             }
         }
@@ -482,10 +486,15 @@ impl Replica {
                     .map(|x| x.1)
                     .collect();
                 let skipped = reqs.iter().map(Self::leader_skips).collect();
+                let deposits = match &self.l1 {
+                    Some(v) => crate::bridge::next_deposits(&self.engine, v.as_ref(), now),
+                    None => Vec::new(),
+                };
                 (
                     BatchBody {
                         requests: reqs,
                         skipped,
+                        deposits,
                     },
                     now,
                 )
@@ -529,9 +538,7 @@ impl Replica {
             let mut shadow = self.engine.clone();
             shadow.revert_to(mark);
             let m2 = shadow.journal.producer_idx();
-            for (r, &s) in alt.requests.iter().zip(&alt.skipped) {
-                shadow.apply(&r.req, verdict_with(r, s, batch_time, self.memo.as_deref()));
-            }
+            crate::bridge::execute_body(&mut shadow, &alt, batch_time, self.memo.as_deref());
             let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
             let h2 = BatchHeader {
                 requests_hash: alt.requests_hash(),
@@ -626,12 +633,12 @@ impl Replica {
         let mut shadow = self.engine.clone();
         shadow.revert_to(s.mark);
         let m2 = shadow.journal.producer_idx();
-        for (r, &k) in alt.requests.iter().zip(&alt.skipped) {
-            shadow.apply(
-                &r.req,
-                verdict_with(r, k, s.header.batch_time_ns, self.memo.as_deref()),
-            );
-        }
+        crate::bridge::execute_body(
+            &mut shadow,
+            &alt,
+            s.header.batch_time_ns,
+            self.memo.as_deref(),
+        );
         let rc2 = shadow.result_commitment(m2, shadow.journal.producer_idx());
         let h2 = BatchHeader {
             requests_hash: alt.requests_hash(),
@@ -759,6 +766,14 @@ impl Replica {
         }
         if header.requests_hash != body.requests_hash() {
             return bad(self, "requests_hash");
+        }
+        if !crate::bridge::deposits_valid(
+            &self.engine,
+            self.l1.as_deref(),
+            &body.deposits,
+            header.batch_time_ns,
+        ) {
+            return bad(self, "deposits");
         }
         if !header.neighbor_refs.is_empty() {
             return bad(self, "neighbor_refs must be empty in v1");
@@ -1184,6 +1199,9 @@ impl Replica {
         });
         self.votes.clear();
         self.snapshots.retain(|s, _| *s > c.batch_seq);
+        // Every older root belongs to history the install replaced (the log restarts here), so
+        // keep only the checkpoint's, as `prune` would.
+        self.roots.clear();
         self.roots.push((c.batch_seq, c.state_root));
         self.stable_checkpoint = Some(c.clone());
         self.locked = None;

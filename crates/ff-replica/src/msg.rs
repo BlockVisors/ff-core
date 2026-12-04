@@ -50,6 +50,9 @@ impl BatchHeader {
 pub struct BatchBody {
     pub requests: Vec<SignedRequest>,
     pub skipped: Vec<bool>,
+    /// L1 deposits this batch consumes, in id order, continuing the book's deposit cursor.
+    /// Applied before the requests. Each replica checks them against its own L1 view.
+    pub deposits: Vec<ff_settle::chains::Deposit>,
 }
 
 impl BatchBody {
@@ -61,6 +64,14 @@ impl BatchBody {
             h.update(r.pubkey);
             h.update(r.signature);
             h.update([*s as u8]);
+        }
+        // Deposits are hashed only when present, so batches without bridge flows keep the hash
+        // they had before deposits existed.
+        if !self.deposits.is_empty() {
+            h.update(b"ff-deposits/v1");
+            for d in &self.deposits {
+                h.update(deposit_digest(d));
+            }
         }
         h.finalize().into()
     }
@@ -74,6 +85,14 @@ pub fn chain_commitment(
     result_commitment: &[u8; 32],
 ) -> [u8; 32] {
     let mut c = *prev;
+    for d in &body.deposits {
+        c = Sha256::new()
+            .chain_update(b"ff-chain-dep")
+            .chain_update(c)
+            .chain_update(deposit_digest(d))
+            .finalize()
+            .into();
+    }
     for r in &body.requests {
         c = Sha256::new()
             .chain_update(b"ff-chain-req")
@@ -88,6 +107,12 @@ pub fn chain_commitment(
         .chain_update(result_commitment)
         .finalize()
         .into()
+}
+
+/// Digest of one L1 deposit as a batch carries it: the deposit-chain entry (C7) under a zero
+/// head, which binds every field.
+pub fn deposit_digest(d: &ff_settle::chains::Deposit) -> [u8; 32] {
+    ff_settle::chains::deposit_next(&[0; 32], d)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

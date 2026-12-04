@@ -7,7 +7,7 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 import {
   ENCODED_LEN, ExitTree, buildClaim, encodeRequest, exitLeaf, exitNode, exitNullifier, fromHex, piHash, eip191,
   requestDigest, signRequest, toHex, verifyCert, verifyExitProof, verifyRequest, withdrawalUnlocked,
-  addressOfPublicKey, type ExitEntry, type PublicInputs, type Request,
+  addressOfPublicKey, Kind, withdrawalRequest, type ExitEntry, type PublicInputs, type Request,
 } from "../src/index.ts";
 
 const v = JSON.parse(readFileSync(new URL("../../golden/vectors.json", import.meta.url), "utf8"));
@@ -92,4 +92,20 @@ test("finality: withdrawals locked until GLOBALLY_FINAL", () => {
   const r = { receiptId: "0x01", account: 1, batchSeq: 5, finality: "LOCALLY_FINAL" as const, qcHash: "0x02" };
   assert.ok(!withdrawalUnlocked(r));
   assert.ok(withdrawalUnlocked({ ...r, finality: "GLOBALLY_FINAL", l1Tx: "0x03" }));
+});
+
+test("withdrawal requests build the Withdraw kind the Rust vectors use", () => {
+  const x = v.requests.find((q: { request: { kind: number } }) => q.request.kind === Kind.Withdraw);
+  assert.ok(x, "golden vectors include a withdrawal");
+  const r = withdrawalRequest({
+    traderHandle: x.request.trader_handle,
+    nonce: BigInt(x.request.nonce),
+    asset: Number(x.request.price_ticks),
+    amount: BigInt(x.request.qty),
+    clientRef: BigInt(x.request.client_ref),
+    expiresAtNs: BigInt(x.request.expires_at_ns),
+  });
+  // Market, side and order type are ignored for withdrawals; the vector carries its own.
+  const same = { ...r, marketId: x.request.market_id, side: x.request.side, orderType: x.request.order_type };
+  assert.equal(toHex(requestDigest(same)), x.digest);
 });

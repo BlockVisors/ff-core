@@ -61,15 +61,15 @@ fn pi() -> PublicInputs {
 }
 
 fn vectors() -> Value {
-    let reqs: Vec<Value> = (0..3u8)
+    let reqs: Vec<Value> = (0..4u8)
         .map(|i| {
             let r = Request {
                 trader_handle: 7 + i as u32,
                 nonce: 100 + i as u64,
                 market_id: i as u32,
                 side: if i % 2 == 0 { Side::Buy } else { Side::Sell },
-                order_type: [OrderType::Limit, OrderType::Ioc, OrderType::PostOnly][i as usize],
-                kind: [Kind::New, Kind::Cancel, Kind::Replace][i as usize],
+                order_type: [OrderType::Limit, OrderType::Ioc, OrderType::PostOnly, OrderType::Limit][i as usize],
+                kind: [Kind::New, Kind::Cancel, Kind::Replace, Kind::Withdraw][i as usize],
                 price_ticks: 1_100 + i as u64,
                 qty: 5 + i as u64,
                 client_ref: 0xdead_0000 + i as u64,

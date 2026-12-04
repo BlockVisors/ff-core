@@ -104,6 +104,10 @@ pub enum RejectReason {
     Expired,
     /// The signed expiry is further ahead than the protocol's maximum lifetime.
     ExpiryTooFar,
+    /// A withdrawal names an asset id outside the book.
+    UnknownAsset,
+    /// A withdrawal from an account with no settlement address, or of an asset with no L1 token.
+    NotBridged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +116,8 @@ pub enum Status {
     Filled,
     Partial,
     Cancelled,
+    /// A withdrawal was debited; it is paid out on L1 with the covering proof window.
+    Withdrawn,
     Rejected(RejectReason),
 }
 
@@ -140,6 +146,48 @@ pub enum Verdict {
     ExpiryTooFar,
 }
 
+/// Settlement-bridge registers carried in the book state, so they are journaled (revert with a
+/// speculative batch), covered by the state root and shipped in checkpoints. The replica layer
+/// computes the hash-chain heads; the engine only stores them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeState {
+    /// Id of the last L1 deposit the book has consumed (0: none).
+    pub deposits_consumed: u64,
+    /// Head of the deposit chain over the consumed deposits (C7).
+    pub deposit_head: [u8; 32],
+    /// Number of withdrawals debited so far.
+    pub withdrawals: u64,
+    /// Head of the withdrawal chain over every debited withdrawal (C7).
+    pub withdrawal_head: [u8; 32],
+}
+
+impl BridgeState {
+    fn words(&self) -> [u64; 12] {
+        let mut w = [0u64; 12];
+        w[0] = self.deposits_consumed;
+        w[1] = self.withdrawals;
+        for i in 0..4 {
+            let r = 8 * i..8 * i + 8;
+            w[4 + i] = u64::from_be_bytes(self.deposit_head[r.clone()].try_into().expect("8"));
+            w[8 + i] = u64::from_be_bytes(self.withdrawal_head[r].try_into().expect("8"));
+        }
+        w
+    }
+
+    fn from_words(w: &[u64; 12]) -> Self {
+        let mut b = Self {
+            deposits_consumed: w[0],
+            withdrawals: w[1],
+            ..Self::default()
+        };
+        for i in 0..4 {
+            b.deposit_head[8 * i..8 * i + 8].copy_from_slice(&w[4 + i].to_be_bytes());
+            b.withdrawal_head[8 * i..8 * i + 8].copy_from_slice(&w[8 + i].to_be_bytes());
+        }
+        b
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     markets: Vec<Market>,
@@ -149,6 +197,12 @@ pub struct Engine {
     ids: IdMap,
     pub journal: Journal,
     fee_account: u32,
+    bridge: BridgeState,
+    /// Bridge configuration (governed, like limits): settlement address → account, and asset →
+    /// (L1 token, domain). Not part of the state root, like the other configuration.
+    l1_accounts: std::collections::BTreeMap<[u8; 20], u32>,
+    l1_address: std::collections::BTreeMap<u32, [u8; 20]>,
+    l1_assets: [Option<([u8; 20], u32)>; ASSETS],
 }
 
 type R<T> = Result<T, RejectReason>;
@@ -183,6 +237,10 @@ impl Engine {
             ids: IdMap::new(max_orders as usize),
             journal: Journal::new(journal_cap),
             fee_account,
+            bridge: BridgeState::default(),
+            l1_accounts: Default::default(),
+            l1_address: Default::default(),
+            l1_assets: [None; ASSETS],
         };
         e.accounts[fee_account as usize].exists = true;
         e
@@ -233,6 +291,42 @@ impl Engine {
     pub fn config_kill(&mut self, a: u32, killed: bool) {
         self.accounts[a as usize].killed = killed;
     }
+    /// Binds account `a` to its settlement address on L1: deposits from that address credit `a`,
+    /// and `a`'s withdrawals pay out to it. One address per account and one account per address.
+    pub fn config_settlement_address(&mut self, a: u32, address: [u8; 20]) {
+        assert!(
+            self.accounts[a as usize].exists,
+            "configure the account first"
+        );
+        assert!(
+            !self.l1_accounts.contains_key(&address),
+            "address already bound"
+        );
+        if let Some(old) = self.l1_address.insert(a, address) {
+            self.l1_accounts.remove(&old);
+        }
+        self.l1_accounts.insert(address, a);
+    }
+    /// Binds `asset` to its L1 token and bridge domain.
+    pub fn config_bridged_asset(&mut self, asset: u8, token: [u8; 20], domain: u32) {
+        self.l1_assets[asset as usize] = Some((token, domain));
+    }
+    pub fn account_of_address(&self, address: &[u8; 20]) -> Option<u32> {
+        self.l1_accounts.get(address).copied()
+    }
+    pub fn settlement_address(&self, a: u32) -> Option<[u8; 20]> {
+        self.l1_address.get(&a).copied()
+    }
+    pub fn asset_of_token(&self, token: &[u8; 20], domain: u32) -> Option<u8> {
+        self.l1_assets
+            .iter()
+            .position(|x| *x == Some((*token, domain)))
+            .map(|i| i as u8)
+    }
+    pub fn token_of_asset(&self, asset: u8) -> Option<([u8; 20], u32)> {
+        self.l1_assets.get(asset as usize).copied().flatten()
+    }
+
     /// Deposit credited from a finalized L1 event (via a sequenced record in production).
     pub fn config_credit(&mut self, a: u32, asset: u8, amount: u64) {
         let b = &mut self.accounts[a as usize].bal[asset as usize];
@@ -240,6 +334,28 @@ impl Engine {
     }
 
     // ---------- reads ----------
+
+    pub fn bridge(&self) -> BridgeState {
+        self.bridge
+    }
+
+    /// Replaces the bridge registers, journaling the before-image of every changed chunk.
+    pub fn set_bridge(&mut self, b: BridgeState) {
+        let (old, new) = (self.bridge.words(), b.words());
+        for c in 0..3 {
+            let r = 4 * c..4 * c + 4;
+            if old[r.clone()] != new[r] {
+                let mut x = rec(kind::B_BRIDGE);
+                x.target_slot = c as u32;
+                x.prior_remaining = old[4 * c];
+                x.fill_qty = old[4 * c + 1];
+                x.fill_price = old[4 * c + 2];
+                x.account_handle = old[4 * c + 3];
+                self.log(x);
+            }
+        }
+        self.bridge = b;
+    }
 
     /// Account that receives trading fees.
     pub fn fee_account(&self) -> u32 {
@@ -286,6 +402,10 @@ impl Engine {
             ids: self.ids.clone(),
             journal,
             fee_account: self.fee_account,
+            bridge: self.bridge,
+            l1_accounts: self.l1_accounts.clone(),
+            l1_address: self.l1_address.clone(),
+            l1_assets: self.l1_assets,
         })
     }
 
@@ -340,6 +460,14 @@ impl Engine {
             }
         }
         h.update(self.free_head.to_be_bytes());
+        // Bridge registers: hashed only once a bridge flow has happened, so books that never
+        // moved funds across the bridge keep the roots they had before bridge flows existed.
+        if self.bridge != BridgeState::default() {
+            h.update(b"ff-book-bridge/v1");
+            for w in self.bridge.words() {
+                h.update(w.to_be_bytes());
+            }
+        }
         h.finalize().into()
     }
 
@@ -509,6 +637,15 @@ impl Engine {
                 kind::B_MARKET => {
                     self.markets[r.target_slot as usize].ref_price = r.prior_remaining
                 }
+                kind::B_BRIDGE => {
+                    let mut w = self.bridge.words();
+                    let c = 4 * r.target_slot as usize;
+                    w[c] = r.prior_remaining;
+                    w[c + 1] = r.fill_qty;
+                    w[c + 2] = r.fill_price;
+                    w[c + 3] = r.account_handle;
+                    self.bridge = BridgeState::from_words(&w);
+                }
                 _ => {} // result records carry no state
             }
         }
@@ -570,6 +707,10 @@ impl Engine {
             Kind::Replace => self
                 .cancel(a, req.client_ref)
                 .and_then(|_| self.new_order(req)),
+            Kind::Withdraw => self.withdraw(a, req).map(|_| Outcome {
+                status: Status::Withdrawn,
+                fills: Vec::new(),
+            }),
         };
         match res {
             Ok(o) => o,
@@ -578,6 +719,50 @@ impl Engine {
                 reject(self, why)
             }
         }
+    }
+
+    /// Debits `qty` of asset `price_ticks` from the available balance. Locked funds (resting
+    /// orders) cannot be withdrawn.
+    fn withdraw(&mut self, a: u32, req: &Request) -> R<()> {
+        if req.price_ticks >= ASSETS as u64 {
+            return Err(RejectReason::UnknownAsset);
+        }
+        if req.qty == 0 {
+            return Err(RejectReason::ZeroQty);
+        }
+        let asset = req.price_ticks as u8;
+        if self.settlement_address(a).is_none() || self.token_of_asset(asset).is_none() {
+            return Err(RejectReason::NotBridged);
+        }
+        let (av, lk) = self.balance(a, asset);
+        if av < req.qty {
+            return Err(RejectReason::Insufficient);
+        }
+        self.set_bal(a, asset, (av - req.qty, lk));
+        self.result(kind::WITHDRAW, a, asset as u32, req.qty, 0, req.client_ref);
+        Ok(())
+    }
+
+    /// Credits an L1 deposit to account `a`. Returns `false`, changing nothing, when the
+    /// account or asset is unknown or the amount does not fit: the deposit stays in the bridge's
+    /// reserves, unclaimed in the book.
+    pub fn deposit(&mut self, a: u32, asset: u8, amount: u128) -> bool {
+        let known = (a as usize) < self.accounts.len()
+            && self.accounts[a as usize].exists
+            && (asset as usize) < ASSETS;
+        let Ok(amount) = u64::try_from(amount) else {
+            return false;
+        };
+        if !known {
+            return false;
+        }
+        let (av, lk) = self.balance(a, asset);
+        let Some(next) = av.checked_add(amount) else {
+            return false;
+        };
+        self.set_bal(a, asset, (next, lk));
+        self.result(kind::DEPOSIT, a, asset as u32, amount, 0, 0);
+        true
     }
 
     fn cancel(&mut self, a: u32, client_ref: u64) -> R<()> {

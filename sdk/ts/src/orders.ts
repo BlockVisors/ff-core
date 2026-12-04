@@ -20,7 +20,11 @@ const DOMAIN = new TextEncoder().encode("ff-request/v2");
 
 export const Side = { Buy: 0, Sell: 1 } as const;
 export const OrderType = { Limit: 0, Ioc: 1, PostOnly: 2 } as const;
-export const Kind = { New: 0, Cancel: 1, Replace: 2 } as const;
+/**
+ * `Withdraw` moves `qty` of asset `priceTicks` from the trader's available balance to its
+ * settlement address on L1; it is paid out when the covering proof window is accepted.
+ */
+export const Kind = { New: 0, Cancel: 1, Replace: 2, Withdraw: 3 } as const;
 
 export interface Request {
   traderHandle: number;
@@ -76,4 +80,27 @@ export function verifyRequest(s: SignedRequest): boolean {
   } catch {
     return false;
   }
+}
+
+/** A withdrawal request: `amount` of book asset `asset` to the trader's settlement address. */
+export function withdrawalRequest(p: {
+  traderHandle: number;
+  nonce: bigint;
+  asset: number;
+  amount: bigint;
+  clientRef?: bigint;
+  expiresAtNs: bigint;
+}): Request {
+  return {
+    traderHandle: p.traderHandle,
+    nonce: p.nonce,
+    marketId: 0,
+    side: Side.Buy,
+    orderType: OrderType.Limit,
+    kind: Kind.Withdraw,
+    priceTicks: BigInt(p.asset),
+    qty: p.amount,
+    clientRef: p.clientRef ?? 0n,
+    expiresAtNs: p.expiresAtNs,
+  };
 }

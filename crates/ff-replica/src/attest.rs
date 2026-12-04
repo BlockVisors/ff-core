@@ -259,9 +259,10 @@ impl Replica {
 
 /// A [`SettlementTracker`] over a fixed set of accounts and assets: one exit leaf per (account,
 /// asset) in domain `domain`. Per committed batch it updates only the leaves of the accounts the
-/// batch touched (each request's trader, each fill's maker, and the fee account when there were
-/// fills), O(touched × log n). It has no
-/// deposit or withdrawal chain and no forced-inclusion queue, so those inputs stay zero.
+/// batch touched (each deposit's account, each request's trader, each fill's maker, and the fee
+/// account when there were fills), O(touched × log n). The deposit and withdrawal chain heads
+/// come from the book's bridge registers; there is no forced-inclusion queue yet, so that
+/// coverage stays zero.
 pub struct ExitTreeTracker {
     /// (engine account handle, settlement address).
     accounts: Vec<(u32, Address)>,
@@ -285,11 +286,12 @@ impl ExitTreeTracker {
     }
 
     fn view(&self, engine: &Engine) -> SettlementView {
+        let bridge = engine.bridge();
         SettlementView {
             exit_root: self.tree.root(),
             domain_totals: self.assets.iter().map(|&(a, _)| engine.total(a)).collect(),
-            deposit_chain_head: [0; 32],
-            withdrawal_chain_head: [0; 32],
+            deposit_chain_head: bridge.deposit_head,
+            withdrawal_chain_head: bridge.withdrawal_head,
             forced_covered: [0; 32],
             forced_processed: 0,
         }
@@ -351,6 +353,9 @@ impl SettlementTracker for ExitTreeTracker {
         outcomes: &[Outcome],
     ) -> SettlementView {
         let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for d in &body.deposits {
+            touched.extend(engine.account_of_address(&d.account));
+        }
         for r in &body.requests {
             touched.insert(r.req.trader_handle);
         }

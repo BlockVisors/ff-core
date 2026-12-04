@@ -227,6 +227,8 @@ impl Clients {
                     );
                 }
             }
+            // A withdrawal never rests an order.
+            Kind::Withdraw => {}
         }
     }
 }

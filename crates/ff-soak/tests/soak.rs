@@ -27,6 +27,16 @@ fn short_soak_holds_every_invariant() {
     assert_eq!(r.violations.total(), 0, "{:?}", r.violations);
     assert!(r.mempool_left.iter().all(|&m| m == 0), "mempool drained");
     assert!(r.committed_requests > 50_000);
+    // Bridge flows: deposits in, withdrawals out and paid on accepted windows. The accounting
+    // invariants (chain heads, reserves, end-of-run balance) are among the counters above.
+    let b = &r.bridge;
+    assert!(b.deposits_consumed > 100 && b.deposits_consumed <= b.deposits_on_l1);
+    assert!(
+        b.unclaimed.iter().sum::<u128>() > 0,
+        "unbound deposits stay unclaimed"
+    );
+    assert!(b.withdrawals > 20, "{b:?}");
+    assert!(b.paid_out.iter().sum::<u128>() > 0, "{b:?}");
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
     // had in flight behind it. The client model resyncs; the share stays bounded.
     assert!(
