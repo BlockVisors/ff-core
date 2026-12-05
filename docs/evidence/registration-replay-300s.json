@@ -1,0 +1,42 @@
+{
+  "trace": "ff-soak 300 with FF_SOAK_TRACE (not committed; reproducible)",
+  "seed": 24301,
+  "load_ms": 300000,
+  "counts": {
+    "deposit": 12000,
+    "register": 6,
+    "forced": 336,
+    "window": 249,
+    "withdrawals": 6181,
+    "applied": 237,
+    "invalid": 99
+  },
+  "submit_proof_gas": {
+    "windows": 249,
+    "min": 291611,
+    "median": 510048,
+    "max": 800375,
+    "mean": 516405,
+    "mean_withdrawals": 24.8
+  },
+  "exit_mode": {
+    "window_id": 249,
+    "claims": 50,
+    "unclaimed_leaves": 2,
+    "reclaims": 20,
+    "refused": 10,
+    "claimed": {
+      "1": "200227937",
+      "2": "200220883951"
+    },
+    "reclaimed": {
+      "1": "550",
+      "2": "307163"
+    },
+    "reserves_left": {
+      "1": "0",
+      "2": "0"
+    }
+  },
+  "note": "Local chain (31337), LocalDevProofVerifier stand-in: excludes real proof verification (A9)."
+}

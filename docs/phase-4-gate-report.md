@@ -330,3 +330,47 @@ Every unit the bridge held left through an exit claim or a deposit reclaim. The 
 Tests: 185 Rust tests (new: `unclaimed_deposits_count_in_totals_and_revert_exactly`), 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/exit-mode-from-soak-300s.json`.
+
+## Follow-up: held deposits are credited when their address registers (2026-12-05)
+
+dg's choice after the follow-up above. A deposit held unclaimed no longer needs Exit Mode to leave. Once its address registers, the deposit moves into an account and can be withdrawn normally.
+
+**How an address registers.** The operator provisions the account as before, but with no settlement address. It also gives the account an invite secret (governed configuration, `Engine::config_invite`) and hands that secret to the owner off-chain. The owner then calls `Bridge.register(handle, tag)` from the address they deposit from. The tag is SHA-256 of the secret, the sender's address and the handle. L1 proves the sender. The tag proves that the operator invited this address to this account. A tag copied from the mempool is worthless when sent from any other address. Binding happens only when neither the account nor the address is bound yet, so it cannot redirect an existing account's withdrawals.
+
+- **Contract (`Bridge.sol`).** `register` appends an entry to the deposit chain (tag 0x13) and takes the next deposit id, so windows consume it in order like a deposit, and the verifier's head checks are unchanged. It moves no funds. `reclaimDeposit` hashes with the deposit tag, so a registration can never be reclaimed. Measured gas: 57,454 (a deposit is 153,691).
+- **Chain types (`ff-settle`).** `Deposit::register` carries the handle and tag. The Rust and Solidity hashes are checked against each other through a golden vector.
+- **Book (`ff-book`).** `Engine::register(address, account, tag)` checks the invite, binds the address, emits a `REGISTER` result, and moves every amount held at the address into the account. An amount that does not fit a balance stays held. Everything is journaled and reverts exactly. Registrations are part of the state root once any exist. A refused registration changes nothing.
+- **Execution and exit tree (`ff-replica`).** Execution applies registrations in deposit-chain order. Deposits from the address after the registration credit the account directly. `ExitTreeTracker` adds a newly registered account to its tracked set and rebuilds. The address's held-deposit leaf becomes the account's leaf at the same address, so the exit root's coverage is unchanged.
+- **Soak.** When the bridge is modeled, three late accounts are provisioned with invites. One deposit in 16 comes from an address with no account, spread over a stranger and the three late owners. Six registrations run on a fixed schedule:
+  - The first late account's tag is sent from another address (a copied tag).
+  - Its owner registers.
+  - The owner sends the same registration again.
+  - The bound owner tries a valid-looking tag for a second account.
+  - The second and third owners register at 90 s and 180 s.
+
+  The harness decides by its own rules which registrations should bind. After every batch it checks that the book bound exactly those, and that nothing stays held at a registered address (new counter `registration_mismatch`). With the tag check removed from the book, the short soak fails on this counter.
+- **Replay.** The replay sends registrations from the owners' addresses, and the Exit Mode drill treats them as entries that are never reclaimable.
+
+**Result.** 303-second soak (seed 0x5eed), replayed on the contracts, then Exit Mode at window 249:
+
+| Measure | Result |
+| --- | ---: |
+| Soak: requests committed, windows accepted, invariant counters | 4,985,771, 249 of 250, all 22 zero |
+| Registrations sent / bound / refused | 6 / 3 / 3 |
+| Held deposits moved into registered accounts | 4,333 (domain 1), 4,365,257 (domain 2) |
+| Still held, at the address that never registered | 4,965 (domain 1), 4,721,718 (domain 2) |
+| Contract replay | all 249 windows accepted with matching state; 6 registrations replayed |
+| Exit claims / deposits reclaimed / forged or replayed attempts refused | 50 / 20 / 10 |
+| **Bridge reserves left in each domain** | **0** |
+
+The short golden trace in CI covers the copied tag, the owner's registration, the repeat and the bound address (4 registrations, 1 bound), and also ends with zero reserves.
+
+**Open items.**
+- `config_invite` is a configuration call, like `config_settlement_address`. The governed console path has no proposal kind for it yet, so provisioning an invited account at runtime still needs that wiring.
+- The invite secret sits in each replica's configuration. In the pilot it should come from the sealed store, like other operator secrets.
+- Anyone can send registrations for the price of gas. Like small deposits, they take deposit-chain slots (at most `MAX_DEPOSITS_PER_BATCH` per batch). A bond or a minimum fee is possible if this becomes a problem.
+- An address that never registers still recovers its deposits only in Exit Mode, through its leaf.
+
+Tests: 186 Rust tests (new: `registration_binds_with_a_valid_tag_and_moves_held_deposits`), 34 contract tests (new: registrations join the deposit chain and cannot be reclaimed) and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/registration-soak-300s.json`, `docs/evidence/registration-replay-300s.json`.
