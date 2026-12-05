@@ -306,6 +306,8 @@ pub struct ExitTreeTracker {
     unclaimed_leaf: BTreeMap<(Address, u8), usize>,
     /// The engine's unclaimed amounts as of the last update, in its order.
     unclaimed_seen: Vec<u128>,
+    /// Registrations of the engine as of the last update.
+    registered_seen: usize,
 }
 
 impl ExitTreeTracker {
@@ -317,7 +319,23 @@ impl ExitTreeTracker {
             index: BTreeMap::new(),
             unclaimed_leaf: BTreeMap::new(),
             unclaimed_seen: Vec::new(),
+            registered_seen: 0,
         }
+    }
+
+    /// Accounts the engine bound by registration since the last update join the tracked
+    /// accounts (their leaves sit at the registered address). Returns whether any joined.
+    fn take_registrations(&mut self, engine: &Engine) -> bool {
+        let new = &engine.registered()[self.registered_seen.min(engine.registered().len())..];
+        let mut joined = false;
+        for &(h, address) in new {
+            if !self.accounts.iter().any(|&(x, _)| x == h) {
+                self.accounts.push((h, address));
+                joined = true;
+            }
+        }
+        self.registered_seen = engine.registered().len();
+        joined
     }
 
     fn view(&self, engine: &Engine) -> SettlementView {
@@ -360,6 +378,7 @@ impl ExitTreeTracker {
 impl SettlementTracker for ExitTreeTracker {
     fn reset(&mut self, engine: &Engine) -> SettlementView {
         use ff_settle::exit_tree::{ExitEntry, ExitTree};
+        self.take_registrations(engine);
         let mut entries = Vec::with_capacity(self.accounts.len() * self.assets.len());
         for &(h, account) in &self.accounts {
             for &(asset, token, domain) in &self.assets {
@@ -429,7 +448,9 @@ impl SettlementTracker for ExitTreeTracker {
         // A new unclaimed entry adds a leaf: rebuild (rare: a first deposit from an address with
         // no account). Changed amounts update their leaves in place.
         let unclaimed = engine.unclaimed();
-        if unclaimed.len() != self.unclaimed_seen.len() {
+        // A registration that binds an untracked account moves its address's leaves into an
+        // account leaf: rebuild as well.
+        if unclaimed.len() != self.unclaimed_seen.len() || self.take_registrations(engine) {
             return self.reset(engine);
         }
         let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();

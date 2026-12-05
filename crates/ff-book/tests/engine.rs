@@ -1,4 +1,7 @@
-use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
+use ff_book::{
+    registration_tag, AccountLimits, Engine, MarketCfg, RegisterRefusal, RejectReason, Status,
+    Verdict,
+};
 use ff_wire::{Kind, OrderType, Request, Side};
 
 const FEE: u32 = 0;
@@ -565,4 +568,86 @@ fn unclaimed_deposits_count_in_totals_and_revert_exactly() {
     assert!(e.hold_unclaimed(stranger, BASE, 2));
     assert!(e.hold_unclaimed([0xef; 20], BASE, u128::from(u64::MAX) + 9));
     assert_eq!(e.state_root(), held);
+}
+
+#[test]
+fn registration_binds_with_a_valid_tag_and_moves_held_deposits() {
+    let mut e = engine(0, 0);
+    e.config_bridged_asset(BASE, [0x70; 20], 1);
+    e.config_bridged_asset(QUOTE, [0x71; 20], 2);
+    // Account 20: provisioned with an invite, no balance and no settlement address.
+    e.config_account(
+        20,
+        AccountLimits {
+            max_order_qty: 1_000,
+            max_notional: 1_000_000,
+            max_open_orders: 10,
+        },
+    );
+    let secret = [0x5a; 32]; // ff:synthetic-begin
+    let owner = [0xd1; 20];
+    let thief = [0xd2; 20]; // ff:synthetic-end
+    e.config_invite(20, secret);
+    // Held at the owner's address before registering, plus one amount that cannot fit a balance.
+    assert!(e.hold_unclaimed(owner, BASE, 700));
+    assert!(e.hold_unclaimed(owner, QUOTE, u128::from(u64::MAX) + 1));
+    let totals = (e.total(BASE), e.total(QUOTE));
+    let before = e.state_root();
+    let mark = e.journal.producer_idx();
+    let tag = registration_tag(&secret, &owner, 20);
+    // A copied tag is worthless from another address, and a tag is bound to its account.
+    assert_eq!(e.register(thief, 20, &tag), Err(RegisterRefusal::BadTag));
+    assert_eq!(
+        e.register(owner, 21, &registration_tag(&secret, &owner, 21)),
+        Err(RegisterRefusal::NoInvite)
+    );
+    // An address already bound elsewhere cannot register.
+    e.config_settlement_address(3, [0x33; 20]);
+    assert_eq!(
+        e.register([0x33; 20], 20, &registration_tag(&secret, &[0x33; 20], 20)),
+        Err(RegisterRefusal::AddressBound)
+    );
+    assert_eq!(
+        e.state_root(),
+        before,
+        "a refused registration changes nothing"
+    );
+    assert_eq!(e.register(owner, 20, &tag), Ok(()));
+    assert_eq!(e.account_of_address(&owner), Some(20));
+    assert_eq!(e.settlement_address(20), Some(owner));
+    assert_eq!(e.registered(), &[(20, owner)]);
+    assert_eq!(e.balance(20, BASE), (700, 0));
+    assert_eq!(e.unclaimed_of(&owner, BASE), 0);
+    // The amount that does not fit a balance stays held.
+    assert_eq!(e.balance(20, QUOTE), (0, 0));
+    assert_eq!(e.unclaimed_of(&owner, QUOTE), u128::from(u64::MAX) + 1);
+    assert_eq!((e.total(BASE), e.total(QUOTE)), totals);
+    // Once bound, the account cannot register again (from any address).
+    assert_eq!(
+        e.register(thief, 20, &registration_tag(&secret, &thief, 20)),
+        Err(RegisterRefusal::AccountBound)
+    );
+    let bound = e.state_root();
+    assert_ne!(bound, before, "registrations are part of the state root");
+    // The registered account withdraws like any other.
+    let mut t = Trader { id: 20, nonce: 0 };
+    let w = t.req(
+        Side::Buy,
+        OrderType::Limit,
+        Kind::Withdraw,
+        BASE as u64,
+        300,
+        1,
+    );
+    assert_eq!(e.apply(&w, Verdict::Valid).status, Status::Withdrawn);
+    assert_eq!(e.balance(20, BASE), (400, 0));
+    // Revert undoes the binding exactly, and replaying reaches the same root.
+    e.revert_to(mark);
+    assert_eq!(e.state_root(), before);
+    assert_eq!(e.account_of_address(&owner), None);
+    assert_eq!(e.settlement_address(20), None);
+    assert!(e.registered().is_empty());
+    assert_eq!(e.unclaimed_of(&owner, BASE), 700);
+    assert_eq!(e.register(owner, 20, &tag), Ok(()));
+    assert_eq!(e.state_root(), bound);
 }

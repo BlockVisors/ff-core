@@ -10,6 +10,10 @@
 //!   the book's bridge registers. A deposit from an address no account is bound to is held
 //!   unclaimed under that address (it counts in the totals and has an exit leaf). A deposit of a
 //!   token no asset is bound to still advances the deposit chain but enters no balance.
+//! * A registration (`Bridge.register`, on the deposit chain with its own tag) binds its sender
+//!   to the account it names when the tag proves that account's invite for that sender and
+//!   neither is bound yet ([`Engine::register`]); deposits held at the address then move into the
+//!   account. Any other registration advances the chain and changes nothing.
 //!
 //! Forced inclusion (Family 4): a client may queue the digest of a signed `Withdraw` (L1 kind 1)
 //! or `Cancel` (L1 kind 2) request on L1 and hand the signed request (its preimage) to the
@@ -109,6 +113,13 @@ pub fn execute_body_with_verdicts(
     let mut b = engine.bridge();
     let before = b;
     for d in &body.deposits {
+        if let Some(r) = &d.register {
+            // A refused registration changes nothing but the chain cursor.
+            let _ = engine.register(d.account, r.handle, &r.tag);
+            b.deposit_head = deposit_next(&b.deposit_head, d);
+            b.deposits_consumed = d.id;
+            continue;
+        }
         // A deposit the book cannot credit to an account (no account bound to the address, or
         // the amount does not fit a balance) is held under the depositing address, so it still
         // counts in the totals and gets an exit leaf. Only a token no asset is bound to is

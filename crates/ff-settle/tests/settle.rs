@@ -232,7 +232,9 @@ fn golden_settlement_vectors() {
         token: addr(0xa0),
         domain: 0,
         amount: 5_000,
+        register: None,
     };
+    let reg = Deposit::registration(2, addr(0x23), 77, [0x3c; 32]);
     let wd = Withdrawal {
         account: addr(0x22),
         token: addr(0xa1),
@@ -268,6 +270,9 @@ fn golden_settlement_vectors() {
         "chains": {
             "deposit": { "id": dep.id, "account": hex(&dep.account), "token": hex(&dep.token), "domain": dep.domain,
                          "amount": dep.amount.to_string(), "head": hex(&deposit_next(&[0; 32], &dep)) },
+            "registration": { "id": reg.id, "account": hex(&reg.account), "handle": 77, "tag": hex(&[0x3c; 32]),
+                              "prev": hex(&deposit_next(&[0; 32], &dep)),
+                              "head": hex(&deposit_next(&deposit_next(&[0; 32], &dep), &reg)) },
             "withdrawal": { "account": hex(&wd.account), "token": hex(&wd.token), "domain": wd.domain,
                             "amount": wd.amount.to_string(), "head": hex(&withdrawal_next(&[0; 32], &wd)) },
             "forced": { "digest": hex(&[8u8; 32]), "verdict": 1,

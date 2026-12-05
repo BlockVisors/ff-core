@@ -2,7 +2,8 @@
 //! byte-identical to `contracts/src/Bridge.sol` and `SettlementVerifier.sol`.
 //!
 //! head_i = keccak256(tag ‖ head_{i-1} ‖ entry), tag 0x10 for deposits, 0x11 for withdrawals,
-//! 0x12 for forced-inclusion coverage. All fields abi.encodePacked.
+//! 0x12 for forced-inclusion coverage, 0x13 for registrations (which share the deposit chain and
+//! its ids). All fields abi.encodePacked.
 
 use crate::eth::{keccak, u256, Address};
 
@@ -13,6 +14,31 @@ pub struct Deposit {
     pub token: Address,
     pub domain: u32,
     pub amount: u128,
+    /// Set for a registration entry (`Bridge.register`): `account` asks to be bound to an
+    /// account handle. Token, domain and amount are zero then.
+    pub register: Option<Registration>,
+}
+
+/// A registration on the deposit chain: the caller (`Deposit::account`, proven by L1 as the
+/// sender) names the account handle it claims and the tag that proves the account's invite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub handle: u32,
+    pub tag: [u8; 32],
+}
+
+impl Deposit {
+    /// A registration entry of the deposit chain.
+    pub fn registration(id: u64, account: Address, handle: u32, tag: [u8; 32]) -> Self {
+        Self {
+            id,
+            account,
+            token: [0; 20],
+            domain: 0,
+            amount: 0,
+            register: Some(Registration { handle, tag }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +50,16 @@ pub struct Withdrawal {
 }
 
 pub fn deposit_next(head: &[u8; 32], d: &Deposit) -> [u8; 32] {
+    if let Some(r) = &d.register {
+        return keccak(&[
+            &[0x13],
+            head,
+            &d.id.to_be_bytes(),
+            &d.account,
+            &r.handle.to_be_bytes(),
+            &r.tag,
+        ]);
+    }
     keccak(&[
         &[0x10],
         head,

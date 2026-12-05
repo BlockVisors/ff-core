@@ -94,7 +94,7 @@ describe("Soak replay on the local chain", function () {
 
     // Fund every actor before the replay starts, so only replayed actions mine from here on.
     const addrs = [...T.genesis_deposits.map((d) => d.account),
-      ...T.events.filter((e) => e.kind === "deposit").map((e) => e.account),
+      ...T.events.filter((e) => e.kind === "deposit" || e.kind === "register").map((e) => e.account),
       ...T.events.filter((e) => e.kind === "forced").map((e) => e.from)];
     for (const a of new Set(addrs.map((x) => x.toLowerCase()))) await actor(a);
     t0 = (await ethers.provider.getBlock("latest")).timestamp + 10;
@@ -109,7 +109,7 @@ describe("Soak replay on the local chain", function () {
 
     // ---- replay ----
     const gasRows = [];
-    const counts = { deposit: 0, forced: 0, window: 0, withdrawals: 0, applied: 0, invalid: 0 };
+    const counts = { deposit: 0, register: 0, forced: 0, window: 0, withdrawals: 0, applied: 0, invalid: 0 };
     const domainIndex = T.domains.map((d) => d.domain);
     for (const e of T.events) {
       if (e.kind === "deposit") {
@@ -118,6 +118,13 @@ describe("Soak replay on the local chain", function () {
         await bridge.connect(who).deposit(e.domain, BigInt(e.amount));
         expect(await bridge.depositCount()).to.equal(BigInt(e.id));
         counts.deposit++;
+      } else if (e.kind === "register") {
+        // Shares the deposit chain and its ids; moves no funds.
+        const who = await actor(e.account);
+        await at(e.t_ns);
+        await bridge.connect(who).register(e.handle, e.tag);
+        expect(await bridge.depositCount()).to.equal(BigInt(e.id));
+        counts.register++;
       } else if (e.kind === "forced") {
         const who = await actor(e.from);
         await at(e.t_ns);
@@ -201,7 +208,7 @@ describe("Soak replay on the local chain", function () {
     console.log(`      submitProof gas: median ${gasSummary.median}, max ${gasSummary.max} ` +
       `(mean ${gasSummary.mean_withdrawals} withdrawals per window; excludes proof verification)`);
     console.log(`      replayed ${T.genesis_deposits.length} genesis deposits, ${counts.deposit} deposits, ` +
-      `${counts.forced} forced entries, ${counts.window} windows (${counts.withdrawals} withdrawals paid, ` +
+      `${counts.register} registrations, ${counts.forced} forced entries, ${counts.window} windows (${counts.withdrawals} withdrawals paid, ` +
       `${counts.applied} forced applied, ${counts.invalid} invalid) from ${path.basename(tracePath)}`);
   });
 });
@@ -266,10 +273,12 @@ async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
   // Unconsumed deposits go back to their depositors; consumed ones never do.
   // Depositors with no account: they deposited during the run but have no genesis balance.
   const known = new Set(T.genesis_deposits.map((g) => g.account.toLowerCase()));
+  // Owners who registered have an account leaf at their address instead.
+  for (const e of T.events) if (e.kind === "register" && e.owner) known.add(e.account.toLowerCase());
   const strangers = new Set(T.events.filter((e) => e.kind === "deposit" && !known.has(e.account.toLowerCase()))
     .map((e) => e.account.toLowerCase()));
   const unclaimedLeaves = X.entries.filter((e) => strangers.has(e.account.toLowerCase())).length;
-  const all = [...T.genesis_deposits, ...T.events.filter((e) => e.kind === "deposit")];
+  const all = [...T.genesis_deposits, ...T.events.filter((e) => e.kind === "deposit" || e.kind === "register")];
   const tokenOf = Object.fromEntries(T.domains.map((d) => [d.domain, d.token]));
   const consumed = Number(await v.depositsConsumed());
   let prev = ZeroHash;
@@ -279,6 +288,18 @@ async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
   const stranded = Object.fromEntries(domains.map((d) => [d, 0n]));
   for (const [i, d] of all.entries()) {
     const id = i + 1;
+    if (d.kind === "register") {
+      // A registration holds no funds: never reclaimable, consumed or not.
+      if (id > consumed) {
+        await expect(v.reclaimDeposit(prev, id, d.account, T.domains[0].domain, 0n))
+          .to.be.revertedWithCustomError(v, "DepositNotFound");
+        refused++;
+      }
+      prev = ethers.keccak256(ethers.solidityPacked(
+        ["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32"],
+        ["0x13", prev, id, d.account, d.handle, d.tag]));
+      continue;
+    }
     const head = ethers.keccak256(ethers.solidityPacked(
       ["bytes1", "bytes32", "uint64", "address", "address", "uint32", "uint256"],
       ["0x10", prev, id, d.account, tokenOf[d.domain], d.domain, BigInt(d.amount)]));

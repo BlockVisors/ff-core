@@ -790,6 +790,7 @@ fn l1_deposit(id: u64, a: u32, asset: u8, amount: u128) -> Deposit {
         token: token(asset),
         domain: 1,
         amount,
+        register: None,
     }
 }
 
