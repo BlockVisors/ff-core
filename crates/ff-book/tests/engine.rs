@@ -510,6 +510,8 @@ fn bridge_flows_revert_exactly() {
         deposit_head: [0xd1; 32],
         withdrawals: 1,
         withdrawal_head: [0x3e; 32],
+        forced_processed: 3,
+        forced_head: [0xf0; 32],
     };
     e.set_bridge(b);
     assert_eq!(e.bridge(), b);
@@ -525,4 +527,10 @@ fn bridge_flows_revert_exactly() {
         with_bridge,
         "balances differ from the reverted run"
     );
+    // The forced-inclusion registers are covered too.
+    let before = e.state_root();
+    let mut b2 = b;
+    b2.forced_head[31] ^= 1;
+    e.set_bridge(b2);
+    assert_ne!(e.state_root(), before);
 }

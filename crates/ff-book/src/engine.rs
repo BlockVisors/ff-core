@@ -159,30 +159,40 @@ pub struct BridgeState {
     pub withdrawals: u64,
     /// Head of the withdrawal chain over every debited withdrawal (C7).
     pub withdrawal_head: [u8; 32],
+    /// Number of L1 forced-inclusion entries the book has processed (FIFO queue position).
+    pub forced_processed: u64,
+    /// Coverage chain (tag 0x12) over every processed forced entry and its verdict, from genesis.
+    /// A window's coverage hash restarts from zero; this one runs on so the state root covers
+    /// every verdict.
+    pub forced_head: [u8; 32],
 }
 
 impl BridgeState {
-    fn words(&self) -> [u64; 12] {
-        let mut w = [0u64; 12];
+    fn words(&self) -> [u64; 16] {
+        let mut w = [0u64; 16];
         w[0] = self.deposits_consumed;
         w[1] = self.withdrawals;
+        w[2] = self.forced_processed;
         for i in 0..4 {
             let r = 8 * i..8 * i + 8;
             w[4 + i] = u64::from_be_bytes(self.deposit_head[r.clone()].try_into().expect("8"));
-            w[8 + i] = u64::from_be_bytes(self.withdrawal_head[r].try_into().expect("8"));
+            w[8 + i] = u64::from_be_bytes(self.withdrawal_head[r.clone()].try_into().expect("8"));
+            w[12 + i] = u64::from_be_bytes(self.forced_head[r].try_into().expect("8"));
         }
         w
     }
 
-    fn from_words(w: &[u64; 12]) -> Self {
+    fn from_words(w: &[u64; 16]) -> Self {
         let mut b = Self {
             deposits_consumed: w[0],
             withdrawals: w[1],
+            forced_processed: w[2],
             ..Self::default()
         };
         for i in 0..4 {
             b.deposit_head[8 * i..8 * i + 8].copy_from_slice(&w[4 + i].to_be_bytes());
             b.withdrawal_head[8 * i..8 * i + 8].copy_from_slice(&w[8 + i].to_be_bytes());
+            b.forced_head[8 * i..8 * i + 8].copy_from_slice(&w[12 + i].to_be_bytes());
         }
         b
     }
@@ -342,7 +352,7 @@ impl Engine {
     /// Replaces the bridge registers, journaling the before-image of every changed chunk.
     pub fn set_bridge(&mut self, b: BridgeState) {
         let (old, new) = (self.bridge.words(), b.words());
-        for c in 0..3 {
+        for c in 0..4 {
             let r = 4 * c..4 * c + 4;
             if old[r.clone()] != new[r] {
                 let mut x = rec(kind::B_BRIDGE);

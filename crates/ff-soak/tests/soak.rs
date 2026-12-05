@@ -37,6 +37,12 @@ fn short_soak_holds_every_invariant() {
     );
     assert!(b.withdrawals > 20, "{b:?}");
     assert!(b.paid_out.iter().sum::<u128>() > 0, "{b:?}");
+    // Forced inclusion: every queued entry is covered by the end of the drain, with both
+    // verdicts, including entries whose signed request never reached the replicas.
+    let f = &b.forced;
+    assert!(f.queued > 20, "{f:?}");
+    assert_eq!(f.processed, f.queued, "{f:?}");
+    assert!(f.applied > 0 && f.invalid > 0, "{f:?}");
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
     // had in flight behind it. The client model resyncs; the share stays bounded.
     assert!(

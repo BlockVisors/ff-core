@@ -8,8 +8,10 @@
 //! * `batch_chain_commitment` equals the chain value after `last_batch_seq` in its own log;
 //! * `sigma_prev` and `sigma_next` equal its own state roots after `first_batch_seq - 1` and
 //!   `last_batch_seq`;
-//! * the exit root, per-asset totals, deposit and withdrawal chain heads and forced-inclusion
-//!   coverage equal what its own settlement view computes from its engine after `last_batch_seq`;
+//! * the exit root, per-asset totals and deposit and withdrawal chain heads equal what its own
+//!   settlement view computes from its engine after `last_batch_seq`;
+//! * the forced-inclusion coverage hash and count equal the forced entries its own committed
+//!   batches in the window covered, with their verdicts, in order;
 //! * it has not signed different public inputs for the same window id (no equivocation), and a
 //!   window it signs starts right after the last window it signed when the ids are consecutive.
 //!
@@ -35,8 +37,6 @@ pub struct SettlementView {
     pub domain_totals: Vec<u128>,
     pub deposit_chain_head: [u8; 32],
     pub withdrawal_chain_head: [u8; 32],
-    pub forced_covered: [u8; 32],
-    pub forced_processed: u64,
 }
 
 /// Keeps a replica's [`SettlementView`] up to date as batches commit. Account and token
@@ -59,6 +59,10 @@ struct Recorded {
     sigma: [u8; 32],
     chain: [u8; 32],
     view: SettlementView,
+    /// Forced entries the batch covered, with their verdicts (empty for a reset record).
+    forced: Vec<([u8; 32], u8)>,
+    /// The book's forced cursor after the batch.
+    forced_total: u64,
 }
 
 /// Why a replica does not sign a proposed window.
@@ -127,11 +131,26 @@ impl Attestor {
         engine: &Engine,
         batch: Option<(&BatchBody, &[Outcome])>,
     ) {
-        let view = match batch {
-            Some((body, outcomes)) => self.tracker.on_commit(engine, body, outcomes),
-            None => self.tracker.reset(engine),
+        let (view, forced) = match batch {
+            Some((body, outcomes)) => (
+                self.tracker.on_commit(engine, body, outcomes),
+                body.forced
+                    .iter()
+                    .map(|f| (f.entry.digest, f.verdict))
+                    .collect(),
+            ),
+            None => (self.tracker.reset(engine), Vec::new()),
         };
-        self.records.insert(seq, Recorded { sigma, chain, view });
+        self.records.insert(
+            seq,
+            Recorded {
+                sigma,
+                chain,
+                view,
+                forced,
+                forced_total: engine.bridge().forced_processed,
+            },
+        );
         while self.records.len() > self.keep {
             self.records.pop_first();
         }
@@ -188,6 +207,17 @@ impl Attestor {
         if pi.batch_chain_commitment != end.chain {
             return Err(Refusal::Mismatch("batch_chain_commitment"));
         }
+        // Forced coverage restarts from zero each window: fold the window's batches in order.
+        let mut covered = [0u8; 32];
+        for seq in pi.first_batch_seq..=pi.last_batch_seq {
+            let Some(r) = self.records.get(&seq) else {
+                return Err(Refusal::Unavailable);
+            };
+            for (d, v) in &r.forced {
+                covered = ff_settle::chains::forced_next(&covered, d, *v);
+            }
+        }
+        let processed = end.forced_total - before.forced_total;
         let v = &end.view;
         let checks: [(&'static str, bool); 6] = [
             ("exit_root", pi.exit_root == v.exit_root),
@@ -200,11 +230,8 @@ impl Attestor {
                 "withdrawal_chain_head",
                 pi.withdrawal_chain_head == v.withdrawal_chain_head,
             ),
-            ("forced_covered", pi.forced_covered == v.forced_covered),
-            (
-                "forced_processed",
-                pi.forced_processed == v.forced_processed,
-            ),
+            ("forced_covered", pi.forced_covered == covered),
+            ("forced_processed", pi.forced_processed == processed),
         ];
         match checks.iter().find(|(_, ok)| !ok) {
             Some((field, _)) => Err(Refusal::Mismatch(field)),
@@ -259,10 +286,11 @@ impl Replica {
 
 /// A [`SettlementTracker`] over a fixed set of accounts and assets: one exit leaf per (account,
 /// asset) in domain `domain`. Per committed batch it updates only the leaves of the accounts the
-/// batch touched (each deposit's account, each request's trader, each fill's maker, and the fee
-/// account when there were fills), hashing each affected node of the exit tree once per batch.
-/// The deposit and withdrawal chain heads come from the book's bridge registers; there is no
-/// forced-inclusion queue yet, so that coverage stays zero.
+/// batch touched (each deposit's account, each forced or ordinary request's trader, each fill's
+/// maker, and the fee account when there were fills), hashing each affected node of the exit
+/// tree once per batch. The deposit and withdrawal chain heads come from the book's bridge
+/// registers. The attestor, not the tracker, derives forced-inclusion coverage from the batch
+/// bodies.
 pub struct ExitTreeTracker {
     /// (engine account handle, settlement address).
     accounts: Vec<(u32, Address)>,
@@ -292,8 +320,6 @@ impl ExitTreeTracker {
             domain_totals: self.assets.iter().map(|&(a, _)| engine.total(a)).collect(),
             deposit_chain_head: bridge.deposit_head,
             withdrawal_chain_head: bridge.withdrawal_head,
-            forced_covered: [0; 32],
-            forced_processed: 0,
         }
     }
 
@@ -355,6 +381,9 @@ impl SettlementTracker for ExitTreeTracker {
         let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for d in &body.deposits {
             touched.extend(engine.account_of_address(&d.account));
+        }
+        for f in &body.forced {
+            touched.extend(f.request.map(|r| r.req.trader_handle));
         }
         for r in &body.requests {
             touched.insert(r.req.trader_handle);

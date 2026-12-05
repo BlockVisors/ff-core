@@ -614,8 +614,6 @@ fn view_of(e: &Engine) -> SettlementView {
         domain_totals: (0..2u8).map(|a| e.total(a)).collect(),
         deposit_chain_head: [0; 32],
         withdrawal_chain_head: [0; 32],
-        forced_covered: [0; 32],
-        forced_processed: 0,
     }
 }
 
@@ -760,11 +758,18 @@ fn replica_without_a_record_abstains() {
 
 // ---- Bridge flows: L1 deposits in batches ----
 
-use ff_replica::bridge::{deposits_valid, L1View, MAX_DEPOSITS_PER_BATCH};
+use ff_replica::bridge::{
+    deposits_valid, forced_valid, window_forced_covered, ForcedEntry, ForcedItem, L1View,
+    FORCED_DEADLINE_NS, FORCED_KIND_CANCEL, FORCED_KIND_WITHDRAW, FORCED_PREIMAGE_GRACE_NS,
+    MAX_DEPOSITS_PER_BATCH,
+};
 use ff_settle::chains::{deposit_next, Deposit};
+use ff_settle::chains::{forced_next, FORCED_APPLIED, FORCED_INVALID};
 
+#[derive(Default)]
 struct TestL1 {
     deposits: Vec<(u64, Deposit)>,
+    forced: Vec<ForcedEntry>,
     confirm_ns: u64,
 }
 
@@ -772,6 +777,10 @@ impl L1View for TestL1 {
     fn confirmed_deposit(&self, id: u64, at_ns: u64) -> Option<Deposit> {
         let (t, d) = self.deposits.get(id.checked_sub(1)? as usize)?;
         (t + self.confirm_ns <= at_ns).then_some(*d)
+    }
+    fn confirmed_forced(&self, index: u64, at_ns: u64) -> Option<ForcedEntry> {
+        let e = self.forced.get(index.checked_sub(1)? as usize)?;
+        (e.queued_at_ns + self.confirm_ns <= at_ns).then_some(*e)
     }
 }
 
@@ -809,6 +818,7 @@ fn deposits_enter_batches_and_every_replica_credits_them() {
     let view = std::sync::Arc::new(TestL1 {
         deposits: deposits.clone(),
         confirm_ns: 5 * MS,
+        ..TestL1::default()
     });
     let mut s = sim(17, &[]);
     for r in &mut s.replicas {
@@ -859,6 +869,7 @@ fn followers_check_deposits_against_their_own_l1_view() {
     let view = TestL1 {
         deposits: vec![(10 * MS, d1), (20 * MS, d2)],
         confirm_ns: 5 * MS,
+        ..TestL1::default()
     };
     let at = 30 * MS;
     assert!(deposits_valid(&e, Some(&view), &[], at));
@@ -882,9 +893,207 @@ fn followers_check_deposits_against_their_own_l1_view() {
         requests: Vec::new(),
         skipped: Vec::new(),
         deposits: vec![d1],
+        forced: Vec::new(),
     };
     ff_replica::bridge::execute_body(&mut e, &body, at, None);
     assert_eq!(e.balance(3, 1).0, 10_000_000_000 + 500);
     assert!(deposits_valid(&e, Some(&view), &[d2], at));
     assert!(!deposits_valid(&e, Some(&view), &[d1], at));
+}
+
+// ---- Forced inclusion ----
+
+/// A signed request of trader `a` (sim keys), far-expiring, as a client would queue it.
+fn forced_request(a: u32, nonce: u64, kind: Kind, asset_or_px: u64, qty: u64) -> SignedRequest {
+    let req = Request {
+        trader_handle: a,
+        nonce,
+        market_id: 0,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        kind,
+        price_ticks: asset_or_px,
+        qty,
+        client_ref: 9_999,
+        expires_at_ns: 3_600_000 * MS,
+    };
+    SignedRequest::sign(req, &EdKey::from_bytes(&[a as u8 + 100; 32]))
+}
+
+fn entry(index: u64, r: &SignedRequest, kind: u8, queued_at_ns: u64) -> ForcedEntry {
+    ForcedEntry {
+        index,
+        digest: r.req.digest(),
+        kind,
+        queued_at_ns,
+    }
+}
+
+#[test]
+fn forced_entries_are_covered_in_order_with_deterministic_verdicts() {
+    let w1 = forced_request(3, 0, Kind::Withdraw, 0, 100);
+    let mut bad_sig = forced_request(4, 0, Kind::Withdraw, 0, 100);
+    bad_sig.signature[7] ^= 1;
+    let wrong_kind = forced_request(5, 0, Kind::Withdraw, 1, 100); // queued as a cancel
+    let unpublished = forced_request(6, 0, Kind::Withdraw, 0, 100); // never handed over
+    let cancel_unknown = forced_request(7, 0, Kind::Cancel, 1_100, 1);
+    let w2 = forced_request(3, 1, Kind::Withdraw, 1, 250);
+    let queue = vec![
+        entry(1, &w1, FORCED_KIND_WITHDRAW, 10 * MS),
+        entry(2, &bad_sig, FORCED_KIND_WITHDRAW, 11 * MS),
+        entry(3, &wrong_kind, FORCED_KIND_CANCEL, 12 * MS),
+        entry(4, &unpublished, FORCED_KIND_WITHDRAW, 13 * MS),
+        entry(5, &cancel_unknown, FORCED_KIND_CANCEL, 14 * MS),
+        entry(6, &w2, FORCED_KIND_WITHDRAW, 15 * MS),
+    ];
+    let view = std::sync::Arc::new(TestL1 {
+        forced: queue.clone(),
+        confirm_ns: 5 * MS,
+        ..TestL1::default()
+    });
+    let mut s = sim(23, &[]);
+    for r in &mut s.replicas {
+        bridged(&mut r.engine);
+        r.set_l1_view(view.clone());
+        for q in [&w1, &bad_sig, &wrong_kind, &cancel_unknown, &w2] {
+            r.offer_forced(*q);
+        }
+    }
+    let before = s.replicas[0].engine.balance(3, 0).0;
+    let before_5 = s.replicas[0].engine.balance(5, 1);
+    let before_q = s.replicas[0].engine.balance(3, 1).0;
+    // No ordinary traffic: forced entries alone make leaders propose. The unpublished entry
+    // waits out the grace period, and the entries behind it wait with it (FIFO).
+    s.run_until(s.now + 200 * MS, 250_000);
+    assert_eq!(s.replicas[0].engine.bridge().forced_processed, 3);
+    s.run_until(FORCED_PREIMAGE_GRACE_NS + 300 * MS, 250_000);
+    let verdicts = [
+        FORCED_APPLIED,
+        FORCED_INVALID,
+        FORCED_INVALID,
+        FORCED_INVALID,
+        FORCED_INVALID,
+        FORCED_APPLIED,
+    ];
+    let head = queue
+        .iter()
+        .zip(verdicts)
+        .fold([0u8; 32], |h, (e, v)| forced_next(&h, &e.digest, v));
+    for r in &s.replicas {
+        let b = r.engine.bridge();
+        assert_eq!(b.forced_processed, 6);
+        assert_eq!(b.forced_head, head);
+        assert_eq!(b.withdrawals, 2);
+        assert_eq!(r.engine.balance(3, 0).0, before - 100);
+        assert_eq!(r.engine.balance(3, 1).0, before_q - 250);
+        // Queued as a cancel, signed as a withdrawal: INVALID, and the book never sees it.
+        assert_eq!(r.engine.balance(5, 1), before_5);
+        assert_eq!(r.engine.nonce(5), 0);
+        assert_eq!(r.forced_held(), 0, "covered requests are dropped");
+    }
+    let roots: Vec<[u8; 32]> = s.replicas.iter().map(|r| r.engine.state_root()).collect();
+    assert!(roots.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(assert_safety(&s), 0);
+    // The batches carry the verdicts, so a window's coverage hash is a fold over its bodies.
+    let items: Vec<ForcedItem> = s.replicas[0]
+        .log()
+        .iter()
+        .flat_map(|(_, b, _)| b.forced.clone())
+        .collect();
+    assert_eq!(items.len(), 6);
+    assert!(items[3].request.is_none());
+    assert_eq!(window_forced_covered(&items), head);
+}
+
+#[test]
+fn followers_check_forced_entries_against_their_own_view() {
+    let mut e = engine();
+    bridged(&mut e);
+    let w1 = forced_request(3, 0, Kind::Withdraw, 0, 100);
+    let w2 = forced_request(4, 0, Kind::Withdraw, 0, 100);
+    let e1 = entry(1, &w1, FORCED_KIND_WITHDRAW, 10 * MS);
+    let e2 = entry(2, &w2, FORCED_KIND_WITHDRAW, 20 * MS);
+    let view = TestL1 {
+        forced: vec![e1, e2],
+        confirm_ns: 5 * MS,
+        ..TestL1::default()
+    };
+    let none = |_: &[u8; 32]| None;
+    let holds_w1 = |d: &[u8; 32]| (*d == w1.req.digest()).then_some(w1);
+    let item = |e: ForcedEntry, r: Option<SignedRequest>| ForcedItem {
+        entry: e,
+        request: r,
+        verdict: FORCED_INVALID,
+    };
+    let at = 30 * MS;
+    assert!(forced_valid(&e, Some(&view), &none, &[], at));
+    assert!(forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e1, Some(w1)), item(e2, Some(w2))],
+        at
+    ));
+    // Not confirmed yet, out of order, or not what L1 queued.
+    assert!(!forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e1, Some(w1))],
+        12 * MS
+    ));
+    assert!(!forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e2, Some(w2))],
+        at
+    ));
+    let mut forged = e1;
+    forged.kind = FORCED_KIND_CANCEL;
+    assert!(!forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(forged, Some(w1))],
+        at
+    ));
+    // A request that does not hash to the queued digest.
+    assert!(!forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e1, Some(w2))],
+        at
+    ));
+    // Without the request: only after the grace period, and only if this follower lacks it too.
+    assert!(!forced_valid(&e, Some(&view), &none, &[item(e1, None)], at));
+    let late = 10 * MS + FORCED_PREIMAGE_GRACE_NS;
+    assert!(forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e1, None)],
+        late
+    ));
+    assert!(!forced_valid(
+        &e,
+        Some(&view),
+        &holds_w1,
+        &[item(e1, None)],
+        late
+    ));
+    // Censorship: once the next entry is past its deadline, a proposal may not leave it out.
+    let overdue = 10 * MS + FORCED_DEADLINE_NS;
+    assert!(!forced_valid(&e, Some(&view), &none, &[], overdue));
+    assert!(forced_valid(
+        &e,
+        Some(&view),
+        &none,
+        &[item(e1, None)],
+        overdue
+    ));
+    // No L1 view: no forced entries accepted.
+    assert!(!forced_valid(&e, None, &none, &[item(e1, Some(w1))], at));
+    assert!(forced_valid(&e, None, &none, &[], at));
 }
