@@ -295,20 +295,38 @@ The Exit Mode drill in `Settlement.test.js` uses small hand-built trees. The soa
 
 **Finding fixed here: the fee account had no exit leaf.** Trading fees collect in the engine's fee account, which counts in the domain totals but was not in the exit tree, so collected fees could never leave in Exit Mode. The fee account now settles to a synthetic treasury address and has exit leaves like every other account.
 
-**Finding still open: deposits from addresses with no account.** A deposit from an address no account is bound to is consumed by a window and credits nobody. It is then in no exit leaf, and as a consumed deposit it cannot be reclaimed either, so it stays in the bridge for good. In the 300-second run that is 19,915 units in domain 1 and 18,144,785 in domain 2. The drill checks that exactly these consumed deposits remain, and nothing else. dg chose the fix: the book keeps each such deposit under the depositor's address, and the exit tree includes it. That is the next PR; it needs no contract change.
+**Finding still open: deposits from addresses with no account.** A deposit from an address no account is bound to is consumed by a window and credits nobody. It is then in no exit leaf, and as a consumed deposit it cannot be reclaimed either, so it stays in the bridge for good. In the 300-second run that was 19,915 units in domain 1 and 18,144,785 in domain 2. dg chose the fix, made in the follow-up below: the book holds each such deposit under the depositing address, and the exit tree includes it.
 
-**Result.** 303-second soak (seed 0x5eed), replayed, then the drill at window 244:
+**Result before that fix.** 303-second soak (seed 0x5eed), replayed, then the drill at window 244: 42 exit claims (21 accounts × 2 assets), each paid to its own account; 40 deposits reclaimed (made after the last accepted window's deposit head); 10 forged, replayed or consumed-deposit attempts, all refused. The reserves left after every claim and reclaim were exactly the consumed deposits from unbound addresses. The verifier's ETH after bond refunds was exactly the forfeited bonds.
+
+Tests: 184 Rust tests, 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/exit-mode-from-soak-300s.json`.
+
+## Follow-up: deposits from addresses with no account get exit leaves (2026-12-05)
+
+dg's choice from the drill above. A deposit the book cannot credit to an account is now held under the depositing address. That covers an address no account is bound to, and an amount that does not fit a balance. It is no longer dropped. No contract change.
+
+- **Book (`ff-book`).** `Engine::hold_unclaimed(address, asset, amount)` keeps one entry per (address, asset), in first-deposit order. The entries are journaled, restored exactly on revert, and part of the state root, which is unchanged while there are none. `Engine::total` now includes them, so the domain totals the verifier checks against reserves cover everything the book owes. A deposit of a token no asset is bound to still enters no balance. The bridge only takes deposits for configured domains, and the book binds every domain.
+- **Execution (`ff-replica::bridge`).** A deposit with a known token goes to the account bound to its address. If there is none, or the credit fails, it is held unclaimed.
+- **Exit tree (`ExitTreeTracker`, soak follower).** Each unclaimed entry gets a leaf at the depositing address. If that address also has an account, the amount is added to the account's leaf, because leaf keys must be unique. A new entry rebuilds the tree, which is rare: only an address's first deposit with no account. Later deposits update the leaf in place.
+- **Soak accounting.** Conservation and the end-of-run bridge check now count unclaimed deposits as part of the book's total.
+
+**Result.** 303-second soak (seed 0x5eed), replayed, then Exit Mode at window 244:
 
 | Measure | Result |
 | --- | ---: |
-| Exit claims paid, each to its own account | 42 (21 accounts × 2 assets) |
-| Deposits reclaimed (made after the last accepted window's deposit head) | 40 |
+| Soak: requests committed, windows accepted, invariant counters | 4,894,938, 244 of 245, all 21 zero |
+| Exit claims paid, each to its own account | 44 (including 2 leaves for the address with no account) |
+| Deposits reclaimed | 40 |
 | Forged, replayed or consumed-deposit attempts | 10, all refused |
-| Reserves left after every claim and reclaim | exactly the consumed deposits from unbound addresses |
+| **Bridge reserves left in each domain** | **0** |
 | Verifier ETH after bond refunds | exactly the forfeited bonds |
 
-The same drill runs in CI on the short golden trace (window 7: 42 claims, 10 reclaims).
+Every unit the bridge held left through an exit claim or a deposit reclaim. The drill now requires zero reserves at the end, in CI on the short golden trace as well (window 7: 44 claims, 10 reclaims).
 
-Tests: 184 Rust tests, 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+**Not done yet.** In normal operation, a deposit held unclaimed can only leave through Exit Mode. A path that credits it once the address registers an account, or lets the address withdraw it, is a product decision for later. The leaf already makes it recoverable.
+
+Tests: 185 Rust tests (new: `unclaimed_deposits_count_in_totals_and_revert_exactly`), 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/exit-mode-from-soak-300s.json`.
