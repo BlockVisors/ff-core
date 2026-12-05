@@ -845,18 +845,19 @@ fn deposits_enter_batches_and_every_replica_credits_them() {
         .log()
         .iter()
         .all(|(_, b, _)| b.deposits.len() <= MAX_DEPOSITS_PER_BATCH));
-    // Every bound deposit is credited; the unbound one (id 10) is not.
+    // Every deposit counts in the totals: bound ones credited to their accounts, the unbound one
+    // (id 10) held unclaimed under its depositing address.
     for asset in 0..2u8 {
-        let credited: u128 = deposits
+        let all: u128 = deposits
             .iter()
-            .filter(|(_, d)| d.token == token(asset) && d.id != 10)
+            .filter(|(_, d)| d.token == token(asset))
             .map(|(_, d)| d.amount)
             .sum();
-        assert_eq!(
-            r.engine.total(asset),
-            totals_before[asset as usize] + credited
-        );
+        assert_eq!(r.engine.total(asset), totals_before[asset as usize] + all);
     }
+    let d10 = deposits[9].1;
+    let asset = (0..2u8).find(|&a| token(a) == d10.token).unwrap();
+    assert_eq!(r.engine.unclaimed(), &[([0xee; 20], asset, d10.amount)]);
 }
 
 #[test]

@@ -289,7 +289,9 @@ impl Replica {
 /// committed batch it updates only the leaves of the accounts the
 /// batch touched (each deposit's account, each forced or ordinary request's trader, each fill's
 /// maker, and the fee account when there were fills), hashing each affected node of the exit
-/// tree once per batch. The deposit and withdrawal chain heads come from the book's bridge
+/// tree once per batch. Deposits the book holds unclaimed get a leaf at the depositing address
+/// (added to that address's account leaf if it has one), so every unit of the domain totals is
+/// in some leaf. The deposit and withdrawal chain heads come from the book's bridge
 /// registers. The attestor, not the tracker, derives forced-inclusion coverage from the batch
 /// bodies.
 pub struct ExitTreeTracker {
@@ -300,6 +302,10 @@ pub struct ExitTreeTracker {
     tree: ff_settle::exit_tree::ExitTree,
     /// handle → per-asset leaf index in `tree`.
     index: BTreeMap<u32, Vec<usize>>,
+    /// Leaf index of each unclaimed deposit held at an address with no tracked account.
+    unclaimed_leaf: BTreeMap<(Address, u8), usize>,
+    /// The engine's unclaimed amounts as of the last update, in its order.
+    unclaimed_seen: Vec<u128>,
 }
 
 impl ExitTreeTracker {
@@ -309,6 +315,8 @@ impl ExitTreeTracker {
             assets,
             tree: ff_settle::exit_tree::ExitTree::build(Vec::new()),
             index: BTreeMap::new(),
+            unclaimed_leaf: BTreeMap::new(),
+            unclaimed_seen: Vec::new(),
         }
     }
 
@@ -326,13 +334,25 @@ impl ExitTreeTracker {
         }
     }
 
+    /// A tracked account's leaf: its balance plus anything held unclaimed at its address.
+    fn account_leaf(engine: &Engine, handle: u32, account: &Address, asset: u8) -> (u128, u128) {
+        let (avail, locked) = engine.balance(handle, asset);
+        (
+            avail as u128 + engine.unclaimed_of(account, asset),
+            locked as u128,
+        )
+    }
+
     fn changes_for(&self, engine: &Engine, handle: u32, out: &mut Vec<(usize, u128, u128)>) {
         let Some(idx) = self.index.get(&handle) else {
             return;
         };
+        let Some(&(_, account)) = self.accounts.iter().find(|(h, _)| *h == handle) else {
+            return;
+        };
         for (&i, &(asset, _, _)) in idx.iter().zip(&self.assets) {
-            let (avail, locked) = engine.balance(handle, asset);
-            out.push((i, avail as u128, locked as u128));
+            let (a, l) = Self::account_leaf(engine, handle, &account, asset);
+            out.push((i, a, l));
         }
     }
 }
@@ -343,17 +363,41 @@ impl SettlementTracker for ExitTreeTracker {
         let mut entries = Vec::with_capacity(self.accounts.len() * self.assets.len());
         for &(h, account) in &self.accounts {
             for &(asset, token, domain) in &self.assets {
-                let (avail, locked) = engine.balance(h, asset);
+                let (available, locked) = Self::account_leaf(engine, h, &account, asset);
                 entries.push(ExitEntry {
                     account,
                     token,
                     domain,
-                    available: avail as u128,
-                    locked: locked as u128,
+                    available,
+                    locked,
                 });
             }
         }
+        // Unclaimed deposits at addresses with no tracked account get leaves of their own.
+        let tracked: std::collections::BTreeSet<Address> =
+            self.accounts.iter().map(|&(_, a)| a).collect();
+        let mut own = Vec::new();
+        for &(address, asset, amount) in engine.unclaimed() {
+            if tracked.contains(&address) {
+                continue;
+            }
+            if let Some(&(_, token, domain)) = self.assets.iter().find(|x| x.0 == asset) {
+                entries.push(ExitEntry {
+                    account: address,
+                    token,
+                    domain,
+                    available: amount,
+                    locked: 0,
+                });
+                own.push((address, asset, token, domain));
+            }
+        }
         self.tree = ExitTree::build(entries);
+        let find = |tree: &ExitTree, key: (Address, Address, u32)| {
+            tree.entries
+                .binary_search_by(|e| (e.account, e.token, e.domain).cmp(&key))
+                .expect("entry just built")
+        };
         self.index = self
             .accounts
             .iter()
@@ -361,17 +405,18 @@ impl SettlementTracker for ExitTreeTracker {
                 let idx = self
                     .assets
                     .iter()
-                    .map(|&(_, token, domain)| {
-                        let key = (account, token, domain);
-                        self.tree
-                            .entries
-                            .binary_search_by(|e| (e.account, e.token, e.domain).cmp(&key))
-                            .expect("entry just built")
-                    })
+                    .map(|&(_, token, domain)| find(&self.tree, (account, token, domain)))
                     .collect();
                 (h, idx)
             })
             .collect();
+        self.unclaimed_leaf = own
+            .into_iter()
+            .map(|(address, asset, token, domain)| {
+                ((address, asset), find(&self.tree, (address, token, domain)))
+            })
+            .collect();
+        self.unclaimed_seen = engine.unclaimed().iter().map(|u| u.2).collect();
         self.view(engine)
     }
 
@@ -381,7 +426,24 @@ impl SettlementTracker for ExitTreeTracker {
         body: &BatchBody,
         outcomes: &[Outcome],
     ) -> SettlementView {
+        // A new unclaimed entry adds a leaf: rebuild (rare: a first deposit from an address with
+        // no account). Changed amounts update their leaves in place.
+        let unclaimed = engine.unclaimed();
+        if unclaimed.len() != self.unclaimed_seen.len() {
+            return self.reset(engine);
+        }
         let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut changes = Vec::new();
+        for (i, &(address, asset, amount)) in unclaimed.iter().enumerate() {
+            if self.unclaimed_seen[i] == amount {
+                continue;
+            }
+            self.unclaimed_seen[i] = amount;
+            match self.unclaimed_leaf.get(&(address, asset)) {
+                Some(&leaf) => changes.push((leaf, amount, 0)),
+                None => touched.extend(engine.account_of_address(&address)),
+            }
+        }
         for d in &body.deposits {
             touched.extend(engine.account_of_address(&d.account));
         }
@@ -398,7 +460,6 @@ impl SettlementTracker for ExitTreeTracker {
             // Fills pay fees into the fee account.
             touched.insert(engine.fee_account());
         }
-        let mut changes = Vec::with_capacity(touched.len() * self.assets.len());
         for h in touched {
             self.changes_for(engine, h, &mut changes);
         }

@@ -7,9 +7,9 @@
 //!   its own L1 view reports as confirmed by the batch time.
 //! * Execution (leader, follower, catch-up replay and the settlement follower alike) applies the
 //!   deposits first, then the requests, and advances the deposit and withdrawal chain heads in
-//!   the book's bridge registers. A deposit from an address no account is bound to, or of a
-//!   token no asset is bound to, still advances the deposit chain (L1 holds the funds) but
-//!   credits nobody.
+//!   the book's bridge registers. A deposit from an address no account is bound to is held
+//!   unclaimed under that address (it counts in the totals and has an exit leaf). A deposit of a
+//!   token no asset is bound to still advances the deposit chain but enters no balance.
 //!
 //! Forced inclusion (Family 4): a client may queue the digest of a signed `Withdraw` (L1 kind 1)
 //! or `Cancel` (L1 kind 2) request on L1 and hand the signed request (its preimage) to the
@@ -109,11 +109,17 @@ pub fn execute_body_with_verdicts(
     let mut b = engine.bridge();
     let before = b;
     for d in &body.deposits {
-        if let (Some(a), Some(asset)) = (
-            engine.account_of_address(&d.account),
-            engine.asset_of_token(&d.token, d.domain),
-        ) {
-            engine.deposit(a, asset, d.amount);
+        // A deposit the book cannot credit to an account (no account bound to the address, or
+        // the amount does not fit a balance) is held under the depositing address, so it still
+        // counts in the totals and gets an exit leaf. Only a token no asset is bound to is
+        // left out of the book.
+        if let Some(asset) = engine.asset_of_token(&d.token, d.domain) {
+            let credited = engine
+                .account_of_address(&d.account)
+                .is_some_and(|a| engine.deposit(a, asset, d.amount));
+            if !credited {
+                engine.hold_unclaimed(d.account, asset, d.amount);
+            }
         }
         b.deposit_head = deposit_next(&b.deposit_head, d);
         b.deposits_consumed = d.id;
