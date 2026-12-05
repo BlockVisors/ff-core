@@ -1,5 +1,6 @@
 //! `ff-soak [load_seconds] [seed]`: run the end-to-end soak and print the JSON report.
 //! `FF_SOAK_VERIFY_THREADS=0` turns off the shared signature memo (same results, slower).
+//! `FF_SOAK_FORCED_EVERY_MS=0` turns off forced-inclusion traffic (or sets its interval).
 //! Exits non-zero if any invariant counter is non-zero or the mempool did not drain.
 
 use ff_soak::{Soak, SoakConfig};
@@ -23,6 +24,13 @@ fn main() {
         },
         None => cfg,
     };
+    let mut cfg = cfg;
+    if let Some(ms) = std::env::var("FF_SOAK_FORCED_EVERY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        cfg.bridge.forced_every_ms = ms;
+    }
     let mut s = Soak::new(cfg);
     let mut next = 10_000;
     while !s.done() {

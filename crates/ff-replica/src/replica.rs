@@ -135,6 +135,8 @@ pub struct Replica {
     pub(crate) attestor: Option<crate::attest::Attestor>,
     /// This replica's view of the L1 bridge; `None` without bridge flows.
     l1: Option<std::sync::Arc<dyn crate::bridge::L1View>>,
+    /// Signed requests whose digests a client queued (or may queue) for forced inclusion.
+    forced_held: BTreeMap<[u8; 32], SignedRequest>,
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
@@ -208,6 +210,9 @@ pub fn verdict_with(
     }
 }
 
+/// Forced requests a replica holds at most.
+pub const FORCED_HELD_MAX: usize = 4_096;
+
 pub fn quorum(n: u32) -> usize {
     (2 * ((n - 1) / 3) + 1) as usize
 }
@@ -249,6 +254,7 @@ impl Replica {
             memo: None,
             attestor: None,
             l1: None,
+            forced_held: BTreeMap::new(),
             engine,
             epoch: 0,
             log: Vec::new(),
@@ -384,6 +390,46 @@ impl Replica {
         self.l1 = Some(view);
     }
 
+    /// Hands the replica a signed request a client queued (or will queue) for forced inclusion.
+    /// Kept until a committed batch covers its digest; at most [`FORCED_HELD_MAX`] are held.
+    pub fn offer_forced(&mut self, r: SignedRequest) {
+        if self.forced_held.len() < FORCED_HELD_MAX {
+            self.forced_held.insert(r.req.digest(), r);
+        }
+    }
+
+    /// Number of forced requests this replica holds.
+    pub fn forced_held(&self) -> usize {
+        self.forced_held.len()
+    }
+
+    fn held_forced(&self) -> impl Fn(&[u8; 32]) -> Option<SignedRequest> + '_ {
+        |d| self.forced_held.get(d).copied()
+    }
+
+    /// The forced entries this replica would propose at `now`.
+    fn ready_forced(&self, now: u64) -> Vec<crate::bridge::ForcedItem> {
+        match &self.l1 {
+            Some(v) => {
+                crate::bridge::next_forced(&self.engine, v.as_ref(), &self.held_forced(), now)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the next forced entry has waited past its deadline (a leader censoring it is
+    /// replaced like a stalled one).
+    fn forced_overdue(&self, now: u64) -> bool {
+        self.l1.as_ref().is_some_and(|v| {
+            v.confirmed_forced(self.engine.bridge().forced_processed + 1, now)
+                .is_some_and(|e| {
+                    now >= e
+                        .queued_at_ns
+                        .saturating_add(crate::bridge::FORCED_DEADLINE_NS)
+                })
+        })
+    }
+
     fn revert_spec(&mut self) {
         if let Some(s) = self.spec.take() {
             self.engine.revert_to(s.mark);
@@ -408,7 +454,10 @@ impl Replica {
             self.last_progress_ns = now;
             self.progress_mark = false;
         }
-        let waiting = self.spec.is_some() || !self.mempool.is_empty() || self.locked.is_some();
+        let waiting = self.spec.is_some()
+            || !self.mempool.is_empty()
+            || self.locked.is_some()
+            || self.forced_overdue(now);
         if waiting && now.saturating_sub(self.last_progress_ns) > self.cfg.t_vc_ns * self.vc_backoff
         {
             self.start_view_change(self.epoch + 1, now, out);
@@ -427,7 +476,7 @@ impl Replica {
                 v.confirmed_deposit(self.engine.bridge().deposits_consumed + 1, now)
                     .is_some()
             });
-            if !self.mempool.is_empty() || deposits_waiting {
+            if !self.mempool.is_empty() || deposits_waiting || !self.ready_forced(now).is_empty() {
                 self.propose(None, now, out);
             }
         }
@@ -469,7 +518,7 @@ impl Replica {
         now: u64,
         out: &mut Vec<(To, Msg)>,
     ) {
-        let (body, batch_time) = match reuse {
+        let (mut body, batch_time) = match reuse {
             Some((h, b)) => (b, h.batch_time_ns),
             None => {
                 // Never propose what this batch would only refuse as expired.
@@ -490,11 +539,13 @@ impl Replica {
                     Some(v) => crate::bridge::next_deposits(&self.engine, v.as_ref(), now),
                     None => Vec::new(),
                 };
+                let forced = self.ready_forced(now);
                 (
                     BatchBody {
                         requests: reqs,
                         skipped,
                         deposits,
+                        forced,
                     },
                     now,
                 )
@@ -502,7 +553,15 @@ impl Replica {
         };
         let mark = self.engine.journal.producer_idx();
         let first_seq_no = mark;
-        let outcomes = self.execute(&body, batch_time);
+        let (outcomes, verdicts) = crate::bridge::execute_body_with_verdicts(
+            &mut self.engine,
+            &body,
+            batch_time,
+            self.memo.as_deref(),
+        );
+        for (f, v) in body.forced.iter_mut().zip(verdicts) {
+            f.verdict = v;
+        }
         let mut rc = self
             .engine
             .result_commitment(mark, self.engine.journal.producer_idx());
@@ -775,16 +834,32 @@ impl Replica {
         ) {
             return bad(self, "deposits");
         }
+        if !crate::bridge::forced_valid(
+            &self.engine,
+            self.l1.as_deref(),
+            &self.held_forced(),
+            &body.forced,
+            header.batch_time_ns,
+        ) {
+            return bad(self, "forced");
+        }
         if !header.neighbor_refs.is_empty() {
             return bad(self, "neighbor_refs must be empty in v1");
         }
         let mark = self.engine.journal.producer_idx();
-        let outcomes = self.execute(&body, header.batch_time_ns); // re-verifies every signature (D2)
+        // Re-verifies every signature (D2).
+        let (outcomes, verdicts) = crate::bridge::execute_body_with_verdicts(
+            &mut self.engine,
+            &body,
+            header.batch_time_ns,
+            self.memo.as_deref(),
+        );
         let rc = self
             .engine
             .result_commitment(mark, self.engine.journal.producer_idx());
         let cc = chain_commitment(&self.chain, &body, &rc);
-        if rc != header.result_commitment || cc != header.batch_chain_commitment {
+        let verdicts_ok = body.forced.iter().map(|f| f.verdict).eq(verdicts);
+        if rc != header.result_commitment || cc != header.batch_chain_commitment || !verdicts_ok {
             self.engine.revert_to(mark);
             self.reverts += 1;
             self.faults_seen.push(ReplicaFault::CommitmentMismatch);
@@ -920,6 +995,9 @@ impl Replica {
             let d = r.req.digest();
             self.committed_digests.insert(d);
             self.mempool.remove(&d);
+        }
+        for f in &body.forced {
+            self.forced_held.remove(&f.entry.digest);
         }
         // Publisher: LOCALLY_FINAL receipts only for committed batches (at or below commit_idx).
         let qh = qc.hash();

@@ -28,21 +28,21 @@ use ff_book::{AccountLimits, Engine, MarketCfg, RejectReason, Status, Verdict};
 use ff_ingress::verdict::{Hysteresis, VerdictTable, VerdictWrite};
 use ff_ingress::{admit, Disposition, Supervisor};
 use ff_replica::attest::{Attestor, ExitTreeTracker, Refusal};
-use ff_replica::bridge::L1View;
+use ff_replica::bridge::{L1View, FORCED_KIND_CANCEL, FORCED_KIND_WITHDRAW};
 use ff_replica::gateway::{Gateway, Reply};
 use ff_replica::msg::{BatchBody, BatchHeader, Qc};
 use ff_replica::receipt::{Finality, FinalityReceipt, Global};
 use ff_replica::replica::Config;
 use ff_replica::sim::Sim;
 use ff_replica::Replica;
-use ff_settle::chains::{withdrawal_next, Withdrawal};
+use ff_settle::chains::{forced_next, withdrawal_next, Withdrawal, FORCED_APPLIED, FORCED_INVALID};
 use ff_settle::eth::{address_of, hex, keccak, Address};
 use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
 use ff_settle::pi::{verify_cert, PublicInputs};
 use ff_settle::window::{CloseReason, ClosedWindow, WindowController, WindowParams};
 use ff_telemetry::export::Snapshot;
-use ff_wire::{Kind, Request, SignedRequest};
+use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
 use k256::ecdsa::SigningKey;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -118,6 +118,22 @@ pub struct BridgeReport {
     pub withdrawn: Vec<u128>,
     pub paid_out: Vec<u128>,
     pub reserves: Vec<u128>,
+    pub forced: ForcedReport,
+}
+
+/// Forced-inclusion entries over the run.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ForcedReport {
+    pub queued: u64,
+    /// Entries queued without handing the signed request to the replicas.
+    pub unpublished: u64,
+    pub processed: u64,
+    pub applied: u64,
+    pub invalid: u64,
+    /// Covered by windows the verifier accepted.
+    pub covered_on_l1: u64,
+    /// Longest wait from queueing to the batch that covered an entry, in ms.
+    pub max_wait_ms: u64,
 }
 
 /// Bridge traffic in the soak.
@@ -129,6 +145,9 @@ pub struct BridgeCfg {
     pub confirm_ms: u64,
     /// Of every 1,000 taker intents, this many are withdrawals (0: none).
     pub withdraw_per_mille: u64,
+    /// A client queues a forced-inclusion entry on L1 every this many ms of load (0: none).
+    /// Forced entries come from [`FORCED_ACCOUNTS`] accounts outside the trading clients.
+    pub forced_every_ms: u64,
 }
 
 impl BridgeCfg {
@@ -136,6 +155,7 @@ impl BridgeCfg {
         deposit_every_ms: 0,
         confirm_ms: 0,
         withdraw_per_mille: 0,
+        forced_every_ms: 0,
     };
 }
 
@@ -145,6 +165,7 @@ impl Default for BridgeCfg {
             deposit_every_ms: 25,
             confirm_ms: 400,
             withdraw_per_mille: 4,
+            forced_every_ms: 250,
         }
     }
 }
@@ -189,6 +210,18 @@ impl Lcg {
 }
 
 pub fn genesis_engine() -> Engine {
+    genesis_engine_with(0)
+}
+
+/// Accounts that only queue forced-inclusion entries (handles after the traders). Present in
+/// the genesis book only when forced traffic is on, so other runs keep their roots.
+pub const FORCED_ACCOUNTS: u32 = 4;
+/// The verifier's T_inc in the soak: an uncovered forced entry older than this at acceptance
+/// would block the window. Dev value, well above the replicas' forced deadline.
+const T_INC_NS: u64 = 10_000_000_000;
+
+/// The genesis book with `extra` forced-only accounts after the traders.
+pub fn genesis_engine_with(extra: u32) -> Engine {
     // Journal ring sized for one speculative batch plus margin (64 requests x a few deltas). The
     // replica tests use 1 << 18; checkpoints clone the whole engine, ring included (see the
     // Phase 5 report), so the soak keeps it small.
@@ -203,7 +236,7 @@ pub fn genesis_engine() -> Engine {
         taker_bps: 5,
         open: true,
     });
-    for a in 1..=TRADERS {
+    for a in 1..=TRADERS + extra {
         e.config_account(
             a,
             AccountLimits {
@@ -233,6 +266,21 @@ fn token_address(asset: u8) -> Address {
     x[0] = 0x70;
     x[19] = asset;
     x
+}
+
+/// The harness's own form of a withdrawal the book debited: (asset index, withdrawal).
+fn withdrawal_of(req: &Request) -> (usize, Withdrawal) {
+    let i = ASSETS
+        .iter()
+        .position(|&a| u64::from(a) == req.price_ticks)
+        .expect("withdrawals name soak assets");
+    let w = Withdrawal {
+        account: account_address(req.trader_handle),
+        token: token_address(ASSETS[i]),
+        domain: BRIDGE_DOMAIN,
+        amount: u128::from(req.qty),
+    };
+    (i, w)
 }
 
 /// Bridge domain of every soak asset.
@@ -340,6 +388,14 @@ pub struct Violations {
     pub reserves_short: u64,
     /// At the end: reserves ≠ balances + unclaimed deposits + withdrawals not yet paid.
     pub bridge_accounting: u64,
+    /// A batch's forced verdict differs from the follower's own execution, or from what the
+    /// harness expects for the entry it queued.
+    pub forced_verdict_mismatch: u64,
+    /// A window's forced entries are not the next ones in the L1 queue, in order.
+    pub forced_chain_mismatch: u64,
+    /// At L1 acceptance, an uncovered forced entry was older than T_inc (the verifier would
+    /// refuse the window, and Exit Mode would open).
+    pub forced_stale: u64,
 }
 
 impl Violations {
@@ -362,6 +418,9 @@ impl Violations {
             + self.withdrawal_chain_mismatch
             + self.reserves_short
             + self.bridge_accounting
+            + self.forced_verdict_mismatch
+            + self.forced_chain_mismatch
+            + self.forced_stale
     }
 }
 
@@ -518,6 +577,22 @@ pub struct Soak {
     window_withdrawal_head: [u8; 32],
     /// Per closed window waiting for L1: (post-window totals, payouts) per asset.
     window_payouts: std::collections::BTreeMap<u64, (Vec<u128>, Vec<u128>)>,
+    /// Forced-only accounts: the queue index each one is waiting on (one at a time, so its
+    /// next nonce is the book's).
+    forced_pending: Vec<Option<u64>>,
+    /// Queue index → the verdict the harness expects, from how it built the entry.
+    forced_expect: std::collections::BTreeMap<u64, u8>,
+    /// Forced entries the follower processed, not yet in a closed window: (batch_seq, item).
+    open_forced: VecDeque<(u64, ff_replica::bridge::ForcedItem)>,
+    /// Queue position covered by closed windows, and by L1-accepted windows.
+    forced_closed_front: u64,
+    forced_front: u64,
+    /// Per closed window waiting for L1: forced entries it covers.
+    window_forced: std::collections::BTreeMap<u64, u64>,
+    forced: ForcedReport,
+    /// Forced traffic draws from its own stream, so turning it on leaves every other random
+    /// choice of the run (faults, clients, deposits) as it was.
+    forced_rng: Lcg,
     /// Replica answers of `Unavailable` (no record for a needed batch: skipped by a checkpoint
     /// install, or pruned). The replica abstains; the others can still certify.
     pub attest_abstained: u64,
@@ -530,6 +605,11 @@ pub struct Soak {
 
 impl Soak {
     pub fn new(cfg: SoakConfig) -> Self {
+        let forced_extra = if cfg.bridge.forced_every_ms > 0 {
+            FORCED_ACCOUNTS
+        } else {
+            0
+        };
         let keys: Vec<SigningKey> = (0..4u8).map(replica_key).collect();
         let peers: Vec<_> = keys.iter().map(|k| *k.verifying_key()).collect();
         let reps = (0..4)
@@ -546,17 +626,19 @@ impl Soak {
                     },
                     keys[i].clone(),
                     peers.clone(),
-                    genesis_engine(),
+                    genesis_engine_with(forced_extra),
                 );
                 r.check_reverts = true;
                 r
             })
             .collect();
-        let accounts: Vec<Address> = (1..=TRADERS).map(account_address).collect();
+        let accounts: Vec<Address> = (1..=TRADERS + forced_extra).map(account_address).collect();
         let mut reps: Vec<Replica> = reps;
         for (i, r) in reps.iter_mut().enumerate() {
             let tracker = ExitTreeTracker::new(
-                (1..=TRADERS).zip(accounts.iter().copied()).collect(),
+                (1..=TRADERS + forced_extra)
+                    .zip(accounts.iter().copied())
+                    .collect(),
                 ASSETS.iter().map(|&a| (a, token_address(a))).collect(),
                 1,
             );
@@ -575,7 +657,7 @@ impl Soak {
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
         let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
-        let follower = genesis_engine();
+        let follower = genesis_engine_with(forced_extra);
         let genesis_root = follower.state_root();
         let genesis_totals: Vec<u128> = ASSETS.iter().map(|&a| follower.total(a)).collect();
         // The bridge holds exactly what the genesis book holds.
@@ -643,6 +725,14 @@ impl Soak {
             open_withdrawals: VecDeque::new(),
             window_withdrawal_head: [0; 32],
             window_payouts: Default::default(),
+            forced_pending: vec![None; forced_extra as usize],
+            forced_expect: Default::default(),
+            open_forced: VecDeque::new(),
+            forced_closed_front: 0,
+            forced_front: 0,
+            window_forced: Default::default(),
+            forced: ForcedReport::default(),
+            forced_rng: Lcg(cfg.seed ^ 0xf02c_ed00),
             attest_abstained: 0,
             violations: Violations::default(),
             submitted: 0,
@@ -963,24 +1053,51 @@ impl Soak {
                     None => {}
                 }
             }
-            let outcomes = ff_replica::bridge::execute_body(
+            let (outcomes, verdicts) = ff_replica::bridge::execute_body_with_verdicts(
                 &mut self.follower,
                 body,
                 h.batch_time_ns,
                 self.memo.as_deref(),
             );
+            // Forced entries run before the requests, so their withdrawals come first in the
+            // withdrawal chain.
+            let mut pending_since: Option<u64> = None;
+            for (f, &v) in body.forced.iter().zip(&verdicts) {
+                let expect = self.forced_expect.remove(&f.entry.index);
+                if v != f.verdict || expect.is_some_and(|x| x != f.verdict) {
+                    self.violations.forced_verdict_mismatch += 1;
+                }
+                if let Some(p) = self
+                    .forced_pending
+                    .iter_mut()
+                    .find(|p| **p == Some(f.entry.index))
+                {
+                    *p = None;
+                }
+                self.forced.processed += 1;
+                let wait_ms = h.batch_time_ns.saturating_sub(f.entry.queued_at_ns) / MS;
+                self.forced.max_wait_ms = self.forced.max_wait_ms.max(wait_ms);
+                pending_since = Some(
+                    pending_since.map_or(f.entry.queued_at_ns, |t| t.min(f.entry.queued_at_ns)),
+                );
+                if f.verdict == FORCED_APPLIED {
+                    self.forced.applied += 1;
+                } else {
+                    self.forced.invalid += 1;
+                }
+                if let (FORCED_APPLIED, Some(r)) = (f.verdict, &f.request) {
+                    if r.req.kind == Kind::Withdraw {
+                        let (i, w) = withdrawal_of(&r.req);
+                        self.withdrawn[i] += w.amount;
+                        self.withdrawals += 1;
+                        self.open_withdrawals.push_back((h.batch_seq, i, w));
+                    }
+                }
+                self.open_forced.push_back((h.batch_seq, *f));
+            }
             for (r, o) in body.requests.iter().zip(&outcomes) {
                 if o.status == Status::Withdrawn {
-                    let i = ASSETS
-                        .iter()
-                        .position(|&a| u64::from(a) == r.req.price_ticks)
-                        .expect("withdrawals name soak assets");
-                    let w = Withdrawal {
-                        account: account_address(r.req.trader_handle),
-                        token: token_address(ASSETS[i]),
-                        domain: BRIDGE_DOMAIN,
-                        amount: u128::from(r.req.qty),
-                    };
+                    let (i, w) = withdrawal_of(&r.req);
                     self.withdrawn[i] += w.amount;
                     self.withdrawals += 1;
                     self.open_withdrawals.push_back((h.batch_seq, i, w));
@@ -1028,7 +1145,7 @@ impl Soak {
             }
             self.open_transitions += count;
             self.open_since.get_or_insert(bt);
-            if let Some(c) = self.wc.on_batch(seq, count, bt, None, backlog) {
+            if let Some(c) = self.wc.on_batch(seq, count, bt, pending_since, backlog) {
                 self.close_window(c, now);
             }
         }
@@ -1096,6 +1213,30 @@ impl Soak {
             self.violations.withdrawal_chain_mismatch += 1;
         }
         self.window_withdrawal_head = bridge.withdrawal_head;
+        // Forced coverage as the verifier recomputes it: the window's entries must be the next
+        // ones in its queue, in order; the hash folds each digest with its verdict from zero.
+        let mut forced_covered = [0u8; 32];
+        let mut forced_processed = 0u64;
+        while self
+            .open_forced
+            .front()
+            .is_some_and(|x| x.0 <= c.last_batch_seq)
+        {
+            let (_, f) = self.open_forced.pop_front().expect("front");
+            let expect = self.forced_closed_front + 1;
+            if f.entry.index != expect
+                || self.l1.forced_entry(expect).map(|e| e.digest) != Some(f.entry.digest)
+            {
+                self.violations.forced_chain_mismatch += 1;
+            }
+            self.forced_closed_front = f.entry.index;
+            forced_covered = forced_next(&forced_covered, &f.entry.digest, f.verdict);
+            forced_processed += 1;
+        }
+        if self.forced_closed_front != bridge.forced_processed {
+            self.violations.forced_chain_mismatch += 1;
+        }
+        self.window_forced.insert(c.window_id, forced_processed);
         let pi = PublicInputs {
             chain_id: CHAIN_ID,
             verifier: self.verifier,
@@ -1109,8 +1250,8 @@ impl Soak {
             withdrawal_chain_head: bridge.withdrawal_head,
             exit_root: tree.root(),
             domain_totals: ASSETS.iter().map(|&a| self.follower.total(a)).collect(),
-            forced_covered: [0; 32],
-            forced_processed: 0,
+            forced_covered,
+            forced_processed,
         };
         self.window_payouts
             .insert(c.window_id, (pi.domain_totals.clone(), payouts));
@@ -1227,6 +1368,15 @@ impl Soak {
                     }
                     self.reserves[i] = self.reserves[i].saturating_sub(payouts[i]);
                     self.paid[i] += payouts[i];
+                }
+            }
+            // Forced inclusion as the verifier checks it at acceptance: the front moves past what
+            // the window covered, and nothing left behind may be older than T_inc.
+            self.forced_front += self.window_forced.remove(&id).unwrap_or(0);
+            self.forced.covered_on_l1 = self.forced_front;
+            if let Some(e) = self.l1.forced_entry(self.forced_front + 1) {
+                if e.queued_at_ns + T_INC_NS < now {
+                    self.violations.forced_stale += 1;
                 }
             }
             let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
@@ -1348,6 +1498,10 @@ impl Soak {
             if every > 0 && ms % every == 0 {
                 self.l1_deposit(now);
             }
+            let every = self.cfg.bridge.forced_every_ms;
+            if every > 0 && ms % every == 0 {
+                self.l1_forced(now);
+            }
         } else if ms == self.cfg.load_ms {
             // Drain: release held requests now so the mempool can empty.
             while let Some((_, s)) = self.delayed.pop_front() {
@@ -1409,6 +1563,68 @@ impl Soak {
         self.l1
             .deposit(now, from, token_address(ASSETS[i]), BRIDGE_DOMAIN, amount);
         self.reserves[i] += amount;
+    }
+
+    /// A forced-only account with nothing pending queues a forced entry on the modeled L1 and
+    /// (usually) hands its signed request to every replica. The mix covers both verdicts:
+    /// withdrawals the book carries out (APPLIED); cancels of an unknown order, bad signatures,
+    /// a withdrawal queued as a cancel, and entries whose request is never handed over (INVALID).
+    fn l1_forced(&mut self, now: u64) {
+        let n = self.forced_pending.len() as u64;
+        if n == 0 {
+            return;
+        }
+        let start = self.forced_rng.next() % n;
+        let Some(k) = (0..n)
+            .map(|i| ((start + i) % n) as usize)
+            .find(|&k| self.forced_pending[k].is_none())
+        else {
+            return;
+        };
+        let handle = TRADERS + 1 + k as u32;
+        let roll = self.forced_rng.next() % 100;
+        let asset = (self.forced_rng.next() % ASSETS.len() as u64) as usize;
+        let qty = 1 + self.forced_rng.next() % if asset == 0 { 50 } else { 5_000 };
+        let cancel = (70..80).contains(&roll);
+        let req = Request {
+            trader_handle: handle,
+            nonce: self.follower.nonce(handle),
+            market_id: 0,
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            kind: if cancel { Kind::Cancel } else { Kind::Withdraw },
+            price_ticks: if cancel {
+                1_100
+            } else {
+                u64::from(ASSETS[asset])
+            },
+            qty: if cancel { 1 } else { qty },
+            client_ref: u64::MAX - self.forced_rng.next() % 1_000,
+            // A forced request is held to its expiry only; far enough for the queue to reach it.
+            expires_at_ns: now + 3_600_000 * MS,
+        };
+        let mut signed = SignedRequest::sign(req, &trader_key(handle));
+        let (l1_kind, publish, expect) = match roll {
+            0..=69 => (FORCED_KIND_WITHDRAW, true, FORCED_APPLIED),
+            70..=79 => (FORCED_KIND_CANCEL, true, FORCED_INVALID),
+            80..=87 => {
+                signed.signature[11] ^= 1;
+                (FORCED_KIND_WITHDRAW, true, FORCED_INVALID)
+            }
+            88..=93 => (FORCED_KIND_CANCEL, true, FORCED_INVALID), // a withdrawal queued as a cancel
+            _ => (FORCED_KIND_WITHDRAW, false, FORCED_INVALID),
+        };
+        let e = self.l1.enqueue_forced(now, signed.req.digest(), l1_kind);
+        if publish {
+            for r in self.sim.replicas.iter_mut() {
+                r.offer_forced(signed);
+            }
+        } else {
+            self.forced.unpublished += 1;
+        }
+        self.forced.queued += 1;
+        self.forced_pending[k] = Some(e.index);
+        self.forced_expect.insert(e.index, expect);
     }
 
     /// End of run: what the bridge holds equals what the book holds, plus deposits nobody could
@@ -1501,6 +1717,7 @@ impl Soak {
                 credited: self.credited.clone(),
                 unclaimed: self.unclaimed.clone(),
                 withdrawals: self.withdrawals,
+                forced: self.forced.clone(),
                 withdrawn: self.withdrawn.clone(),
                 paid_out: self.paid.clone(),
                 reserves: self.reserves.clone(),

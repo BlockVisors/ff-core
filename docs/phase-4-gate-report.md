@@ -195,3 +195,45 @@ Every deposit on L1 was consumed and every window's deposit and withdrawal heads
 **Not done yet.** Forced inclusion (a user's request queued on L1 that the replicas must include or prove invalid) is the next follow-up. Deposits are confirmed here by a modeled delay; the confirmation depth on a real chain is a deployment parameter and is still open.
 
 Evidence: `ff-soak 300`; `docs/evidence/bridge-flows-soak-300s.json`.
+
+## Follow-up: forced inclusion end to end (2026-12-05)
+
+A client the replicas ignore can now get a withdrawal or a cancellation carried out through L1, as `SettlementVerifier` requires: it queues the digest of its signed request with `enqueueForced`, and every window must cover the queue in order with a verdict per entry, or the verifier refuses windows and Exit Mode opens once an entry is older than T_inc. The contract is unchanged; this change makes the replicas, the window public inputs and the soak meet it.
+
+**How an entry is handled (`ff-replica::bridge`).**
+
+- The client hands the signed request (the digest's preimage) to the replicas; each keeps it until a committed batch covers it.
+- A leader puts the next confirmed queue entries in the batch, up to 4 per batch, in queue order. An entry goes in with its signed request when the leader holds it. If no request has arrived 2 seconds after the entry was queued, it goes in without one.
+- Execution applies forced entries after deposits and before ordinary requests. An entry is APPLIED when its request is of the kind the queue names (1 withdrawal, 2 cancellation) and the book carries it out. Anything else is INVALID: a bad signature, a stale nonce, an unknown order, a request of the wrong kind (which never reaches the book), or no request at all. Each verdict is written into the batch and folded into a running coverage chain in the book's bridge registers, which the state root covers.
+- A follower refuses a proposal whose forced entries differ from its own L1 view, whose request does not hash to the queued digest, that leaves out a request the follower holds, or whose verdicts differ from its own execution. It also refuses a proposal that skips the next entry once that entry has waited 4 seconds, and starts a view change if the leader keeps it waiting. A leader cannot quietly drop an entry.
+- Window attestation folds each window's covered entries and verdicts from zero, as the verifier does, and checks the count.
+
+**Decisions to review.**
+
+1. *A forced request is held to its expiry but not to the 60-second TTL bound.* The queue, not the client, decides when the request runs, so a TTL bound would make most forced requests expire before inclusion. Nonces still prevent replay.
+2. *Missing requests.* The contract stores only the digest, so whether the request is available is decided off chain. After the 2-second grace period, a leader that lacks the request records INVALID. Followers that hold the request refuse that proposal, so a leader can only do this when the request really was not handed over. Putting the request in `enqueueForced` calldata would remove this off-chain step, at a gas cost. That is a contract change for later.
+3. *Nonces.* Strict sequential nonces apply, so a forced request signed with a nonce the client then uses for normal trading becomes INVALID. A client that is being censored is not trading, so this is acceptable, but the SDK should warn about it.
+4. *Values.* Grace 2 s, deadline 4 s and 4 entries per batch are dev values. A deployment sets them well below T_inc.
+
+**Soak.** Four accounts outside the trading clients queue a forced entry every 250 ms of load, one entry at a time each. Of these entries, 70% are withdrawals that should apply. The other 30% should be INVALID: cancellations of unknown orders, bad signatures, withdrawals queued as cancellations, and entries whose request is never handed over. The harness checks every verdict against its own execution and against the verdict it expects. It checks that each window covers the next queue entries in order, and that no uncovered entry is older than T_inc (10 s here) when a window is accepted. Three new counters cover this: `forced_verdict_mismatch`, `forced_chain_mismatch` and `forced_stale`, for 21 in total. Forced traffic uses its own random stream, so the rest of the run is unchanged. With forced traffic off, the 30-second run reproduces the previous bridge run exactly (522,017 requests).
+
+The 303-second soak (seed 0x5eed):
+
+| Measure | Result |
+| --- | ---: |
+| Requests committed | 4,894,938 (same as without forced traffic) |
+| Windows accepted | 244 of 245 |
+| Forced entries queued / covered | 935 / 935 |
+| APPLIED / INVALID | 636 / 299 |
+| Entries whose request never arrived | 59, all covered as INVALID |
+| Longest wait from queue to batch | 2.07 s (the grace period) |
+| Invariant counters (21) | all zero |
+| Resident memory | 133 MiB at end, 136 MiB peak |
+
+931 entries were covered by accepted windows; the last 4 sit in the final window, which had not been accepted when the run stopped. The final state root differs from the deposits-and-withdrawals run because the genesis book now has the four forced-only accounts. These are dev VM figures, not reference-hardware measurements.
+
+**Not done yet.** Bonds are not modeled in the soak (the contract refunds APPLIED and keeps INVALID; its own tests cover that). The TypeScript SDK can already sign the requests a client would queue. A helper that enqueues the digest and hands the request to the replicas comes with the gateway work.
+
+Tests: 183 Rust tests and 9 TypeScript tests pass, including `forced_entries_are_covered_in_order_with_deterministic_verdicts` and `followers_check_forced_entries_against_their_own_view`. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `ff-soak 300`; `docs/evidence/forced-inclusion-soak-300s.json`.

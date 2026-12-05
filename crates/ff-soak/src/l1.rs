@@ -2,8 +2,11 @@
 //! and every replica's L1 node reports a deposit once `confirm_ns` has passed (the confirmation
 //! depth). The deposit chain head after each deposit is kept, as `Bridge.depositIndexOf` lets the
 //! verifier check a window's consumed head.
+//!
+//! The forced-inclusion queue of `SettlementVerifier` is modeled the same way: an entry is
+//! queued at the simulated time the client enqueues it and reported once `confirm_ns` passed.
 
-use ff_replica::bridge::L1View;
+use ff_replica::bridge::{ForcedEntry, L1View};
 use ff_settle::chains::{deposit_next, Deposit};
 use ff_settle::eth::Address;
 use std::sync::RwLock;
@@ -12,6 +15,8 @@ pub struct L1Bridge {
     confirm_ns: u64,
     /// (L1 time, deposit, chain head after it); deposit ids are 1-based positions.
     deposits: RwLock<Vec<(u64, Deposit, [u8; 32])>>,
+    /// Forced-inclusion queue; indices are 1-based positions.
+    forced: RwLock<Vec<ForcedEntry>>,
 }
 
 impl L1Bridge {
@@ -19,6 +24,7 @@ impl L1Bridge {
         Self {
             confirm_ns,
             deposits: RwLock::new(Vec::new()),
+            forced: RwLock::new(Vec::new()),
         }
     }
 
@@ -56,6 +62,29 @@ impl L1Bridge {
     pub fn count(&self) -> u64 {
         self.deposits.read().expect("l1 lock").len() as u64
     }
+
+    /// `enqueueForced(digest, kind)` at `now_ns`; returns the entry with its queue index.
+    pub fn enqueue_forced(&self, now_ns: u64, digest: [u8; 32], kind: u8) -> ForcedEntry {
+        let mut v = self.forced.write().expect("l1 lock");
+        let e = ForcedEntry {
+            index: v.len() as u64 + 1,
+            digest,
+            kind,
+            queued_at_ns: now_ns,
+        };
+        v.push(e);
+        e
+    }
+
+    /// Forced entry `index` regardless of confirmations (the verifier's own storage).
+    pub fn forced_entry(&self, index: u64) -> Option<ForcedEntry> {
+        let v = self.forced.read().expect("l1 lock");
+        v.get(usize::try_from(index).ok()?.checked_sub(1)?).copied()
+    }
+
+    pub fn forced_count(&self) -> u64 {
+        self.forced.read().expect("l1 lock").len() as u64
+    }
 }
 
 impl L1View for L1Bridge {
@@ -63,5 +92,10 @@ impl L1View for L1Bridge {
         let v = self.deposits.read().expect("l1 lock");
         let (t, d, _) = v.get(usize::try_from(id).ok()?.checked_sub(1)?)?;
         (t.saturating_add(self.confirm_ns) <= at_ns).then_some(*d)
+    }
+
+    fn confirmed_forced(&self, index: u64, at_ns: u64) -> Option<ForcedEntry> {
+        let e = self.forced_entry(index)?;
+        (e.queued_at_ns.saturating_add(self.confirm_ns) <= at_ns).then_some(e)
     }
 }

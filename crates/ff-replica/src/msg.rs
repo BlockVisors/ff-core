@@ -53,6 +53,9 @@ pub struct BatchBody {
     /// L1 deposits this batch consumes, in id order, continuing the book's deposit cursor.
     /// Applied before the requests. Each replica checks them against its own L1 view.
     pub deposits: Vec<ff_settle::chains::Deposit>,
+    /// L1 forced-inclusion entries this batch covers, in queue order, continuing the book's
+    /// forced cursor. Applied after the deposits and before the requests.
+    pub forced: Vec<crate::bridge::ForcedItem>,
 }
 
 impl BatchBody {
@@ -73,6 +76,24 @@ impl BatchBody {
                 h.update(deposit_digest(d));
             }
         }
+        if !self.forced.is_empty() {
+            h.update(b"ff-forced/v1");
+            for f in &self.forced {
+                h.update(f.entry.index.to_be_bytes());
+                h.update(f.entry.digest);
+                h.update([f.entry.kind, f.verdict]);
+                h.update(f.entry.queued_at_ns.to_be_bytes());
+                match &f.request {
+                    Some(r) => {
+                        h.update([1]);
+                        h.update(r.req.encode());
+                        h.update(r.pubkey);
+                        h.update(r.signature);
+                    }
+                    None => h.update([0]),
+                }
+            }
+        }
         h.finalize().into()
     }
 }
@@ -90,6 +111,15 @@ pub fn chain_commitment(
             .chain_update(b"ff-chain-dep")
             .chain_update(c)
             .chain_update(deposit_digest(d))
+            .finalize()
+            .into();
+    }
+    for f in &body.forced {
+        c = Sha256::new()
+            .chain_update(b"ff-chain-frc")
+            .chain_update(c)
+            .chain_update(f.entry.digest)
+            .chain_update([f.verdict])
             .finalize()
             .into();
     }
