@@ -293,6 +293,7 @@ pub fn genesis_engine_with(extra: u32, seeded: bool) -> Engine {
         }
         e.config_settlement_address(a, account_address(a));
     }
+    e.config_settlement_address(FEE_ACCOUNT, account_address(FEE_ACCOUNT));
     for &asset in &ASSETS {
         e.config_bridged_asset(asset, token_address(asset), domain_of(asset));
     }
@@ -405,15 +406,27 @@ pub const REPLAY_VERIFIER: Address = [
 /// replica.
 const ATTEST_RECORDS: usize = 4_096;
 
-/// Exit-tree entries for every trader and asset, from an engine's balances. `accounts[a - 1]` is
-/// the settlement address of trader `a`.
-fn exit_entries(engine: &Engine, accounts: &[Address]) -> Vec<ExitEntry> {
+/// The engine's fee account (handle 0 in the soak's genesis book).
+const FEE_ACCOUNT: u32 = 0;
+
+/// Every account with an exit leaf, as (engine handle, settlement address): the fee account
+/// (settling to a synthetic treasury address, so collected fees can leave in Exit Mode too),
+/// then traders and forced-only accounts.
+fn exit_accounts(extra: u32) -> Vec<(u32, Address)> {
+    std::iter::once(FEE_ACCOUNT)
+        .chain(1..=TRADERS + extra)
+        .map(|a| (a, account_address(a)))
+        .collect()
+}
+
+/// Exit-tree entries for every account in `accounts` and every asset, from an engine's balances.
+fn exit_entries(engine: &Engine, accounts: &[(u32, Address)]) -> Vec<ExitEntry> {
     let mut entries = Vec::with_capacity(accounts.len() * ASSETS.len());
-    for (i, acct) in accounts.iter().enumerate() {
+    for &(h, acct) in accounts {
         for &asset in &ASSETS {
-            let (avail, locked) = engine.balance(i as u32 + 1, asset);
+            let (avail, locked) = engine.balance(h, asset);
             entries.push(ExitEntry {
-                account: *acct,
+                account: acct,
                 token: token_address(asset),
                 domain: domain_of(asset),
                 available: avail as u128,
@@ -670,6 +683,8 @@ pub struct Soak {
     /// check reached them. Coverage gap, not a safety violation: state roots are still compared.
     pub unchecked_batches: u64,
     accounts: Vec<Address>,
+    /// Accounts with an exit leaf (see [`exit_accounts`]).
+    exit_accounts: Vec<(u32, Address)>,
     awaiting_cert: VecDeque<AwaitingCert>,
     l1: std::sync::Arc<l1::L1Bridge>,
     /// Per asset (index into ASSETS): bridge reserves on L1, deposits credited to accounts,
@@ -755,9 +770,7 @@ impl Soak {
         let mut reps: Vec<Replica> = reps;
         for (i, r) in reps.iter_mut().enumerate() {
             let tracker = ExitTreeTracker::new(
-                (1..=TRADERS + forced_extra)
-                    .zip(accounts.iter().copied())
-                    .collect(),
+                exit_accounts(forced_extra),
                 ASSETS
                     .iter()
                     .map(|&a| (a, token_address(a), domain_of(a)))
@@ -789,7 +802,8 @@ impl Soak {
         let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
         let follower = genesis_engine_with(forced_extra, cfg.bridge.is_on());
         let genesis_root = follower.state_root();
-        let genesis_exit_root = ExitTree::build(exit_entries(&follower, &accounts)).root();
+        let genesis_exit_root =
+            ExitTree::build(exit_entries(&follower, &exit_accounts(forced_extra))).root();
         let genesis_totals: Vec<u128> = ASSETS.iter().map(|&a| follower.total(a)).collect();
         // The bridge holds exactly what the genesis book holds.
         let genesis_reserves = genesis_totals.clone();
@@ -845,6 +859,7 @@ impl Soak {
             settle_members,
             verifier: cfg.verifier,
             accounts,
+            exit_accounts: exit_accounts(forced_extra),
             awaiting_cert: VecDeque::new(),
             l1,
             reserves: genesis_reserves,
@@ -1309,7 +1324,7 @@ impl Soak {
             self.violations.batch_seq_gap += 1;
             return;
         };
-        let entries = exit_entries(&self.follower, &self.accounts);
+        let entries = exit_entries(&self.follower, &self.exit_accounts);
         let tree = ExitTree::build(entries.clone());
         let sample = (c.window_id % TRADERS as u64) as u32 + 1;
         let idx = tree
@@ -1711,6 +1726,8 @@ impl Soak {
     /// the deployment (chain, verifier address, replica keys' addresses, genesis Σ and exit root,
     /// T_inc, domains and tokens, the genesis deposits) and every L1 action in order, each
     /// window with the state the soak's own model of the verifier reached after accepting it.
+    /// `exit` is the exit tree of the last accepted window, every leaf with its Merkle path:
+    /// what clients would have cached for an Exit Mode drill.
     pub fn l1_trace(&self) -> Value {
         json!({
             "format": "ff-soak-l1-trace/v1",
@@ -1730,6 +1747,15 @@ impl Soak {
                 }))
                 .collect::<Vec<_>>(),
             "events": self.trace,
+            "exit": self.exits.latest_accepted().map(|w| json!({
+                "window_id": w.window_id,
+                "exit_root": hex(&w.tree.root()),
+                "entries": w.tree.entries.iter().enumerate().map(|(i, e)| json!({
+                    "account": hex(&e.account), "asset": hex(&e.token), "domain": e.domain,
+                    "available": e.available.to_string(), "locked": e.locked.to_string(),
+                    "proof": w.tree.proof(i).iter().map(|h| hex(h)).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })),
         })
     }
 
