@@ -1,0 +1,22 @@
+{
+  "trace": "ff-soak 300 with FF_SOAK_TRACE (not committed; 2.8 MB, reproducible)",
+  "seed": 24301,
+  "load_ms": 300000,
+  "counts": {
+    "deposit": 12000,
+    "forced": 343,
+    "window": 244,
+    "withdrawals": 6076,
+    "applied": 252,
+    "invalid": 89
+  },
+  "submit_proof_gas": {
+    "windows": 244,
+    "min": 317911,
+    "median": 510872,
+    "max": 767542,
+    "mean": 518063,
+    "mean_withdrawals": 24.9
+  },
+  "note": "Local chain (31337), LocalDevProofVerifier stand-in: excludes real proof verification (A9)."
+}

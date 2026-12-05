@@ -237,3 +237,46 @@ The 303-second soak (seed 0x5eed):
 Tests: 183 Rust tests and 9 TypeScript tests pass, including `forced_entries_are_covered_in_order_with_deterministic_verdicts` and `followers_check_forced_entries_against_their_own_view`. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `ff-soak 300`; `docs/evidence/forced-inclusion-soak-300s.json`.
+
+## Follow-up: the soak replayed against the real contracts (2026-12-05)
+
+Until now the soak checked its windows against its own model of `SettlementVerifier` and `Bridge`. It can now record every L1 action it takes: deposits, forced-inclusion entries, and each accepted window's full `submitProof` call with its replica signatures and withdrawals. A Hardhat test (`contracts/test/SoakReplay.test.js`) deploys fresh contracts on the local chain (31337 only) and replays those actions at the soak's virtual times. After every window it checks that the contracts reached the state the soak's model expected: Σ, window and batch counters, exit root, withdrawal head, deposits consumed, forced-queue front and each domain's reserves. At the end it checks the bond refunds and forfeits.
+
+**What the replay found in the soak** (fixed here; the contracts are unchanged):
+
+1. *One token per bridge domain.* The soak put both assets in domain 1, but `Bridge.sol` holds one token per domain, so the soak's totals and exit leaves could never have matched a real deployment. Each asset now has its own domain (asset 0 in domain 1, asset 1 in domain 2). `ExitTreeTracker` takes a domain per asset. The dev console's exit-path endpoint defaults to the token's own domain.
+2. *Genesis balances with no reserves behind them.* The genesis book was credited directly, so on chain the bridge would have held nothing against the genesis totals and the first window would fail the reserves check. When the bridge is modeled, the genesis balances now come from 40 L1 deposits (one per account and asset) that the genesis book records as consumed. The modeled L1 and the replay both start with them.
+3. *Forced entries per sender.* The verifier allows at most 2 pending forced entries per sender until a window covering them is accepted. The soak let a sender queue again as soon as the replicas processed its entry, which could break that limit on chain. It now waits for L1 acceptance. As a result, fewer forced entries are queued per run (343 in 300 s, against 935 before).
+
+**Result.** The 303-second soak (seed 0x5eed) with tracing on, then replayed:
+
+| Measure | Result |
+| --- | ---: |
+| Soak: requests committed, windows accepted | 4,894,938, 244 of 245 |
+| Soak: invariant counters (21) | all zero |
+| Replay: deposits (plus 40 at genesis) | 12,000 |
+| Replay: forced entries queued | 343 |
+| Replay: windows accepted by `SettlementVerifier` | 244 of 244 |
+| Replay: withdrawals paid out | 6,076 |
+| Replay: forced entries APPLIED / INVALID (bonds refunded / forfeited) | 252 / 89 |
+| Replay: contract state equal to the soak's model after every window | yes |
+| `submitProof` gas, median / max (25 withdrawals per window on average) | 510,872 / 767,542 |
+
+Every public-input hash the replicas signed matches `computePiHash` with the chain id and the deployed verifier address bound in. The gas figures exclude real proof verification (`LocalDevProofVerifier` stands in; A9). They show that withdrawals dominate a window's cost at this load, about 14,000 gas each for the chain update and token transfer. This is the caller-bounded loop already listed for the contract audit. Batching payouts, or claiming them from a per-window root, would bound it.
+
+The trace adds about 15 MiB of memory over the run (150 MiB at the end, against 133 MiB without tracing). Only traced runs keep it.
+
+**CI.** `l1_trace_golden` (ff-soak) runs an 8-second traced soak and compares it with `contracts/test/golden/soak-l1-trace.json`. The contracts job replays that file: 7 windows, 189 withdrawals, 12 forced entries. A change on either side that breaks agreement fails CI. A longer run:
+
+```
+FF_SOAK_TRACE=/tmp/t.json FF_SOAK_VERIFIER=0x87c4417280A3650D8105bD7B5Fe9486303AF5C70 cargo run --release -p ff-soak -- 300
+cd contracts && FF_SOAK_TRACE=/tmp/t.json npx hardhat test test/SoakReplay.test.js
+```
+
+The verifier address is the first deployment of a synthetic local-chain deployer key, so the replicas can sign for it before the replay deploys it.
+
+**Not done yet.** Exit Mode is not replayed from soak state: the drill in `Settlement.test.js` covers it with hand-built trees. Feeding the soak's exit paths into an Exit Mode claim on the replayed contracts is the natural next check.
+
+Tests: 184 Rust tests, 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/contract-replay-300s.json` (replay), `docs/evidence/contract-replay-soak-300s.json` (soak report).

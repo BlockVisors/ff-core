@@ -580,7 +580,14 @@ async fn exit_path(
     let token = parse_address("token", &q.token)?;
     let ar = s.exits.read().expect("lock");
     let p = ar
-        .path(&account, &token, q.domain.unwrap_or(1), q.window_id)
+        .path(
+            &account,
+            &token,
+            q.domain
+                .or_else(|| ff_soak::domain_of_token(&token))
+                .unwrap_or(1),
+            q.window_id,
+        )
         .map_err(|e| {
             let code = match e {
                 PathError::WindowNotAccepted => StatusCode::CONFLICT,

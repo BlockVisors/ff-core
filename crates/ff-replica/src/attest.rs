@@ -285,7 +285,8 @@ impl Replica {
 }
 
 /// A [`SettlementTracker`] over a fixed set of accounts and assets: one exit leaf per (account,
-/// asset) in domain `domain`. Per committed batch it updates only the leaves of the accounts the
+/// asset), in that asset's bridge domain (one token per domain, as `Bridge.sol` keeps it). Per
+/// committed batch it updates only the leaves of the accounts the
 /// batch touched (each deposit's account, each forced or ordinary request's trader, each fill's
 /// maker, and the fee account when there were fills), hashing each affected node of the exit
 /// tree once per batch. The deposit and withdrawal chain heads come from the book's bridge
@@ -294,20 +295,18 @@ impl Replica {
 pub struct ExitTreeTracker {
     /// (engine account handle, settlement address).
     accounts: Vec<(u32, Address)>,
-    /// (engine asset id, token address).
-    assets: Vec<(u8, Address)>,
-    domain: u32,
+    /// (engine asset id, token address, bridge domain), in the verifier's domain order.
+    assets: Vec<(u8, Address, u32)>,
     tree: ff_settle::exit_tree::ExitTree,
     /// handle → per-asset leaf index in `tree`.
     index: BTreeMap<u32, Vec<usize>>,
 }
 
 impl ExitTreeTracker {
-    pub fn new(accounts: Vec<(u32, Address)>, assets: Vec<(u8, Address)>, domain: u32) -> Self {
+    pub fn new(accounts: Vec<(u32, Address)>, assets: Vec<(u8, Address, u32)>) -> Self {
         Self {
             accounts,
             assets,
-            domain,
             tree: ff_settle::exit_tree::ExitTree::build(Vec::new()),
             index: BTreeMap::new(),
         }
@@ -317,7 +316,11 @@ impl ExitTreeTracker {
         let bridge = engine.bridge();
         SettlementView {
             exit_root: self.tree.root(),
-            domain_totals: self.assets.iter().map(|&(a, _)| engine.total(a)).collect(),
+            domain_totals: self
+                .assets
+                .iter()
+                .map(|&(a, _, _)| engine.total(a))
+                .collect(),
             deposit_chain_head: bridge.deposit_head,
             withdrawal_chain_head: bridge.withdrawal_head,
         }
@@ -327,7 +330,7 @@ impl ExitTreeTracker {
         let Some(idx) = self.index.get(&handle) else {
             return;
         };
-        for (&i, &(asset, _)) in idx.iter().zip(&self.assets) {
+        for (&i, &(asset, _, _)) in idx.iter().zip(&self.assets) {
             let (avail, locked) = engine.balance(handle, asset);
             out.push((i, avail as u128, locked as u128));
         }
@@ -339,12 +342,12 @@ impl SettlementTracker for ExitTreeTracker {
         use ff_settle::exit_tree::{ExitEntry, ExitTree};
         let mut entries = Vec::with_capacity(self.accounts.len() * self.assets.len());
         for &(h, account) in &self.accounts {
-            for &(asset, token) in &self.assets {
+            for &(asset, token, domain) in &self.assets {
                 let (avail, locked) = engine.balance(h, asset);
                 entries.push(ExitEntry {
                     account,
                     token,
-                    domain: self.domain,
+                    domain,
                     available: avail as u128,
                     locked: locked as u128,
                 });
@@ -358,8 +361,8 @@ impl SettlementTracker for ExitTreeTracker {
                 let idx = self
                     .assets
                     .iter()
-                    .map(|(_, token)| {
-                        let key = (account, *token, self.domain);
+                    .map(|&(_, token, domain)| {
+                        let key = (account, token, domain);
                         self.tree
                             .entries
                             .binary_search_by(|e| (e.account, e.token, e.domain).cmp(&key))

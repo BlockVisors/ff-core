@@ -454,7 +454,7 @@ async fn exit_path_from_latest_accepted_window() {
 
     let account = ff_settle::eth::hex(&ff_soak::Soak::account(3));
     let token = ff_settle::eth::hex(&ff_soak::Soak::token(1));
-    let uri = format!("/api/v1/exit/path?account={account}&token={token}&domain=1");
+    let uri = format!("/api/v1/exit/path?account={account}&token={token}&domain=2");
     // H-2: no path without the account owner's session.
     let (st, _) = call(&s, "GET", &uri, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -475,7 +475,7 @@ async fn exit_path_from_latest_accepted_window() {
         &s,
         Some(&t3),
         "GET",
-        &format!("/api/v1/exit/path?account={account4}&token={token}&domain=1"),
+        &format!("/api/v1/exit/path?account={account4}&token={token}&domain=2"),
         None,
     )
     .await;

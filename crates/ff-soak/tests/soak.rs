@@ -39,8 +39,10 @@ fn short_soak_holds_every_invariant() {
     assert!(b.paid_out.iter().sum::<u128>() > 0, "{b:?}");
     // Forced inclusion: every queued entry is covered by the end of the drain, with both
     // verdicts, including entries whose signed request never reached the replicas.
+    // Each forced-only account waits for L1 acceptance of its entry before queueing another
+    // (the verifier caps pending entries per sender), so a short run queues about a dozen.
     let f = &b.forced;
-    assert!(f.queued > 20, "{f:?}");
+    assert!(f.queued > 5, "{f:?}");
     assert_eq!(f.processed, f.queued, "{f:?}");
     assert!(f.applied > 0 && f.invalid > 0, "{f:?}");
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
@@ -151,4 +153,42 @@ fn shared_verification_changes_nothing_but_speed() {
     let (off, on) = (run(0), run(4));
     assert_eq!(off, on);
     assert_eq!(on["violations"]["liveness_stall"], 0);
+}
+
+/// The L1 trace the contract replay (`contracts/test/SoakReplay.test.js`) runs in CI: a short
+/// soak signing for the replay's verifier address. Regenerate with FF_WRITE_GOLDEN=1 when the
+/// soak's behaviour changes on purpose.
+#[test]
+fn l1_trace_golden() {
+    let mut s = Soak::new(SoakConfig {
+        load_ms: 8_000,
+        drain_ms: 3_000,
+        verifier: ff_soak::REPLAY_VERIFIER,
+        trace_l1: true,
+        ..SoakConfig::default()
+    });
+    let r = s.run();
+    assert_eq!(r.violations.total(), 0, "{:?}", r.violations);
+    let t = s.l1_trace();
+    let kinds = |k: &str| {
+        t["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == k)
+            .count()
+    };
+    assert!(kinds("deposit") > 100 && kinds("forced") > 5 && kinds("window") > 3);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/test/golden/soak-l1-trace.json"
+    );
+    let text = serde_json::to_string(&t).unwrap() + "\n";
+    if std::env::var_os("FF_WRITE_GOLDEN").is_some() {
+        std::fs::write(path, &text).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(path).unwrap() == text,
+        "soak L1 trace drifted (rerun with FF_WRITE_GOLDEN=1 if intended)"
+    );
 }

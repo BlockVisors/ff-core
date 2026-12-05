@@ -1,6 +1,9 @@
 //! `ff-soak [load_seconds] [seed]`: run the end-to-end soak and print the JSON report.
 //! `FF_SOAK_VERIFY_THREADS=0` turns off the shared signature memo (same results, slower).
 //! `FF_SOAK_FORCED_EVERY_MS=0` turns off forced-inclusion traffic (or sets its interval).
+//! `FF_SOAK_TRACE=<file>` writes the L1 trace for a contract replay
+//! (`contracts/test/SoakReplay.test.js`); `FF_SOAK_VERIFIER=0x…` sets the verifier address the
+//! replicas sign for (the replay's deployment address).
 //! Exits non-zero if any invariant counter is non-zero or the mempool did not drain.
 
 use ff_soak::{Soak, SoakConfig};
@@ -31,6 +34,11 @@ fn main() {
     {
         cfg.bridge.forced_every_ms = ms;
     }
+    let trace_path = std::env::var("FF_SOAK_TRACE").ok();
+    cfg.trace_l1 = trace_path.is_some();
+    if let Ok(v) = std::env::var("FF_SOAK_VERIFIER") {
+        cfg.verifier = ff_soak::parse_address(&v).expect("FF_SOAK_VERIFIER: 0x + 40 hex digits");
+    }
     let mut s = Soak::new(cfg);
     let mut next = 10_000;
     while !s.done() {
@@ -48,6 +56,10 @@ fn main() {
         }
     }
     let r = s.run();
+    if let Some(p) = trace_path {
+        let t = serde_json::to_string(&s.l1_trace()).expect("serializable");
+        std::fs::write(&p, t + "\n").expect("write trace");
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&r).expect("serializable")

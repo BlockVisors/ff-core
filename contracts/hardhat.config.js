@@ -22,6 +22,7 @@ module.exports = {
   networks: {
     // Chain clock starts one hour after the golden payload's submission_time, so the golden
     // credential's expiry window check holds no matter when CI runs.
-    hardhat: { initialDate: "2026-11-02T10:14:03Z" },
+    // Blocks may share a timestamp: the soak replay puts many L1 actions in one second.
+    hardhat: { initialDate: "2026-11-02T10:14:03Z", allowBlocksWithSameTimestamp: true },
   },
 };

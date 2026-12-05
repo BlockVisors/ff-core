@@ -337,6 +337,12 @@ impl Engine {
         self.l1_assets.get(asset as usize).copied().flatten()
     }
 
+    /// Sets the bridge registers at genesis (not journaled): a book whose genesis balances came
+    /// from L1 deposits records them as consumed.
+    pub fn config_bridge(&mut self, b: BridgeState) {
+        self.bridge = b;
+    }
+
     /// Deposit credited from a finalized L1 event (via a sequenced record in production).
     pub fn config_credit(&mut self, a: u32, asset: u8, amount: u64) {
         let b = &mut self.accounts[a as usize].bal[asset as usize];

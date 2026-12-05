@@ -624,8 +624,7 @@ fn attestor(i: u8, keep: usize) -> Attestor {
         VERIFIER,
         Box::new(ExitTreeTracker::new(
             (1..=16).map(|a| (a, account(a))).collect(),
-            (0..2u8).map(|a| (a, token(a))).collect(),
-            1,
+            (0..2u8).map(|a| (a, token(a), 1)).collect(),
         )),
         keep,
     )

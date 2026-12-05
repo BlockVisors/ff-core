@@ -35,7 +35,9 @@ use ff_replica::receipt::{Finality, FinalityReceipt, Global};
 use ff_replica::replica::Config;
 use ff_replica::sim::Sim;
 use ff_replica::Replica;
-use ff_settle::chains::{forced_next, withdrawal_next, Withdrawal, FORCED_APPLIED, FORCED_INVALID};
+use ff_settle::chains::{
+    deposit_next, forced_next, withdrawal_next, Deposit, Withdrawal, FORCED_APPLIED, FORCED_INVALID,
+};
 use ff_settle::eth::{address_of, hex, keccak, Address};
 use ff_settle::exit_archive::{ExitArchive, ExitPath, PathError};
 use ff_settle::exit_tree::{self, leaf, ExitEntry, ExitTree};
@@ -93,6 +95,14 @@ pub struct SoakConfig {
     pub breaker_for_ms: u64,
     /// Modeled delay between a window certificate and L1 acceptance.
     pub l1_delay_ms: u64,
+    /// Address of the proof-window verifier the replicas sign for (bound into every window's
+    /// public-input hash). A contract replay sets it to the address its deployment will have.
+    #[serde(skip)]
+    pub verifier: Address,
+    /// Record every L1 action (deposits, forced entries, accepted window submissions) for a
+    /// replay against the contracts; see [`Soak::l1_trace`].
+    #[serde(skip)]
+    pub trace_l1: bool,
     /// Batches each replica keeps behind its stable checkpoint. A replica that falls further
     /// behind catches up by checkpoint transfer.
     pub retain_batches: u64,
@@ -110,6 +120,8 @@ pub struct SoakConfig {
 /// Bridge flows over the run, per asset where a list.
 #[derive(Clone, Debug, Serialize)]
 pub struct BridgeReport {
+    /// L1 deposits the genesis balances came from (consumed at genesis; not counted below).
+    pub genesis_deposits: u64,
     pub deposits_on_l1: u64,
     pub deposits_consumed: u64,
     pub credited: Vec<u128>,
@@ -151,6 +163,11 @@ pub struct BridgeCfg {
 }
 
 impl BridgeCfg {
+    /// Whether the run models the bridge at all (then genesis balances come from L1 deposits).
+    pub fn is_on(&self) -> bool {
+        self.deposit_every_ms > 0 || self.withdraw_per_mille > 0 || self.forced_every_ms > 0
+    }
+
     pub const OFF: Self = Self {
         deposit_every_ms: 0,
         confirm_ms: 0,
@@ -183,6 +200,8 @@ impl Default for SoakConfig {
             breaker_every_ms: 9_000,
             breaker_for_ms: 1_000,
             l1_delay_ms: 2_000,
+            verifier: VERIFIER,
+            trace_l1: false,
             retain_batches: RETAIN_BATCHES,
             verify_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             bridge: BridgeCfg::default(),
@@ -210,7 +229,30 @@ impl Lcg {
 }
 
 pub fn genesis_engine() -> Engine {
-    genesis_engine_with(0)
+    genesis_engine_with(0, false)
+}
+
+/// Genesis balance of every account, per asset in `ASSETS` order.
+const GENESIS_BALANCE: [u64; 2] = [10_000_000, 10_000_000_000];
+
+/// The L1 deposits the genesis balances came from, when the run models the bridge: one per
+/// account and asset, ids from 1, in account then asset order. The genesis book records them as
+/// consumed, and the modeled L1 (and a contract replay) starts with them, so the bridge's
+/// reserves back the genesis totals exactly.
+pub fn genesis_deposits(extra: u32) -> Vec<Deposit> {
+    let mut out = Vec::new();
+    for a in 1..=TRADERS + extra {
+        for (i, &asset) in ASSETS.iter().enumerate() {
+            out.push(Deposit {
+                id: out.len() as u64 + 1,
+                account: account_address(a),
+                token: token_address(asset),
+                domain: domain_of(asset),
+                amount: u128::from(GENESIS_BALANCE[i]),
+            });
+        }
+    }
+    out
 }
 
 /// Accounts that only queue forced-inclusion entries (handles after the traders). Present in
@@ -220,8 +262,9 @@ pub const FORCED_ACCOUNTS: u32 = 4;
 /// would block the window. Dev value, well above the replicas' forced deadline.
 const T_INC_NS: u64 = 10_000_000_000;
 
-/// The genesis book with `extra` forced-only accounts after the traders.
-pub fn genesis_engine_with(extra: u32) -> Engine {
+/// The genesis book with `extra` forced-only accounts after the traders. `seeded`: its balances
+/// came from [`genesis_deposits`], which its bridge registers record as consumed.
+pub fn genesis_engine_with(extra: u32, seeded: bool) -> Engine {
     // Journal ring sized for one speculative batch plus margin (64 requests x a few deltas). The
     // replica tests use 1 << 18; checkpoints clone the whole engine, ring included (see the
     // Phase 5 report), so the soak keeps it small.
@@ -245,12 +288,21 @@ pub fn genesis_engine_with(extra: u32) -> Engine {
                 max_open_orders: 400,
             },
         );
-        e.config_credit(a, 0, 10_000_000);
-        e.config_credit(a, 1, 10_000_000_000);
+        for (i, &asset) in ASSETS.iter().enumerate() {
+            e.config_credit(a, asset, GENESIS_BALANCE[i]);
+        }
         e.config_settlement_address(a, account_address(a));
     }
     for &asset in &ASSETS {
-        e.config_bridged_asset(asset, token_address(asset), BRIDGE_DOMAIN);
+        e.config_bridged_asset(asset, token_address(asset), domain_of(asset));
+    }
+    if seeded {
+        let seed = genesis_deposits(extra);
+        e.config_bridge(ff_book::BridgeState {
+            deposits_consumed: seed.len() as u64,
+            deposit_head: seed.iter().fold([0; 32], |h, d| deposit_next(&h, d)),
+            ..Default::default()
+        });
     }
     e
 }
@@ -277,19 +329,77 @@ fn withdrawal_of(req: &Request) -> (usize, Withdrawal) {
     let w = Withdrawal {
         account: account_address(req.trader_handle),
         token: token_address(ASSETS[i]),
-        domain: BRIDGE_DOMAIN,
+        domain: domain_of(ASSETS[i]),
         amount: u128::from(req.qty),
     };
     (i, w)
 }
 
-/// Bridge domain of every soak asset.
-const BRIDGE_DOMAIN: u32 = 1;
+/// Bridge domain of a soak asset. `Bridge.sol` holds one token per domain, so each asset has its
+/// own: asset 0 in domain 1, asset 1 in domain 2. Domain totals follow `ASSETS` order.
+pub fn domain_of(asset: u8) -> u32 {
+    1 + u32::from(asset)
+}
+
+/// One accepted window as `SettlementVerifier.submitProof` takes it, for the L1 trace.
+fn trace_window_event(
+    now: u64,
+    pi: &PublicInputs,
+    sigs: &[[u8; 65]],
+    paid: &[Withdrawal],
+    verdicts: &[u8],
+    expect: Value,
+) -> Value {
+    json!({
+        "kind": "window", "t_ns": now,
+        "window_id": pi.window_id, "first_batch_seq": pi.first_batch_seq,
+        "last_batch_seq": pi.last_batch_seq, "sigma_prev": hex(&pi.sigma_prev),
+        "sigma_next": hex(&pi.sigma_next), "batch_chain_commitment": hex(&pi.batch_chain_commitment),
+        "deposit_chain_head": hex(&pi.deposit_chain_head),
+        "withdrawal_chain_head": hex(&pi.withdrawal_chain_head), "exit_root": hex(&pi.exit_root),
+        "domain_totals": pi.domain_totals.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        "forced_covered": hex(&pi.forced_covered), "forced_processed": pi.forced_processed,
+        "forced_verdicts": hex(verdicts), "pi_hash": hex(&pi.hash()),
+        "sigs": sigs.iter().map(|s| hex(s)).collect::<Vec<_>>(),
+        "withdrawals": paid.iter().map(|w| json!({
+            "account": hex(&w.account), "asset": hex(&w.token), "domain": w.domain,
+            "amount": w.amount.to_string(),
+        })).collect::<Vec<_>>(),
+        "expect": expect,
+    })
+}
+
+/// Parses `0x` + 40 hex digits.
+pub fn parse_address(s: &str) -> Option<Address> {
+    let h = s.strip_prefix("0x")?;
+    if h.len() != 40 {
+        return None;
+    }
+    let mut a = [0u8; 20];
+    for (i, b) in a.iter_mut().enumerate() {
+        *b = u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(a)
+}
+
+/// Bridge domain of a soak token, if it is one.
+pub fn domain_of_token(token: &Address) -> Option<u32> {
+    ASSETS
+        .iter()
+        .find(|&&a| token_address(a) == *token)
+        .map(|&a| domain_of(a))
+}
 /// A settlement address no account is bound to: deposits from it stay unclaimed (synthetic).
 const UNBOUND_ADDRESS: Address = [0xee; 20];
 
 /// Proof-window verifier address on the local chain (synthetic).
 const VERIFIER: Address = [0x5e; 20];
+/// The verifier address in the contract replay (`contracts/test/SoakReplay.test.js`): the first
+/// deployment of its synthetic local-chain deployer. A traced run for the replay signs for it.
+pub const REPLAY_VERIFIER: Address = [
+    0x87, 0xc4, 0x41, 0x72, 0x80, 0xa3, 0x65, 0x0d, 0x81, 0x05, 0xbd, 0x7b, 0x5f, 0xe9, 0x48, 0x63,
+    0x03, 0xaf, 0x5c, 0x70,
+];
 /// Committed batches whose settlement state each replica keeps on record for window checks:
 /// a window spans about 1,000 batches under the default load, plus the lag of a partitioned
 /// replica.
@@ -305,7 +415,7 @@ fn exit_entries(engine: &Engine, accounts: &[Address]) -> Vec<ExitEntry> {
             entries.push(ExitEntry {
                 account: *acct,
                 token: token_address(asset),
-                domain: 1,
+                domain: domain_of(asset),
                 available: avail as u128,
                 locked: locked as u128,
             });
@@ -577,8 +687,9 @@ pub struct Soak {
     window_withdrawal_head: [u8; 32],
     /// Per closed window waiting for L1: (post-window totals, payouts) per asset.
     window_payouts: std::collections::BTreeMap<u64, (Vec<u128>, Vec<u128>)>,
-    /// Forced-only accounts: the queue index each one is waiting on (one at a time, so its
-    /// next nonce is the book's).
+    /// Forced-only accounts: the queue index each one is waiting on, until an accepted window
+    /// covers it (one at a time: its next nonce is the book's, and the verifier caps pending
+    /// entries per sender).
     forced_pending: Vec<Option<u64>>,
     /// Queue index → the verdict the harness expects, from how it built the entry.
     forced_expect: std::collections::BTreeMap<u64, u8>,
@@ -590,6 +701,14 @@ pub struct Soak {
     /// Per closed window waiting for L1: forced entries it covers.
     window_forced: std::collections::BTreeMap<u64, u64>,
     forced: ForcedReport,
+    genesis_deposit_count: u64,
+    genesis_exit_root: [u8; 32],
+    /// L1 actions in order, when `trace_l1` (see [`Soak::l1_trace`]).
+    trace: Vec<Value>,
+    /// Per closed window, when tracing: its withdrawals and forced verdicts, then its
+    /// certificate once collected.
+    trace_window: std::collections::BTreeMap<u64, (Vec<Withdrawal>, Vec<u8>, u64)>,
+    trace_cert: std::collections::BTreeMap<u64, (PublicInputs, Vec<[u8; 65]>)>,
     /// Forced traffic draws from its own stream, so turning it on leaves every other random
     /// choice of the run (faults, clients, deposits) as it was.
     forced_rng: Lcg,
@@ -626,7 +745,7 @@ impl Soak {
                     },
                     keys[i].clone(),
                     peers.clone(),
-                    genesis_engine_with(forced_extra),
+                    genesis_engine_with(forced_extra, cfg.bridge.is_on()),
                 );
                 r.check_reverts = true;
                 r
@@ -639,26 +758,38 @@ impl Soak {
                 (1..=TRADERS + forced_extra)
                     .zip(accounts.iter().copied())
                     .collect(),
-                ASSETS.iter().map(|&a| (a, token_address(a))).collect(),
-                1,
+                ASSETS
+                    .iter()
+                    .map(|&a| (a, token_address(a), domain_of(a)))
+                    .collect(),
             );
             r.set_attestor(Attestor::new(
                 settle_key(i as u8),
                 CHAIN_ID,
-                VERIFIER,
+                cfg.verifier,
                 Box::new(tracker),
                 ATTEST_RECORDS,
             ));
         }
         let l1 = std::sync::Arc::new(l1::L1Bridge::new(cfg.bridge.confirm_ms * MS));
+        let genesis_deposit_count = if cfg.bridge.is_on() {
+            let seed = genesis_deposits(forced_extra);
+            for d in &seed {
+                l1.deposit(0, d.account, d.token, d.domain, d.amount);
+            }
+            seed.len() as u64
+        } else {
+            0
+        };
         for r in reps.iter_mut() {
             r.set_l1_view(l1.clone());
         }
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
         let memo = (cfg.verify_threads > 0).then(|| sim.share_verification());
-        let follower = genesis_engine_with(forced_extra);
+        let follower = genesis_engine_with(forced_extra, cfg.bridge.is_on());
         let genesis_root = follower.state_root();
+        let genesis_exit_root = ExitTree::build(exit_entries(&follower, &accounts)).root();
         let genesis_totals: Vec<u128> = ASSETS.iter().map(|&a| follower.total(a)).collect();
         // The bridge holds exactly what the genesis book holds.
         let genesis_reserves = genesis_totals.clone();
@@ -712,7 +843,7 @@ impl Soak {
             open_transitions: 0,
             open_since: None,
             settle_members,
-            verifier: VERIFIER,
+            verifier: cfg.verifier,
             accounts,
             awaiting_cert: VecDeque::new(),
             l1,
@@ -732,6 +863,11 @@ impl Soak {
             forced_front: 0,
             window_forced: Default::default(),
             forced: ForcedReport::default(),
+            genesis_deposit_count,
+            genesis_exit_root,
+            trace: Vec::new(),
+            trace_window: Default::default(),
+            trace_cert: Default::default(),
             forced_rng: Lcg(cfg.seed ^ 0xf02c_ed00),
             attest_abstained: 0,
             violations: Violations::default(),
@@ -1046,7 +1182,8 @@ impl Soak {
             // The harness's own bookkeeping of the bridge, independent of the engine's mapping.
             for d in &body.deposits {
                 let asset = ASSETS.iter().position(|&a| token_address(a) == d.token);
-                let bound = self.accounts.contains(&d.account) && d.domain == BRIDGE_DOMAIN;
+                let bound = self.accounts.contains(&d.account)
+                    && asset.is_some_and(|i| d.domain == domain_of(ASSETS[i]));
                 match asset {
                     Some(i) if bound => self.credited[i] += d.amount,
                     Some(i) => self.unclaimed[i] += d.amount,
@@ -1066,13 +1203,6 @@ impl Soak {
                 let expect = self.forced_expect.remove(&f.entry.index);
                 if v != f.verdict || expect.is_some_and(|x| x != f.verdict) {
                     self.violations.forced_verdict_mismatch += 1;
-                }
-                if let Some(p) = self
-                    .forced_pending
-                    .iter_mut()
-                    .find(|p| **p == Some(f.entry.index))
-                {
-                    *p = None;
                 }
                 self.forced.processed += 1;
                 let wait_ms = h.batch_time_ns.saturating_sub(f.entry.queued_at_ns) / MS;
@@ -1183,7 +1313,7 @@ impl Soak {
         let tree = ExitTree::build(entries.clone());
         let sample = (c.window_id % TRADERS as u64) as u32 + 1;
         let idx = tree
-            .find(&account_address(sample), &token_address(1), 1)
+            .find(&account_address(sample), &token_address(1), domain_of(1))
             .expect("sampled account present");
         let e = entries
             .iter()
@@ -1199,6 +1329,7 @@ impl Soak {
             self.violations.deposit_chain_mismatch += 1;
         }
         let mut payouts = vec![0u128; ASSETS.len()];
+        let mut paid_list = Vec::new();
         let mut wh = self.window_withdrawal_head;
         while self
             .open_withdrawals
@@ -1208,6 +1339,9 @@ impl Soak {
             let (_, i, w) = self.open_withdrawals.pop_front().expect("front");
             payouts[i] += w.amount;
             wh = withdrawal_next(&wh, &w);
+            if self.cfg.trace_l1 {
+                paid_list.push(w);
+            }
         }
         if wh != bridge.withdrawal_head {
             self.violations.withdrawal_chain_mismatch += 1;
@@ -1217,6 +1351,7 @@ impl Soak {
         // ones in its queue, in order; the hash folds each digest with its verdict from zero.
         let mut forced_covered = [0u8; 32];
         let mut forced_processed = 0u64;
+        let mut verdict_list = Vec::new();
         while self
             .open_forced
             .front()
@@ -1232,11 +1367,18 @@ impl Soak {
             self.forced_closed_front = f.entry.index;
             forced_covered = forced_next(&forced_covered, &f.entry.digest, f.verdict);
             forced_processed += 1;
+            verdict_list.push(f.verdict);
         }
         if self.forced_closed_front != bridge.forced_processed {
             self.violations.forced_chain_mismatch += 1;
         }
         self.window_forced.insert(c.window_id, forced_processed);
+        if self.cfg.trace_l1 {
+            self.trace_window.insert(
+                c.window_id,
+                (paid_list, verdict_list, bridge.deposits_consumed),
+            );
+        }
         let pi = PublicInputs {
             chain_id: CHAIN_ID,
             verifier: self.verifier,
@@ -1347,6 +1489,10 @@ impl Soak {
             {
                 row.cert_signers = signers;
             }
+            if signers > 0 && self.cfg.trace_l1 {
+                self.trace_cert
+                    .insert(w.pi.window_id, (w.pi.clone(), w.sigs.clone()));
+            }
             if signers > 0 {
                 self.pending_accept
                     .push_back((now + self.cfg.l1_delay_ms * MS, w.pi.window_id));
@@ -1374,9 +1520,34 @@ impl Soak {
             // the window covered, and nothing left behind may be older than T_inc.
             self.forced_front += self.window_forced.remove(&id).unwrap_or(0);
             self.forced.covered_on_l1 = self.forced_front;
+            // The verifier counts an entry against its sender's cap until a window covers it.
+            let front = self.forced_front;
+            for p in self.forced_pending.iter_mut() {
+                if p.is_some_and(|i| i <= front) {
+                    *p = None;
+                }
+            }
             if let Some(e) = self.l1.forced_entry(self.forced_front + 1) {
                 if e.queued_at_ns + T_INC_NS < now {
                     self.violations.forced_stale += 1;
+                }
+            }
+            if self.cfg.trace_l1 {
+                let (paid, verdicts, consumed) = self.trace_window.remove(&id).unwrap_or_default();
+                if let Some((pi, sigs)) = self.trace_cert.remove(&id) {
+                    let ev = trace_window_event(
+                        now,
+                        &pi,
+                        &sigs,
+                        &paid,
+                        &verdicts,
+                        json!({
+                            "forced_front": self.forced_front,
+                            "reserves": self.reserves.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+                            "deposits_consumed": consumed,
+                        }),
+                    );
+                    self.trace.push(ev);
                 }
             }
             let tx = keccak(&[b"ff-local-l1-tx", &w.window_id.to_be_bytes()]);
@@ -1536,6 +1707,32 @@ impl Soak {
         self.elapsed_ms += 1;
     }
 
+    /// Everything a replay against the contracts needs, when the run was made with `trace_l1`:
+    /// the deployment (chain, verifier address, replica keys' addresses, genesis Σ and exit root,
+    /// T_inc, domains and tokens, the genesis deposits) and every L1 action in order, each
+    /// window with the state the soak's own model of the verifier reached after accepting it.
+    pub fn l1_trace(&self) -> Value {
+        json!({
+            "format": "ff-soak-l1-trace/v1",
+            "seed": self.cfg.seed, "load_ms": self.cfg.load_ms,
+            "chain_id": CHAIN_ID, "verifier": hex(&self.verifier),
+            "replicas": self.settle_members.iter().map(|a| hex(a)).collect::<Vec<_>>(),
+            "sigma0": hex(&self.genesis_root), "exit_root0": hex(&self.genesis_exit_root),
+            "t_inc_s": T_INC_NS / 1_000_000_000,
+            "domains": ASSETS.iter().map(|&a| json!({
+                "domain": domain_of(a), "token": hex(&token_address(a)),
+            })).collect::<Vec<_>>(),
+            "genesis_deposits": genesis_deposits(self.forced_pending.len() as u32)
+                .iter()
+                .take(self.genesis_deposit_count as usize)
+                .map(|d| json!({
+                    "account": hex(&d.account), "domain": d.domain, "amount": d.amount.to_string(),
+                }))
+                .collect::<Vec<_>>(),
+            "events": self.trace,
+        })
+    }
+
     pub fn done(&self) -> bool {
         self.elapsed_ms >= self.cfg.load_ms + self.cfg.drain_ms
     }
@@ -1560,8 +1757,19 @@ impl Soak {
         } else {
             self.accounts[t as usize - 1]
         };
-        self.l1
-            .deposit(now, from, token_address(ASSETS[i]), BRIDGE_DOMAIN, amount);
+        let d = self.l1.deposit(
+            now,
+            from,
+            token_address(ASSETS[i]),
+            domain_of(ASSETS[i]),
+            amount,
+        );
+        if self.cfg.trace_l1 {
+            self.trace.push(json!({
+                "kind": "deposit", "t_ns": now, "id": d.id, "account": hex(&d.account),
+                "domain": d.domain, "amount": d.amount.to_string(),
+            }));
+        }
         self.reserves[i] += amount;
     }
 
@@ -1615,6 +1823,12 @@ impl Soak {
             _ => (FORCED_KIND_WITHDRAW, false, FORCED_INVALID),
         };
         let e = self.l1.enqueue_forced(now, signed.req.digest(), l1_kind);
+        if self.cfg.trace_l1 {
+            self.trace.push(json!({
+                "kind": "forced", "t_ns": now, "index": e.index,
+                "from": hex(&account_address(handle)), "digest": hex(&e.digest), "l1_kind": e.kind,
+            }));
+        }
         if publish {
             for r in self.sim.replicas.iter_mut() {
                 r.offer_forced(signed);
@@ -1712,8 +1926,10 @@ impl Soak {
                 .collect(),
             window_attest_abstained: self.attest_abstained,
             bridge: BridgeReport {
-                deposits_on_l1: self.l1.count(),
-                deposits_consumed: self.follower.bridge().deposits_consumed,
+                genesis_deposits: self.genesis_deposit_count,
+                deposits_on_l1: self.l1.count() - self.genesis_deposit_count,
+                deposits_consumed: self.follower.bridge().deposits_consumed
+                    - self.genesis_deposit_count,
                 credited: self.credited.clone(),
                 unclaimed: self.unclaimed.clone(),
                 withdrawals: self.withdrawals,
