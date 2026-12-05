@@ -66,12 +66,13 @@ describe("Soak replay on the local chain", function () {
     await bridge.setVerifier(REPLAY_VERIFIER);
 
     // ---- clock: every block at the soak's virtual time ----
-    const t0 = (await ethers.provider.getBlock("latest")).timestamp + 10;
-    let last = 0;
+    let t0 = 0; // set once every actor is funded
+    // Call right before the action's own transaction: setup transactions (funding, approvals)
+    // mine on the wall clock and may have moved the chain ahead, so never go below the latest.
     async function at(tNs) {
-      const ts = Math.max(t0 + Math.floor(Number(BigInt(tNs) / 1_000_000_000n)), last);
+      const latest = (await ethers.provider.getBlock("latest")).timestamp;
+      const ts = Math.max(t0 + Math.floor(Number(BigInt(tNs) / 1_000_000_000n)), latest);
       await send("evm_setNextBlockTimestamp", [ts]);
-      last = ts;
     }
 
     // ---- actors: impersonated soak addresses, funded and approved once ----
@@ -91,10 +92,18 @@ describe("Soak replay on the local chain", function () {
       return actors.get(k);
     }
 
+    // Fund every actor before the replay starts, so only replayed actions mine from here on.
+    const addrs = [...T.genesis_deposits.map((d) => d.account),
+      ...T.events.filter((e) => e.kind === "deposit").map((e) => e.account),
+      ...T.events.filter((e) => e.kind === "forced").map((e) => e.from)];
+    for (const a of new Set(addrs.map((x) => x.toLowerCase()))) await actor(a);
+    t0 = (await ethers.provider.getBlock("latest")).timestamp + 10;
+
     // ---- genesis: the deposits the soak's genesis balances came from ----
     for (const d of T.genesis_deposits) {
+      const who = await actor(d.account);
       await at(0);
-      await bridge.connect(await actor(d.account)).deposit(d.domain, BigInt(d.amount));
+      await bridge.connect(who).deposit(d.domain, BigInt(d.amount));
     }
     expect(await bridge.depositCount()).to.equal(BigInt(T.genesis_deposits.length));
 
@@ -104,13 +113,15 @@ describe("Soak replay on the local chain", function () {
     const domainIndex = T.domains.map((d) => d.domain);
     for (const e of T.events) {
       if (e.kind === "deposit") {
+        const who = await actor(e.account);
         await at(e.t_ns);
-        await bridge.connect(await actor(e.account)).deposit(e.domain, BigInt(e.amount));
+        await bridge.connect(who).deposit(e.domain, BigInt(e.amount));
         expect(await bridge.depositCount()).to.equal(BigInt(e.id));
         counts.deposit++;
       } else if (e.kind === "forced") {
+        const who = await actor(e.from);
         await at(e.t_ns);
-        await v.connect(await actor(e.from)).enqueueForced(e.digest, e.l1_kind, { value: BOND });
+        await v.connect(who).enqueueForced(e.digest, e.l1_kind, { value: BOND });
         expect(await v.forcedLength()).to.equal(BigInt(e.index));
         counts.forced++;
       } else if (e.kind === "window") {
