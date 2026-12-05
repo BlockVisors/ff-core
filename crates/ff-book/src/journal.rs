@@ -22,6 +22,9 @@ pub mod kind {
     pub const B_MARKET: u8 = 22;
     /// Before-image of four 64-bit words of the bridge state; `target_slot` is the chunk.
     pub const B_BRIDGE: u8 = 23;
+    /// Before-image of an unclaimed-deposit entry; `target_slot` is its index. `fill_price` 0
+    /// means the entry did not exist (revert removes it).
+    pub const B_UNCLAIMED: u8 = 24;
     pub fn is_result(k: u8) -> bool {
         k <= WITHDRAW
     }

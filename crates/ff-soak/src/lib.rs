@@ -419,22 +419,30 @@ fn exit_accounts(extra: u32) -> Vec<(u32, Address)> {
         .collect()
 }
 
-/// Exit-tree entries for every account in `accounts` and every asset, from an engine's balances.
+/// Exit-tree entries for every account in `accounts` and every asset, from an engine's balances,
+/// plus a leaf for every deposit held unclaimed at an address with no account here (added to the
+/// account's leaf when the address has one). Every unit of the totals is then in some leaf.
 fn exit_entries(engine: &Engine, accounts: &[(u32, Address)]) -> Vec<ExitEntry> {
-    let mut entries = Vec::with_capacity(accounts.len() * ASSETS.len());
+    let mut leaves: std::collections::BTreeMap<(Address, u8), (u128, u128)> = Default::default();
     for &(h, acct) in accounts {
         for &asset in &ASSETS {
             let (avail, locked) = engine.balance(h, asset);
-            entries.push(ExitEntry {
-                account: acct,
-                token: token_address(asset),
-                domain: domain_of(asset),
-                available: avail as u128,
-                locked: locked as u128,
-            });
+            leaves.insert((acct, asset), (avail as u128, locked as u128));
         }
     }
-    entries
+    for &(addr, asset, amount) in engine.unclaimed() {
+        leaves.entry((addr, asset)).or_insert((0, 0)).0 += amount;
+    }
+    leaves
+        .into_iter()
+        .map(|((account, asset), (available, locked))| ExitEntry {
+            account,
+            token: token_address(asset),
+            domain: domain_of(asset),
+            available,
+            locked,
+        })
+        .collect()
 }
 
 /// A closed window waiting for 2f+1 replica signatures.
@@ -1283,7 +1291,9 @@ impl Soak {
             let (seq, count, bt) = (h.batch_seq, h.request_count as u64, h.batch_time_ns);
             self.followed = seq;
             for (i, &a) in ASSETS.iter().enumerate() {
-                let expected = self.genesis_totals[i] + self.credited[i] - self.withdrawn[i];
+                // The book's total includes deposits it holds unclaimed.
+                let expected = self.genesis_totals[i] + self.credited[i] + self.unclaimed[i]
+                    - self.withdrawn[i];
                 if self.follower.total(a) != expected {
                     self.violations.conservation += 1;
                 }
@@ -1867,8 +1877,8 @@ impl Soak {
         self.forced_expect.insert(e.index, expect);
     }
 
-    /// End of run: what the bridge holds equals what the book holds, plus deposits nobody could
-    /// claim, plus withdrawals debited but not yet paid out (their windows not yet accepted).
+    /// End of run: what the bridge holds equals what the book holds (balances and deposits held
+    /// unclaimed), plus withdrawals debited but not yet paid out (their windows not yet accepted).
     /// Deposits still waiting for confirmations count as not yet consumed.
     fn check_bridge_accounting(&mut self) {
         let consumed = self.follower.bridge().deposits_consumed;
@@ -1882,7 +1892,7 @@ impl Soak {
         }
         for (i, &a) in ASSETS.iter().enumerate() {
             let unpaid = self.withdrawn[i] - self.paid[i];
-            let expect = self.follower.total(a) + self.unclaimed[i] + unpaid + waiting[i];
+            let expect = self.follower.total(a) + unpaid + waiting[i];
             if self.reserves[i] != expect {
                 self.violations.bridge_accounting += 1;
             }

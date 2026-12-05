@@ -264,6 +264,11 @@ async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
   }
 
   // Unconsumed deposits go back to their depositors; consumed ones never do.
+  // Depositors with no account: they deposited during the run but have no genesis balance.
+  const known = new Set(T.genesis_deposits.map((g) => g.account.toLowerCase()));
+  const strangers = new Set(T.events.filter((e) => e.kind === "deposit" && !known.has(e.account.toLowerCase()))
+    .map((e) => e.account.toLowerCase()));
+  const unclaimedLeaves = X.entries.filter((e) => strangers.has(e.account.toLowerCase())).length;
   const all = [...T.genesis_deposits, ...T.events.filter((e) => e.kind === "deposit")];
   const tokenOf = Object.fromEntries(T.domains.map((d) => [d.domain, d.token]));
   const consumed = Number(await v.depositsConsumed());
@@ -300,17 +305,18 @@ async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
   }
   expect(await ethers.provider.getBalance(await v.getAddress())).to.equal(await v.forfeitedBonds());
 
-  // What is left: only consumed deposits from addresses that hold no exit leaf.
+  // Nothing is left: every consumed deposit is in some leaf (deposits from addresses with no
+  // account are held under the depositing address), every unconsumed one was reclaimed.
   const left = {};
   for (const [i, d] of domains.entries()) {
     const r = await bridge.reservesAt(i);
     expect(reservesBefore[i] - claimed[d] - reclaimed[d]).to.equal(r);
-    expect(r).to.equal(stranded[d], `domain ${d}: reserves left after Exit Mode`);
+    expect(stranded[d]).to.equal(0n, `domain ${d}: consumed deposits outside every leaf`);
+    expect(r).to.equal(0n, `domain ${d}: reserves left after Exit Mode`);
     left[d] = r.toString();
   }
-  console.log(`      Exit Mode at window ${X.window_id}: ${claims} exit claims, ${reclaims} deposits reclaimed, ` +
-    `${refused} forged/replayed/consumed attempts refused; reserves left ${JSON.stringify(left)} ` +
-    `(consumed deposits from addresses with no account)`);
-  return { window_id: X.window_id, claims, reclaims, refused, claimed: Object.fromEntries(Object.entries(claimed).map(([k, x]) => [k, x.toString()])),
+  console.log(`      Exit Mode at window ${X.window_id}: ${claims} exit claims (${unclaimedLeaves} leaves of addresses with no account), ${reclaims} deposits reclaimed, ` +
+    `${refused} forged/replayed/consumed attempts refused; reserves left ${JSON.stringify(left)}`);
+  return { window_id: X.window_id, claims, unclaimed_leaves: unclaimedLeaves, reclaims, refused, claimed: Object.fromEntries(Object.entries(claimed).map(([k, x]) => [k, x.toString()])),
     reclaimed: Object.fromEntries(Object.entries(reclaimed).map(([k, x]) => [k, x.toString()])), reserves_left: left };
 }

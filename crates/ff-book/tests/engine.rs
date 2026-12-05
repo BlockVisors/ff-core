@@ -534,3 +534,35 @@ fn bridge_flows_revert_exactly() {
     e.set_bridge(b2);
     assert_ne!(e.state_root(), before);
 }
+
+#[test]
+fn unclaimed_deposits_count_in_totals_and_revert_exactly() {
+    let mut e = engine(0, 0);
+    e.config_bridged_asset(BASE, [0x70; 20], 1);
+    let root = e.state_root();
+    let total = e.total(BASE);
+    let stranger = [0xee; 20];
+    // An asset with no bridged token cannot be held.
+    assert!(!e.hold_unclaimed(stranger, QUOTE, 5));
+    let mark = e.journal.producer_idx();
+    assert!(e.hold_unclaimed(stranger, BASE, 40));
+    assert!(e.hold_unclaimed(stranger, BASE, 2));
+    assert!(e.hold_unclaimed([0xef; 20], BASE, u128::from(u64::MAX) + 9));
+    assert_eq!(e.unclaimed_of(&stranger, BASE), 42);
+    assert_eq!(e.unclaimed().len(), 2);
+    assert_eq!(e.total(BASE), total + 42 + u128::from(u64::MAX) + 9);
+    // Overflow changes nothing.
+    assert!(!e.hold_unclaimed([0xef; 20], BASE, u128::MAX));
+    let held = e.state_root();
+    assert_ne!(held, root, "unclaimed deposits are part of the state root");
+    e.revert_to(mark);
+    assert!(e.unclaimed().is_empty());
+    assert_eq!(e.unclaimed_of(&stranger, BASE), 0);
+    assert_eq!(e.total(BASE), total);
+    assert_eq!(e.state_root(), root);
+    // Replaying the same holds reaches the same root.
+    assert!(e.hold_unclaimed(stranger, BASE, 40));
+    assert!(e.hold_unclaimed(stranger, BASE, 2));
+    assert!(e.hold_unclaimed([0xef; 20], BASE, u128::from(u64::MAX) + 9));
+    assert_eq!(e.state_root(), held);
+}

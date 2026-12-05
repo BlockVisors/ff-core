@@ -213,6 +213,12 @@ pub struct Engine {
     l1_accounts: std::collections::BTreeMap<[u8; 20], u32>,
     l1_address: std::collections::BTreeMap<u32, [u8; 20]>,
     l1_assets: [Option<([u8; 20], u32)>; ASSETS],
+    /// L1 deposits the book could not credit to an account (no account bound to the depositing
+    /// address, or the amount does not fit a balance): (address, asset, amount), one entry per
+    /// (address, asset), in first-deposit order. They count in the asset's total, and the
+    /// settlement side gives each an exit leaf at the depositing address.
+    unclaimed: Vec<([u8; 20], u8, u128)>,
+    unclaimed_index: std::collections::BTreeMap<([u8; 20], u8), usize>,
 }
 
 type R<T> = Result<T, RejectReason>;
@@ -251,6 +257,8 @@ impl Engine {
             l1_accounts: Default::default(),
             l1_address: Default::default(),
             l1_assets: [None; ASSETS],
+            unclaimed: Vec::new(),
+            unclaimed_index: Default::default(),
         };
         e.accounts[fee_account as usize].exists = true;
         e
@@ -399,11 +407,62 @@ impl Engine {
             mk.levels[side as usize][li].qty,
         ))
     }
+    /// Everything the book owes in `asset`: account balances plus unclaimed deposits.
     pub fn total(&self, asset: u8) -> u128 {
-        self.accounts
+        let accounts: u128 = self
+            .accounts
             .iter()
             .map(|a| a.bal[asset as usize].0 as u128 + a.bal[asset as usize].1 as u128)
-            .sum()
+            .sum();
+        accounts
+            + self
+                .unclaimed
+                .iter()
+                .filter(|u| u.1 == asset)
+                .map(|u| u.2)
+                .sum::<u128>()
+    }
+
+    /// Unclaimed deposits: (depositing address, asset, amount), in first-deposit order.
+    pub fn unclaimed(&self) -> &[([u8; 20], u8, u128)] {
+        &self.unclaimed
+    }
+
+    /// Unclaimed amount held under `address` in `asset` (0 if none).
+    pub fn unclaimed_of(&self, address: &[u8; 20], asset: u8) -> u128 {
+        self.unclaimed_index
+            .get(&(*address, asset))
+            .map_or(0, |&i| self.unclaimed[i].2)
+    }
+
+    /// Holds an L1 deposit the book cannot credit to an account under the depositing address.
+    /// Returns `false`, changing nothing, for an asset with no bridged token or on overflow.
+    pub fn hold_unclaimed(&mut self, address: [u8; 20], asset: u8, amount: u128) -> bool {
+        if self.token_of_asset(asset).is_none() {
+            return false;
+        }
+        let mut r = rec(kind::B_UNCLAIMED);
+        match self.unclaimed_index.get(&(address, asset)) {
+            Some(&i) => {
+                let old = self.unclaimed[i].2;
+                let Some(next) = old.checked_add(amount) else {
+                    return false;
+                };
+                r.target_slot = i as u32;
+                r.prior_remaining = old as u64;
+                r.fill_qty = (old >> 64) as u64;
+                r.fill_price = 1;
+                self.unclaimed[i].2 = next;
+            }
+            None => {
+                let i = self.unclaimed.len();
+                r.target_slot = i as u32;
+                self.unclaimed.push((address, asset, amount));
+                self.unclaimed_index.insert((address, asset), i);
+            }
+        }
+        self.log(r);
+        true
     }
 
     /// Checkpoint image: the committed book without the journal ring. `None` while speculative
@@ -422,6 +481,8 @@ impl Engine {
             l1_accounts: self.l1_accounts.clone(),
             l1_address: self.l1_address.clone(),
             l1_assets: self.l1_assets,
+            unclaimed: self.unclaimed.clone(),
+            unclaimed_index: self.unclaimed_index.clone(),
         })
     }
 
@@ -482,6 +543,14 @@ impl Engine {
             h.update(b"ff-book-bridge/v1");
             for w in self.bridge.words() {
                 h.update(w.to_be_bytes());
+            }
+        }
+        if !self.unclaimed.is_empty() {
+            h.update(b"ff-book-unclaimed/v1");
+            for (addr, asset, amount) in &self.unclaimed {
+                h.update(addr);
+                h.update([*asset]);
+                h.update(amount.to_be_bytes());
             }
         }
         h.finalize().into()
@@ -653,6 +722,17 @@ impl Engine {
                 kind::B_MARKET => {
                     self.markets[r.target_slot as usize].ref_price = r.prior_remaining
                 }
+                kind::B_UNCLAIMED => {
+                    let i = r.target_slot as usize;
+                    if r.fill_price == 0 {
+                        let (addr, asset, _) = self.unclaimed.pop().expect("appended entry");
+                        debug_assert_eq!(self.unclaimed.len(), i);
+                        self.unclaimed_index.remove(&(addr, asset));
+                    } else {
+                        self.unclaimed[i].2 =
+                            (u128::from(r.fill_qty) << 64) | u128::from(r.prior_remaining);
+                    }
+                }
                 kind::B_BRIDGE => {
                     let mut w = self.bridge.words();
                     let c = 4 * r.target_slot as usize;
@@ -760,8 +840,8 @@ impl Engine {
     }
 
     /// Credits an L1 deposit to account `a`. Returns `false`, changing nothing, when the
-    /// account or asset is unknown or the amount does not fit: the deposit stays in the bridge's
-    /// reserves, unclaimed in the book.
+    /// account or asset is unknown or the amount does not fit; the caller then holds it with
+    /// [`Engine::hold_unclaimed`].
     pub fn deposit(&mut self, a: u32, asset: u8, amount: u128) -> bool {
         let known = (a as usize) < self.accounts.len()
             && self.accounts[a as usize].exists

@@ -12,28 +12,29 @@
   },
   "submit_proof_gas": {
     "windows": 244,
-    "min": 317951,
-    "median": 510864,
-    "max": 767562,
-    "mean": 518064,
+    "min": 317919,
+    "median": 510844,
+    "max": 767578,
+    "mean": 518062,
     "mean_withdrawals": 24.9
   },
   "exit_mode": {
     "window_id": 244,
-    "claims": 42,
+    "claims": 44,
+    "unclaimed_leaves": 2,
     "reclaims": 40,
     "refused": 10,
     "claimed": {
-      "1": "200202005",
-      "2": "200202966312"
+      "1": "200221920",
+      "2": "200221111097"
     },
     "reclaimed": {
       "1": "1264",
       "2": "751195"
     },
     "reserves_left": {
-      "1": "19915",
-      "2": "18144785"
+      "1": "0",
+      "2": "0"
     }
   },
   "note": "Local chain (31337), LocalDevProofVerifier stand-in: excludes real proof verification (A9)."
