@@ -176,6 +176,15 @@ describe("Soak replay on the local chain", function () {
     }
     expect(refundable).to.equal(BOND * BigInt(counts.applied));
     expect(counts.window).to.be.greaterThan(0);
+    // ---- Exit Mode drill from the soak's own state ----
+    // Proving stops after the last replayed window. Clients hold the paths the nodes served for
+    // that window (DA mode 1); every one of them claims, unconsumed deposits are reclaimed, and
+    // the bridge's reserves end holding exactly what no exit leaf or deposit covers.
+    const X = T.exit;
+    let drill = null;
+    if (X && !process.env.FF_SOAK_SKIP_EXIT) {
+      drill = await exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND });
+    }
     const g = gasRows.map((r) => r.gas).sort((a, b) => a - b);
     const gasSummary = {
       windows: g.length, min: g[0], median: g[Math.floor(g.length / 2)], max: g[g.length - 1],
@@ -185,6 +194,7 @@ describe("Soak replay on the local chain", function () {
     if (process.env.FF_SOAK_REPLAY_OUT) {
       fs.writeFileSync(process.env.FF_SOAK_REPLAY_OUT, JSON.stringify({
         trace: path.basename(tracePath), seed: T.seed, load_ms: T.load_ms, counts, submit_proof_gas: gasSummary,
+        exit_mode: drill,
         note: "Local chain (31337), LocalDevProofVerifier stand-in: excludes real proof verification (A9).",
       }, null, 2) + "\n");
     }
@@ -195,3 +205,112 @@ describe("Soak replay on the local chain", function () {
       `${counts.applied} forced applied, ${counts.invalid} invalid) from ${path.basename(tracePath)}`);
   });
 });
+
+/// Exit Mode after the replay: activation only once T_force passed (or a forced entry went
+/// stale), then every cached path claims once, forgeries and replays are refused, unconsumed
+/// deposits go back to their depositors, and pending bonds are refundable.
+async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
+  const { ZeroHash } = ethers;
+  expect(await v.lastWindowId()).to.equal(BigInt(X.window_id));
+  expect(await v.exitRoot()).to.equal(X.exit_root);
+
+  // Activation: refused while proofs are fresh and no forced entry is stale.
+  const latest = async () => (await ethers.provider.getBlock("latest")).timestamp;
+  const [od, oat] = await v.oldestForced();
+  const staleAt = od === ZeroHash ? Infinity : Number(oat) + T.t_inc_s + 1;
+  const forceAt = Number(await v.lastProofAt()) + Number(await v.tForce()) + 1;
+  if ((await latest()) + 1 < Math.min(staleAt, forceAt)) {
+    await expect(v.activateExitMode()).to.be.revertedWithCustomError(v, "ExitConditionsNotMet");
+  }
+  await send("evm_setNextBlockTimestamp", [Math.max(forceAt, (await latest()) + 1)]);
+  await v.activateExitMode();
+  expect(await v.exitMode()).to.equal(true);
+  expect(await v.exitEpoch()).to.equal(BigInt(X.window_id));
+  const someone = await actor(X.entries[0].account);
+  await expect(v.connect(someone).enqueueForced(ethers.keccak256("0x01"), 1, { value: BOND }))
+    .to.be.revertedWithCustomError(v, "ExitModeActive");
+
+  const domains = T.domains.map((d) => d.domain);
+  const reservesBefore = await Promise.all(domains.map((_, i) => bridge.reservesAt(i)));
+  const claimed = Object.fromEntries(domains.map((d) => [d, 0n]));
+  const nullifier = (e) => v.exitNullifier(e.account, e.asset, e.domain, BigInt(X.window_id));
+  let claims = 0;
+  let refused = 0;
+  for (const [k, e] of X.entries.entries()) {
+    const amount = BigInt(e.available) + BigInt(e.locked);
+    if (amount === 0n) continue;
+    const n = await nullifier(e);
+    if (k < 3) {
+      // A tampered balance, a wrong asset, and (after the claim) a replay are all refused.
+      await expect(v.exitWithdraw(e.account, e.asset, e.domain, BigInt(e.available) + 1n, e.locked, n, e.proof))
+        .to.be.revertedWithCustomError(v, "BadMembershipProof");
+      const other = T.domains.find((d) => d.domain !== e.domain);
+      await expect(v.exitWithdraw(e.account, e.asset, other.domain, e.available, e.locked, n, e.proof))
+        .to.be.revertedWithCustomError(v, "AssetMismatch");
+      refused += 2;
+    }
+    const tok = tokens[e.domain];
+    const before = await tok.balanceOf(e.account);
+    // Anyone may submit a claim; the funds always go to the leaf's own account.
+    await v.connect(gov).exitWithdraw(e.account, e.asset, e.domain, e.available, e.locked, n, e.proof);
+    expect((await tok.balanceOf(e.account)) - before).to.equal(amount);
+    claimed[e.domain] += amount;
+    claims++;
+    if (k < 3) {
+      await expect(v.exitWithdraw(e.account, e.asset, e.domain, e.available, e.locked, n, e.proof))
+        .to.be.revertedWithCustomError(v, "NullifierUsed");
+      refused++;
+    }
+  }
+
+  // Unconsumed deposits go back to their depositors; consumed ones never do.
+  const all = [...T.genesis_deposits, ...T.events.filter((e) => e.kind === "deposit")];
+  const tokenOf = Object.fromEntries(T.domains.map((d) => [d.domain, d.token]));
+  const consumed = Number(await v.depositsConsumed());
+  let prev = ZeroHash;
+  const reclaimed = Object.fromEntries(domains.map((d) => [d, 0n]));
+  let reclaims = 0;
+  const leafAccounts = new Set(X.entries.map((e) => e.account.toLowerCase()));
+  const stranded = Object.fromEntries(domains.map((d) => [d, 0n]));
+  for (const [i, d] of all.entries()) {
+    const id = i + 1;
+    const head = ethers.keccak256(ethers.solidityPacked(
+      ["bytes1", "bytes32", "uint64", "address", "address", "uint32", "uint256"],
+      ["0x10", prev, id, d.account, tokenOf[d.domain], d.domain, BigInt(d.amount)]));
+    if (id <= consumed) {
+      if (!leafAccounts.has(d.account.toLowerCase())) stranded[d.domain] += BigInt(d.amount);
+      if (id === consumed) {
+        await expect(v.reclaimDeposit(prev, id, d.account, d.domain, BigInt(d.amount)))
+          .to.be.revertedWithCustomError(v, "DepositConsumed");
+        refused++;
+      }
+    } else {
+      await v.connect(gov).reclaimDeposit(prev, id, d.account, d.domain, BigInt(d.amount));
+      reclaimed[d.domain] += BigInt(d.amount);
+      reclaims++;
+    }
+    prev = head;
+  }
+
+  // Bonds of entries no window covered are refundable in Exit Mode.
+  for (const a of new Set(T.events.filter((e) => e.kind === "forced").map((e) => e.from.toLowerCase()))) {
+    if ((await v.refundable(a)) > 0n || (await v.pendingOf(a)) > 0n) {
+      await v.connect(await actor(a)).claimRefund();
+    }
+  }
+  expect(await ethers.provider.getBalance(await v.getAddress())).to.equal(await v.forfeitedBonds());
+
+  // What is left: only consumed deposits from addresses that hold no exit leaf.
+  const left = {};
+  for (const [i, d] of domains.entries()) {
+    const r = await bridge.reservesAt(i);
+    expect(reservesBefore[i] - claimed[d] - reclaimed[d]).to.equal(r);
+    expect(r).to.equal(stranded[d], `domain ${d}: reserves left after Exit Mode`);
+    left[d] = r.toString();
+  }
+  console.log(`      Exit Mode at window ${X.window_id}: ${claims} exit claims, ${reclaims} deposits reclaimed, ` +
+    `${refused} forged/replayed/consumed attempts refused; reserves left ${JSON.stringify(left)} ` +
+    `(consumed deposits from addresses with no account)`);
+  return { window_id: X.window_id, claims, reclaims, refused, claimed: Object.fromEntries(Object.entries(claimed).map(([k, x]) => [k, x.toString()])),
+    reclaimed: Object.fromEntries(Object.entries(reclaimed).map(([k, x]) => [k, x.toString()])), reserves_left: left };
+}

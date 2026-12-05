@@ -280,3 +280,35 @@ The verifier address is the first deployment of a synthetic local-chain deployer
 Tests: 184 Rust tests, 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/contract-replay-300s.json` (replay), `docs/evidence/contract-replay-soak-300s.json` (soak report).
+
+## Follow-up: Exit Mode drill from the soak's own state (2026-12-05)
+
+The Exit Mode drill in `Settlement.test.js` uses small hand-built trees. The soak replay now ends with a drill on the state the soak actually reached. Proving stops after the last replayed window, and the replay does the following:
+
+- It checks that `activateExitMode` is refused while proofs are fresh and no forced entry is stale.
+- It moves the chain past T_force and activates Exit Mode at that window's exit epoch, then checks that new forced entries are refused.
+- It claims every non-zero exit leaf with the Merkle path the nodes served for that window (DA mode 1, carried in the trace). Each payment must reach the leaf's own account.
+- For three leaves it also tries a tampered balance, a wrong domain and a second claim with the same nullifier. All are refused.
+- It reclaims every deposit no accepted window consumed, and checks that a consumed deposit cannot be reclaimed.
+- It refunds the bonds of forced entries no window covered, and checks that the verifier then holds only the forfeited bonds.
+- Finally it checks what the bridge still holds in each domain.
+
+**Finding fixed here: the fee account had no exit leaf.** Trading fees collect in the engine's fee account, which counts in the domain totals but was not in the exit tree, so collected fees could never leave in Exit Mode. The fee account now settles to a synthetic treasury address and has exit leaves like every other account.
+
+**Finding still open: deposits from addresses with no account.** A deposit from an address no account is bound to is consumed by a window and credits nobody. It is then in no exit leaf, and as a consumed deposit it cannot be reclaimed either, so it stays in the bridge for good. In the 300-second run that is 19,915 units in domain 1 and 18,144,785 in domain 2. The drill checks that exactly these consumed deposits remain, and nothing else. dg chose the fix: the book keeps each such deposit under the depositor's address, and the exit tree includes it. That is the next PR; it needs no contract change.
+
+**Result.** 303-second soak (seed 0x5eed), replayed, then the drill at window 244:
+
+| Measure | Result |
+| --- | ---: |
+| Exit claims paid, each to its own account | 42 (21 accounts × 2 assets) |
+| Deposits reclaimed (made after the last accepted window's deposit head) | 40 |
+| Forged, replayed or consumed-deposit attempts | 10, all refused |
+| Reserves left after every claim and reclaim | exactly the consumed deposits from unbound addresses |
+| Verifier ETH after bond refunds | exactly the forfeited bonds |
+
+The same drill runs in CI on the short golden trace (window 7: 42 claims, 10 reclaims).
+
+Tests: 184 Rust tests, 33 contract tests and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/exit-mode-from-soak-300s.json`.
