@@ -435,3 +435,45 @@ Tests: 191 Rust tests and 34 contract tests pass. New Rust tests:
 The registration test now uses signatures. 9 TypeScript tests pass, and the console typechecks. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/governed-invites-soak-300s.json`, `docs/evidence/governed-invites-replay-300s.json`.
+
+## Follow-up: replicas fetch approved book records (2026-12-06)
+
+**What changed.** Replicas no longer need an operator to carry provisioning records from the console by hand.
+
+- The console API serves approved book records at `GET /api/v1/replica/book-records?after=<id>`. It needs its own bearer token (`FF_REPLICA_FEED_TOKEN`), separate from operator sessions and the metrics token, and returns only records with ids above the cursor, in order.
+- A new crate, `ff-config-feed`, holds the wire format and a fetcher. The fetcher:
+  - talks https only (plain http only to loopback, and only when allowed), follows no redirects, caps the body at 1 MiB and times out after 10 s;
+  - accepts a response only if every record verifies against the replica's own ops keys and ids rise strictly above its cursor;
+  - moves its cursor only when the whole response is accepted, and hands accepted records to the replica, which checks them again when it holds them.
+- The feed is trusted for liveness only. A feed that alters, reorders or invents a record is refused as a whole; it cannot change what a replica applies, only delay it.
+
+**How the soak checks it.** The provisioning records now reach replicas 0 to 2 through the feed's wire format and acceptance rule. Replica 3's feed lies first (one record altered), so it takes nothing, and fetches again a second later. The under-signed record never reaches the feed; an operator offers it by hand and every replica refuses it.
+
+**Result.** 303-second soak (seed 0x5eed), replayed on the contracts, then Exit Mode at window 249:
+
+| Measure | Result |
+| --- | ---: |
+| Soak: requests committed, windows accepted, invariant counters | 4,988,246, 249 of 250, all 23 zero |
+| Records offered / refused at offer / consumed / accounts created | 5 / 1 / 4 / 3 |
+| Feed responses refused (lying feed) / records held after fetching again | 1 / 0 |
+| Batches between activation and the batch that consumed each record (most) | 0 |
+| Final state root | identical to the governed-invites run |
+| Contract replay | all 249 windows accepted with matching state |
+| Exit claims / deposits reclaimed / forged or replayed attempts refused | 50 / 27 / 10 |
+| **Bridge reserves left in each domain** | **0** |
+
+Replica 3 held nothing after fetching again because the other three replicas had already committed the records in batches; it applied them from those batches like any follower.
+
+**Open items.**
+- There is one feed, the console API. That is enough for liveness only while it is up; a second source (the deployment pipeline, or peers) would remove it as a single point of delay.
+- There is no replica node binary yet, so nothing runs the poll loop. The fetcher is a library with `poll` and `deliver`, tested against the real HTTP server.
+- Ops-key rotation is still not built (see the previous section).
+
+Tests: 194 Rust tests and 34 contract tests pass. New Rust tests:
+- `records_round_trip_and_verify`
+- `malformed_responses_are_refused`
+- `replicas_fetch_approved_records_and_trust_only_the_signatures`
+
+fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/feed-soak-300s.json`, `docs/evidence/feed-replay-300s.json`.

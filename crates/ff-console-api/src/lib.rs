@@ -338,36 +338,44 @@ async fn proposals(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>,
     })))
 }
 
-/// Approved book changes as the replicas take them (`Replica::offer_config`): each record with
-/// the ops-key signatures that approved it. Operators hand every record to every replica; a
-/// replica checks the signatures against its own ops keys.
+/// Approved book changes as the replicas take them: each record with the ops-key signatures
+/// that approved it, in the feed's wire format (`ff_config_feed::wire`). For signed-in users.
 async fn book_records(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     auth::console_user(&s, &h)?;
+    Ok(redacted(ff_config_feed::wire::encode_feed(
+        &approved_records(&s, 0),
+    )))
+}
+
+#[derive(Deserialize)]
+pub struct FeedQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+/// The replicas' config feed: approved records with proposal id above `after`, in order. Behind
+/// the replica feed token. Replicas trust only the ops signatures on each record.
+async fn replica_book_records(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FeedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    auth::replica_feed_allowed(&s, &h)?;
+    Ok(Json(ff_config_feed::wire::encode_feed(&approved_records(
+        &s, q.after,
+    ))))
+}
+
+fn approved_records(s: &Shared, after: u64) -> Vec<ff_replica::config::SignedBookConfig> {
     let c = s.control.lock().expect("lock");
-    let records: Vec<Value> = c
+    let mut v: Vec<_> = c
         .signed_configs()
         .iter()
         .filter_map(ff_control::governance::to_book_record)
-        .map(|r| {
-            let p = r.provision;
-            json!({
-                "proposal_id": r.proposal_id,
-                "activate_at_batch": r.activate_at_batch,
-                "digest": hex(&r.digest()),
-                "provision": {
-                    "tenant": p.tenant, "account": p.account,
-                    "max_order_qty": p.limits.max_order_qty,
-                    "max_notional": p.limits.max_notional,
-                    "max_open_orders": p.limits.max_open_orders,
-                    "invite_key": hex(&p.invite_key),
-                },
-                "signatures": r.signatures.iter()
-                    .map(|(i, sig)| json!({"ops_key": i, "signature": hex(sig)}))
-                    .collect::<Vec<_>>(),
-            })
-        })
+        .filter(|r| r.proposal_id > after)
         .collect();
-    Ok(redacted(json!({ "records": records })))
+    v.sort_by_key(|r| r.proposal_id);
+    v
 }
 
 #[derive(Deserialize)]
@@ -735,6 +743,7 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/tenants", get(tenants))
         .route("/api/v1/proposals", get(proposals).post(propose))
         .route("/api/v1/book-records", get(book_records))
+        .route("/api/v1/replica/book-records", get(replica_book_records))
         .route("/api/v1/proposals/{id}/approve", post(approve))
         .route("/api/v1/proposals/{id}/reject", post(reject))
         .route("/api/v1/audit", get(audit))

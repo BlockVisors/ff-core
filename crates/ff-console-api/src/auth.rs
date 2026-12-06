@@ -74,6 +74,8 @@ pub struct AuthConfig {
     pub state_path: Option<PathBuf>,
     /// Bearer token the metrics scraper presents. Pilot: metrics are off without one.
     pub metrics_token: Option<String>,
+    /// Bearer token the replicas' config fetchers present (`FF_REPLICA_FEED_TOKEN`).
+    pub replica_feed_token: Option<String>,
     /// Mark the session cookie `Secure` (pilot, served over HTTPS).
     pub secure_cookie: bool,
     /// Pilot bootstrap: (user, code) lets the first admin register a passkey.
@@ -113,6 +115,7 @@ impl AuthConfig {
             subjects: HashMap::new(),
             state_path: None,
             metrics_token: None,
+            replica_feed_token: None,
             secure_cookie: false,
             bootstrap: None,
         }
@@ -127,14 +130,17 @@ impl AuthConfig {
     /// Workspace domain; required for Google), `FF_OIDC_SUBJECTS_FILE` (JSON object: provider
     /// subject to console user id), `FF_RP_ID`, `FF_ORIGINS` (comma separated, https),
     /// `FF_AUTH_STATE`, optional `FF_OIDC_JWKS_FILE` (pins the provider's keys instead of
-    /// fetching them), `FF_METRICS_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT` (`user:code`).
+    /// fetching them), `FF_METRICS_TOKEN`, `FF_REPLICA_FEED_TOKEN` and `FF_BOOTSTRAP_ENROLLMENT`
+    /// (`user:code`).
     pub fn from_env() -> Result<AuthConfig, ConfigError> {
         let state_path = env("FF_AUTH_STATE").map(PathBuf::from);
         let metrics_token = env("FF_METRICS_TOKEN");
+        let replica_feed_token = env("FF_REPLICA_FEED_TOKEN");
         if env("FF_AUTH_MODE").as_deref() != Some("pilot") {
             return Ok(AuthConfig {
                 state_path,
                 metrics_token,
+                replica_feed_token,
                 ..AuthConfig::dev()
             });
         }
@@ -232,6 +238,7 @@ impl AuthConfig {
                     .ok_or_else(|| ConfigError("FF_AUTH_STATE is required in pilot mode".into()))?,
             ),
             metrics_token,
+            replica_feed_token,
             secure_cookie: true,
             bootstrap,
         })
@@ -933,7 +940,27 @@ pub fn account_session(s: &Shared, h: &HeaderMap) -> Result<Address, ApiError> {
 /// Metrics scraper check: with a token configured, the request must present it; pilot mode
 /// without a token serves no metrics.
 pub fn metrics_allowed(s: &Shared, h: &HeaderMap) -> Result<(), ApiError> {
-    match (&s.auth_cfg.metrics_token, s.auth_cfg.mode) {
+    bearer_allowed(&s.auth_cfg.metrics_token, s.auth_cfg.mode, h, "metrics")
+}
+
+/// The replicas' config feed: the replica feed token when one is configured. Dev mode without
+/// one serves it openly; pilot mode without one does not serve it.
+pub fn replica_feed_allowed(s: &Shared, h: &HeaderMap) -> Result<(), ApiError> {
+    bearer_allowed(
+        &s.auth_cfg.replica_feed_token,
+        s.auth_cfg.mode,
+        h,
+        "replica feed",
+    )
+}
+
+fn bearer_allowed(
+    token: &Option<String>,
+    mode: Mode,
+    h: &HeaderMap,
+    what: &str,
+) -> Result<(), ApiError> {
+    match (token, mode) {
         (Some(want), _) => {
             let got = h
                 .get("authorization")
@@ -950,10 +977,10 @@ pub fn metrics_allowed(s: &Shared, h: &HeaderMap) -> Result<(), ApiError> {
             if ok {
                 Ok(())
             } else {
-                Err(unauthorized("metrics token required"))
+                Err(unauthorized(&format!("{what} token required")))
             }
         }
         (None, Mode::Dev) => Ok(()),
-        (None, Mode::Pilot) => Err(ApiError(StatusCode::NOT_FOUND, "metrics disabled".into())),
+        (None, Mode::Pilot) => Err(ApiError(StatusCode::NOT_FOUND, format!("{what} disabled"))),
     }
 }
