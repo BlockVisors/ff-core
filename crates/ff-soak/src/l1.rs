@@ -37,15 +37,26 @@ impl L1Bridge {
         domain: u32,
         amount: u128,
     ) -> Deposit {
-        let mut v = self.deposits.write().expect("l1 lock");
-        let head = v.last().map_or([0; 32], |x| x.2);
-        let d = Deposit {
-            id: v.len() as u64 + 1,
+        self.push(now_ns, |id| Deposit {
+            id,
             account,
             token,
             domain,
             amount,
-        };
+            register: None,
+        })
+    }
+
+    /// `register(handle, tag)` from `account` at `now_ns`: a registration entry on the deposit
+    /// chain, taking the next deposit id.
+    pub fn register(&self, now_ns: u64, account: Address, handle: u32, tag: [u8; 32]) -> Deposit {
+        self.push(now_ns, |id| Deposit::registration(id, account, handle, tag))
+    }
+
+    fn push(&self, now_ns: u64, make: impl FnOnce(u64) -> Deposit) -> Deposit {
+        let mut v = self.deposits.write().expect("l1 lock");
+        let head = v.last().map_or([0; 32], |x| x.2);
+        let d = make(v.len() as u64 + 1);
         v.push((now_ns, d, deposit_next(&head, &d)));
         d
     }

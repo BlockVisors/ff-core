@@ -131,6 +131,22 @@ pub struct BridgeReport {
     pub paid_out: Vec<u128>,
     pub reserves: Vec<u128>,
     pub forced: ForcedReport,
+    pub registrations: RegistrationReport,
+}
+
+/// Registrations over the run.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RegistrationReport {
+    /// Registration entries sent to L1.
+    pub sent: u64,
+    /// Consumed by the book.
+    pub processed: u64,
+    /// Bound an address to an account.
+    pub bound: u64,
+    /// Changed nothing (copied tag, account or address already bound).
+    pub refused: u64,
+    /// Held deposits moved into registered accounts, per asset.
+    pub moved: Vec<u128>,
 }
 
 /// Forced-inclusion entries over the run.
@@ -249,6 +265,7 @@ pub fn genesis_deposits(extra: u32) -> Vec<Deposit> {
                 token: token_address(asset),
                 domain: domain_of(asset),
                 amount: u128::from(GENESIS_BALANCE[i]),
+                register: None,
             });
         }
     }
@@ -258,6 +275,47 @@ pub fn genesis_deposits(extra: u32) -> Vec<Deposit> {
 /// Accounts that only queue forced-inclusion entries (handles after the traders). Present in
 /// the genesis book only when forced traffic is on, so other runs keep their roots.
 pub const FORCED_ACCOUNTS: u32 = 4;
+/// Accounts the operator provisions with an invite but no settlement address (handles after
+/// the traders and forced-only accounts): their owners deposit first, then register on L1, and
+/// what was held at their address moves into the account. Present only when the run models
+/// the bridge, so other runs keep their roots.
+pub const LATE_ACCOUNTS: u32 = 3;
+
+/// Handle of late account `k` in a book with `extra` forced-only accounts.
+fn late_handle(extra: u32, k: u32) -> u32 {
+    TRADERS + extra + 1 + k
+}
+
+/// Synthetic invite secret of account `a` (the operator hands it to the owner off-chain).
+fn invite_secret(a: u32) -> [u8; 32] {
+    Sha256::digest(format!("ff-synthetic-invite/{a}")).into()
+}
+
+/// A registration the soak sends to L1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    /// Someone else copies late account k's registration from the mempool and sends it from
+    /// their own address (the tag does not match that sender: refused).
+    Copied,
+    /// Late account k's owner registers (bound, held deposits move into the account).
+    Own,
+    /// The owner sends the same registration again (account already bound: refused).
+    Repeat,
+    /// Late account 0's owner, already bound, registers for account k with a tag valid for its
+    /// address (address already bound: refused).
+    BoundAddress,
+}
+
+/// (load ms, late account, attempt): the first four fall within a short run.
+const REGISTER_PLAN: [(u64, u32, Attempt); 6] = [
+    (2_000, 0, Attempt::Copied),
+    (3_000, 0, Attempt::Own),
+    (4_000, 0, Attempt::Repeat),
+    (5_000, 1, Attempt::BoundAddress),
+    (90_000, 1, Attempt::Own),
+    (180_000, 2, Attempt::Own),
+];
+
 /// The verifier's T_inc in the soak: an uncovered forced entry older than this at acceptance
 /// would block the window. Dev value, well above the replicas' forced deadline.
 const T_INC_NS: u64 = 10_000_000_000;
@@ -292,6 +350,20 @@ pub fn genesis_engine_with(extra: u32, seeded: bool) -> Engine {
             e.config_credit(a, asset, GENESIS_BALANCE[i]);
         }
         e.config_settlement_address(a, account_address(a));
+    }
+    if seeded {
+        for k in 0..LATE_ACCOUNTS {
+            let a = late_handle(extra, k);
+            e.config_account(
+                a,
+                AccountLimits {
+                    max_order_qty: 10_000,
+                    max_notional: u64::MAX / 4,
+                    max_open_orders: 400,
+                },
+            );
+            e.config_invite(a, invite_secret(a));
+        }
     }
     e.config_settlement_address(FEE_ACCOUNT, account_address(FEE_ACCOUNT));
     for &asset in &ASSETS {
@@ -527,6 +599,9 @@ pub struct Violations {
     /// At L1 acceptance, an uncovered forced entry was older than T_inc (the verifier would
     /// refuse the window, and Exit Mode would open).
     pub forced_stale: u64,
+    /// A registration's effect on the book differs from what the harness expects (bound when it
+    /// should be refused or the reverse, or deposits left held at a registered address).
+    pub registration_mismatch: u64,
 }
 
 impl Violations {
@@ -552,6 +627,7 @@ impl Violations {
             + self.forced_verdict_mismatch
             + self.forced_chain_mismatch
             + self.forced_stale
+            + self.registration_mismatch
     }
 }
 
@@ -724,6 +800,11 @@ pub struct Soak {
     /// Per closed window waiting for L1: forced entries it covers.
     window_forced: std::collections::BTreeMap<u64, u64>,
     forced: ForcedReport,
+    /// Late accounts: (handle, the address its owner deposits from and registers with).
+    late: Vec<(u32, Address)>,
+    /// Deposits held unclaimed per (address, asset index), by the harness's own bookkeeping.
+    held: std::collections::BTreeMap<(Address, usize), u128>,
+    registrations: RegistrationReport,
     genesis_deposit_count: u64,
     genesis_exit_root: [u8; 32],
     /// L1 actions in order, when `trace_l1` (see [`Soak::l1_trace`]).
@@ -775,6 +856,14 @@ impl Soak {
             })
             .collect();
         let accounts: Vec<Address> = (1..=TRADERS + forced_extra).map(account_address).collect();
+        let late: Vec<(u32, Address)> = if cfg.bridge.is_on() {
+            (0..LATE_ACCOUNTS)
+                .map(|k| late_handle(forced_extra, k))
+                .map(|h| (h, account_address(h)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut reps: Vec<Replica> = reps;
         for (i, r) in reps.iter_mut().enumerate() {
             let tracker = ExitTreeTracker::new(
@@ -886,6 +975,12 @@ impl Soak {
             forced_front: 0,
             window_forced: Default::default(),
             forced: ForcedReport::default(),
+            late,
+            held: Default::default(),
+            registrations: RegistrationReport {
+                moved: vec![0; ASSETS.len()],
+                ..Default::default()
+            },
             genesis_deposit_count,
             genesis_exit_root,
             trace: Vec::new(),
@@ -1203,22 +1298,57 @@ impl Soak {
                 .seq_skipped
                 .add(body.skipped.iter().filter(|&&k| k).count() as u64);
             // The harness's own bookkeeping of the bridge, independent of the engine's mapping.
+            let mut registering = Vec::new();
             for d in &body.deposits {
+                if let Some(r) = &d.register {
+                    self.registrations.processed += 1;
+                    if !self.expect_bound(&d.account, r.handle, &r.tag) {
+                        self.registrations.refused += 1;
+                        continue;
+                    }
+                    self.registrations.bound += 1;
+                    self.accounts.push(d.account);
+                    self.exit_accounts.push((r.handle, d.account));
+                    for i in 0..ASSETS.len() {
+                        let m = self.held.remove(&(d.account, i)).unwrap_or(0);
+                        self.unclaimed[i] -= m;
+                        self.credited[i] += m;
+                        self.registrations.moved[i] += m;
+                    }
+                    registering.push((d.account, r.handle));
+                    continue;
+                }
                 let asset = ASSETS.iter().position(|&a| token_address(a) == d.token);
                 let bound = self.accounts.contains(&d.account)
                     && asset.is_some_and(|i| d.domain == domain_of(ASSETS[i]));
                 match asset {
                     Some(i) if bound => self.credited[i] += d.amount,
-                    Some(i) => self.unclaimed[i] += d.amount,
+                    Some(i) => {
+                        self.unclaimed[i] += d.amount;
+                        *self.held.entry((d.account, i)).or_default() += d.amount;
+                    }
                     None => {}
                 }
             }
+            let registered_before = self.follower.registered().len();
             let (outcomes, verdicts) = ff_replica::bridge::execute_body_with_verdicts(
                 &mut self.follower,
                 body,
                 h.batch_time_ns,
                 self.memo.as_deref(),
             );
+            // Registrations bound exactly the ones the harness expects, and left nothing held at
+            // the registered addresses.
+            if self.follower.registered().len() != registered_before + registering.len()
+                || registering.iter().any(|&(from, handle)| {
+                    self.follower.account_of_address(&from) != Some(handle)
+                        || ASSETS
+                            .iter()
+                            .any(|&a| self.follower.unclaimed_of(&from, a) != 0)
+                })
+            {
+                self.violations.registration_mismatch += 1;
+            }
             // Forced entries run before the requests, so their withdrawals come first in the
             // withdrawal chain.
             let mut pending_since: Option<u64> = None;
@@ -1698,6 +1828,9 @@ impl Soak {
             if every > 0 && ms % every == 0 {
                 self.l1_forced(now);
             }
+            if self.cfg.bridge.deposit_every_ms > 0 {
+                self.l1_register(ms, now);
+            }
         } else if ms == self.cfg.load_ms {
             // Drain: release held requests now so the mempool can empty.
             while let Some((_, s)) = self.delayed.pop_front() {
@@ -1783,13 +1916,15 @@ impl Soak {
     }
 
     /// A deposit lands on the modeled L1 from a random trader (1 in 16 from an address no account
-    /// is bound to, which stays unclaimed in the book).
+    /// is bound to: a stranger's, held unclaimed for good, or a late account owner's, held until
+    /// they register).
     fn l1_deposit(&mut self, now: u64) {
         let t = 1 + (self.rng.next() % u64::from(TRADERS)) as u32;
         let i = (self.rng.next() % ASSETS.len() as u64) as usize;
         let amount = u128::from(1 + self.rng.next() % if i == 0 { 100 } else { 100_000 });
         let from = if self.rng.next() % 16 == 0 {
-            UNBOUND_ADDRESS
+            let k = (self.rng.next() % (1 + self.late.len() as u64)) as usize;
+            k.checked_sub(1).map_or(UNBOUND_ADDRESS, |k| self.late[k].1)
         } else {
             self.accounts[t as usize - 1]
         };
@@ -1807,6 +1942,49 @@ impl Soak {
             }));
         }
         self.reserves[i] += amount;
+    }
+
+    /// Registrations of [`REGISTER_PLAN`] due at load ms `ms` go to the modeled L1.
+    fn l1_register(&mut self, ms: u64, now: u64) {
+        for &(at, k, attempt) in &REGISTER_PLAN {
+            let Some(&(handle, owner)) = self.late.get(k as usize) else {
+                continue;
+            };
+            if at != ms {
+                continue;
+            }
+            let (from, handle) = match attempt {
+                Attempt::Own | Attempt::Repeat => (owner, handle),
+                Attempt::Copied => (UNBOUND_ADDRESS, handle),
+                Attempt::BoundAddress => (self.late[0].1, handle),
+            };
+            // A copied registration carries the owner's tag; the others are computed for their
+            // own sender (as an owner holding the invite would).
+            let signer = if attempt == Attempt::Copied {
+                owner
+            } else {
+                from
+            };
+            let tag = ff_book::registration_tag(&invite_secret(handle), &signer, handle);
+            let d = self.l1.register(now, from, handle, tag);
+            self.registrations.sent += 1;
+            if self.cfg.trace_l1 {
+                self.trace.push(json!({
+                    "kind": "register", "t_ns": now, "id": d.id, "account": hex(&from),
+                    "handle": handle, "tag": hex(&tag), "owner": attempt == Attempt::Own,
+                }));
+            }
+        }
+    }
+
+    /// Whether the book should bind `from` to `handle`, by the harness's own rules: a late
+    /// account not yet bound, an address not yet bound, and the tag of that account's invite for
+    /// that address.
+    fn expect_bound(&self, from: &Address, handle: u32, tag: &[u8; 32]) -> bool {
+        self.late.iter().any(|&(h, _)| h == handle)
+            && !self.exit_accounts.iter().any(|&(h, _)| h == handle)
+            && !self.accounts.contains(from)
+            && *tag == ff_book::registration_tag(&invite_secret(handle), from, handle)
     }
 
     /// A forced-only account with nothing pending queues a forced entry on the modeled L1 and
@@ -1963,13 +2141,18 @@ impl Soak {
             window_attest_abstained: self.attest_abstained,
             bridge: BridgeReport {
                 genesis_deposits: self.genesis_deposit_count,
-                deposits_on_l1: self.l1.count() - self.genesis_deposit_count,
+                // Registrations share the deposit chain; they are counted on their own.
+                deposits_on_l1: self.l1.count()
+                    - self.genesis_deposit_count
+                    - self.registrations.sent,
                 deposits_consumed: self.follower.bridge().deposits_consumed
-                    - self.genesis_deposit_count,
+                    - self.genesis_deposit_count
+                    - self.registrations.processed,
                 credited: self.credited.clone(),
                 unclaimed: self.unclaimed.clone(),
                 withdrawals: self.withdrawals,
                 forced: self.forced.clone(),
+                registrations: self.registrations.clone(),
                 withdrawn: self.withdrawn.clone(),
                 paid_out: self.paid.clone(),
                 reserves: self.reserves.clone(),

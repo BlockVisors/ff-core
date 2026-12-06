@@ -45,6 +45,14 @@ fn short_soak_holds_every_invariant() {
     assert!(f.queued > 5, "{f:?}");
     assert_eq!(f.processed, f.queued, "{f:?}");
     assert!(f.applied > 0 && f.invalid > 0, "{f:?}");
+    // Registrations: a late account's owner registers and what was held at its address moves
+    // into the account; a copied tag, a repeat and an already-bound address change nothing.
+    let g = &b.registrations;
+    assert_eq!(
+        (g.sent, g.processed, g.bound, g.refused),
+        (4, 4, 1, 3),
+        "{g:?}"
+    );
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
     // had in flight behind it. The client model resyncs; the share stays bounded.
     assert!(
@@ -179,6 +187,8 @@ fn l1_trace_golden() {
             .count()
     };
     assert!(kinds("deposit") > 100 && kinds("forced") > 5 && kinds("window") > 3);
+    assert_eq!(kinds("register"), 4);
+    assert_eq!(r.bridge.registrations.bound, 1);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../contracts/test/golden/soak-l1-trace.json"

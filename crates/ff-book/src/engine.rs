@@ -219,6 +219,37 @@ pub struct Engine {
     /// settlement side gives each an exit leaf at the depositing address.
     unclaimed: Vec<([u8; 20], u8, u128)>,
     unclaimed_index: std::collections::BTreeMap<([u8; 20], u8), usize>,
+    /// Invite secrets of accounts provisioned without a settlement address (governed
+    /// configuration, not part of the state root): an L1 registration from an address with
+    /// [`registration_tag`] of the secret binds that address to the account.
+    invites: std::collections::BTreeMap<u32, [u8; 32]>,
+    /// Bindings made by registrations, in order: (account, address). Part of the state root.
+    registered: Vec<(u32, [u8; 20])>,
+}
+
+/// The tag an L1 registration carries: binds the account's invite secret to the registering
+/// address and the account, so a copied tag is worthless from any other address.
+pub fn registration_tag(secret: &[u8; 32], address: &[u8; 20], account: u32) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"ff-register/v1")
+        .chain_update(secret)
+        .chain_update(address)
+        .chain_update(account.to_be_bytes())
+        .finalize()
+        .into()
+}
+
+/// Why a registration bound nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterRefusal {
+    /// No such account, or it has no invite.
+    NoInvite,
+    /// The account already has a settlement address.
+    AccountBound,
+    /// The address is already bound to an account.
+    AddressBound,
+    /// The tag does not match the invite for this address and account.
+    BadTag,
 }
 
 type R<T> = Result<T, RejectReason>;
@@ -259,6 +290,8 @@ impl Engine {
             l1_assets: [None; ASSETS],
             unclaimed: Vec::new(),
             unclaimed_index: Default::default(),
+            invites: Default::default(),
+            registered: Vec::new(),
         };
         e.accounts[fee_account as usize].exists = true;
         e
@@ -324,6 +357,65 @@ impl Engine {
             self.l1_accounts.remove(&old);
         }
         self.l1_accounts.insert(address, a);
+    }
+    /// Provisions account `a` for registration: an L1 registration carrying
+    /// [`registration_tag`] of `secret` binds the registering address to it. The operator hands
+    /// the secret to the account's owner off-chain.
+    pub fn config_invite(&mut self, a: u32, secret: [u8; 32]) {
+        assert!(
+            self.accounts[a as usize].exists,
+            "configure the account first"
+        );
+        assert!(
+            !self.l1_address.contains_key(&a),
+            "account already has a settlement address"
+        );
+        self.invites.insert(a, secret);
+    }
+    /// Bindings made by registrations, in order: (account, address).
+    pub fn registered(&self) -> &[(u32, [u8; 20])] {
+        &self.registered
+    }
+    /// Binds `address` (proven by L1 as the registration's sender) to account `a` if `tag`
+    /// matches `a`'s invite for that address and neither side is bound yet. Then moves every
+    /// deposit held unclaimed at the address into the account (an amount that does not fit a
+    /// balance stays held). All-or-nothing; journaled like any other write.
+    pub fn register(
+        &mut self,
+        address: [u8; 20],
+        a: u32,
+        tag: &[u8; 32],
+    ) -> Result<(), RegisterRefusal> {
+        let secret = self.invites.get(&a).ok_or(RegisterRefusal::NoInvite)?;
+        if !self.accounts.get(a as usize).is_some_and(|x| x.exists) {
+            return Err(RegisterRefusal::NoInvite);
+        }
+        if self.l1_address.contains_key(&a) {
+            return Err(RegisterRefusal::AccountBound);
+        }
+        if self.l1_accounts.contains_key(&address) {
+            return Err(RegisterRefusal::AddressBound);
+        }
+        if registration_tag(secret, &address, a) != *tag {
+            return Err(RegisterRefusal::BadTag);
+        }
+        let mut r = rec(kind::B_BIND);
+        r.target_slot = a;
+        self.log(r);
+        self.l1_address.insert(a, address);
+        self.l1_accounts.insert(address, a);
+        self.registered.push((a, address));
+        self.result(kind::REGISTER, a, 0, 0, 0, 0);
+        for asset in 0..ASSETS as u8 {
+            let Some(&i) = self.unclaimed_index.get(&(address, asset)) else {
+                continue;
+            };
+            let held = self.unclaimed[i].2;
+            if held > 0 && self.deposit(a, asset, held) {
+                self.set_unclaimed(i, 0);
+            }
+        }
+        Ok(())
     }
     /// Binds `asset` to its L1 token and bridge domain.
     pub fn config_bridged_asset(&mut self, asset: u8, token: [u8; 20], domain: u32) {
@@ -465,6 +557,17 @@ impl Engine {
         true
     }
 
+    fn set_unclaimed(&mut self, i: usize, amount: u128) {
+        let old = self.unclaimed[i].2;
+        let mut r = rec(kind::B_UNCLAIMED);
+        r.target_slot = i as u32;
+        r.prior_remaining = old as u64;
+        r.fill_qty = (old >> 64) as u64;
+        r.fill_price = 1;
+        self.log(r);
+        self.unclaimed[i].2 = amount;
+    }
+
     /// Checkpoint image: the committed book without the journal ring. `None` while speculative
     /// records are outstanding (checkpoints are only taken at commit boundaries).
     pub fn checkpoint_image(&self) -> Option<Engine> {
@@ -483,6 +586,8 @@ impl Engine {
             l1_assets: self.l1_assets,
             unclaimed: self.unclaimed.clone(),
             unclaimed_index: self.unclaimed_index.clone(),
+            invites: self.invites.clone(),
+            registered: self.registered.clone(),
         })
     }
 
@@ -551,6 +656,13 @@ impl Engine {
                 h.update(addr);
                 h.update([*asset]);
                 h.update(amount.to_be_bytes());
+            }
+        }
+        if !self.registered.is_empty() {
+            h.update(b"ff-book-registered/v1");
+            for (a, addr) in &self.registered {
+                h.update(a.to_be_bytes());
+                h.update(addr);
             }
         }
         h.finalize().into()
@@ -732,6 +844,12 @@ impl Engine {
                         self.unclaimed[i].2 =
                             (u128::from(r.fill_qty) << 64) | u128::from(r.prior_remaining);
                     }
+                }
+                kind::B_BIND => {
+                    let (a, addr) = self.registered.pop().expect("registered binding");
+                    debug_assert_eq!(a, r.target_slot);
+                    self.l1_address.remove(&a);
+                    self.l1_accounts.remove(&addr);
                 }
                 kind::B_BRIDGE => {
                     let mut w = self.bridge.words();

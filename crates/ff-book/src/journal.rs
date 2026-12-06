@@ -13,6 +13,8 @@ pub mod kind {
     pub const DEPOSIT: u8 = 5;
     /// A withdrawal debited from an account's available balance (bridge flow).
     pub const WITHDRAW: u8 = 6;
+    /// A registration bound an L1 address to an account (bridge flow).
+    pub const REGISTER: u8 = 7;
     pub const B_BALANCE: u8 = 16;
     pub const B_ACCOUNT: u8 = 17;
     pub const B_ORDER: u8 = 18;
@@ -25,8 +27,10 @@ pub mod kind {
     /// Before-image of an unclaimed-deposit entry; `target_slot` is its index. `fill_price` 0
     /// means the entry did not exist (revert removes it).
     pub const B_UNCLAIMED: u8 = 24;
+    /// A registration's binding of an address to the account `target_slot` (revert unbinds it).
+    pub const B_BIND: u8 = 25;
     pub fn is_result(k: u8) -> bool {
-        k <= WITHDRAW
+        k <= REGISTER
     }
 }
 
