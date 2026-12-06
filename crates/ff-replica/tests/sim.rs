@@ -895,6 +895,7 @@ fn followers_check_deposits_against_their_own_l1_view() {
         skipped: Vec::new(),
         deposits: vec![d1],
         forced: Vec::new(),
+        config: Vec::new(),
     };
     ff_replica::bridge::execute_body(&mut e, &body, at, None);
     assert_eq!(e.balance(3, 1).0, 10_000_000_000 + 500);
@@ -1097,4 +1098,175 @@ fn followers_check_forced_entries_against_their_own_view() {
     // No L1 view: no forced entries accepted.
     assert!(!forced_valid(&e, None, &none, &[item(e1, Some(w1))], at));
     assert!(forced_valid(&e, None, &none, &[], at));
+}
+
+// ---- Governed config records ----
+
+use ff_book::governed::{proposal_digest, AccountProvision};
+use ff_replica::config::{
+    config_valid, OpsKeys, SignedBookConfig, CONFIG_GRACE_BATCHES, MAX_CONFIG_PER_BATCH,
+};
+
+// ff:synthetic-begin
+fn ops_signing_key(i: u8) -> EdKey {
+    EdKey::from_bytes(&[0x90 + i; 32])
+}
+fn invite_public(a: u32) -> [u8; 32] {
+    EdKey::from_bytes(&[0xa0 + a as u8; 32])
+        .verifying_key()
+        .to_bytes()
+}
+// ff:synthetic-end
+
+fn ops_keys() -> OpsKeys {
+    OpsKeys {
+        keys: (0..3).map(|i| ops_signing_key(i).verifying_key()).collect(),
+        threshold: 2,
+    }
+}
+
+fn provision_record(id: u64, account: u32, at: u64, signers: &[u8]) -> SignedBookConfig {
+    use ed25519_dalek::Signer;
+    let provision = AccountProvision {
+        tenant: 1,
+        account,
+        limits: AccountLimits {
+            max_order_qty: 100,
+            max_notional: 1_000_000,
+            max_open_orders: 4,
+        },
+        invite_key: invite_public(account),
+    };
+    let d = proposal_digest(id, at, &provision);
+    SignedBookConfig {
+        proposal_id: id,
+        activate_at_batch: at,
+        provision,
+        signatures: signers
+            .iter()
+            .map(|&i| (i, ops_signing_key(i).sign(&d).to_bytes()))
+            .collect(),
+    }
+}
+
+#[test]
+fn signed_config_records_provision_accounts_on_every_replica_at_their_batch() {
+    let mut s = sim(31, &[]);
+    for r in &mut s.replicas {
+        r.set_ops_keys(ops_keys());
+        assert!(r.offer_config(provision_record(1, 40, 6, &[0, 2])));
+        // Under-signed, or signed for another record: never held.
+        assert!(!r.offer_config(provision_record(2, 41, 6, &[1])));
+        let mut moved = provision_record(3, 42, 6, &[0, 1]);
+        moved.provision.account = 43;
+        assert!(!r.offer_config(moved));
+    }
+    feed(&mut s, &workload(400, 5), 4, 100);
+    s.run_until(s.now + 200 * MS, 250_000);
+    assert_eq!(assert_safety(&s), 0);
+    let roots: Vec<[u8; 32]> = s.replicas.iter().map(|r| r.engine.state_root()).collect();
+    assert!(roots.windows(2).all(|w| w[0] == w[1]));
+    for r in &s.replicas {
+        assert!(r.engine.account_exists(40));
+        assert!(!r.engine.account_exists(41) && !r.engine.account_exists(43));
+        assert_eq!(r.engine.provisioned().len(), 1);
+        assert_eq!(r.config_held(), 0, "consumed records are dropped");
+    }
+    // It went in at or after its activation batch, exactly once.
+    let r = &s.replicas[0];
+    let carried: Vec<u64> = (r.log_base() + 1..=r.committed_seq())
+        .filter(|&q| r.batch(q).is_some_and(|b| !b.1.config.is_empty()))
+        .collect();
+    assert_eq!(carried.len(), 1);
+    assert!(carried[0] >= 6, "applied at batch {}", carried[0]);
+}
+
+#[test]
+fn followers_refuse_bad_or_withheld_config_records() {
+    let e = engine();
+    let ops = ops_keys();
+    let held: std::collections::BTreeMap<u64, SignedBookConfig> = Default::default();
+    let ok = provision_record(1, 40, 10, &[0, 2]);
+    assert!(config_valid(&e, Some(&ops), &held, &[ok.clone()], 10));
+    // Not yet due, without ops keys, tampered, under-signed, duplicated or out of order.
+    assert!(!config_valid(&e, Some(&ops), &held, &[ok.clone()], 9));
+    assert!(!config_valid(&e, None, &held, &[ok.clone()], 10));
+    let mut forged = ok.clone();
+    forged.provision.limits.max_order_qty += 1;
+    assert!(!config_valid(&e, Some(&ops), &held, &[forged], 10));
+    let mut dup_key = ok.clone();
+    dup_key.signatures[1] = dup_key.signatures[0];
+    assert!(!config_valid(&e, Some(&ops), &held, &[dup_key], 10));
+    assert!(!config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[provision_record(1, 40, 10, &[2])],
+        10
+    ));
+    let two = provision_record(2, 41, 10, &[0, 1]);
+    assert!(config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[ok.clone(), two.clone()],
+        10
+    ));
+    assert!(!config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[two.clone(), ok.clone()],
+        10
+    ));
+    assert!(!config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[ok.clone(), ok.clone()],
+        10
+    ));
+    let many: Vec<_> = (1..=MAX_CONFIG_PER_BATCH as u64 + 1)
+        .map(|i| provision_record(i, 40 + i as u32, 10, &[0, 1]))
+        .collect();
+    assert!(!config_valid(&e, Some(&ops), &held, &many, 10));
+    // Withholding: a held record may be left out until its grace runs out, not after.
+    let held: std::collections::BTreeMap<u64, SignedBookConfig> = [(1, ok.clone())].into();
+    assert!(config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[],
+        10 + CONFIG_GRACE_BATCHES - 1
+    ));
+    assert!(!config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[],
+        10 + CONFIG_GRACE_BATCHES
+    ));
+    assert!(config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &[ok.clone()],
+        10 + CONFIG_GRACE_BATCHES
+    ));
+    // A full body may leave it out.
+    let full: Vec<_> = (2..2 + MAX_CONFIG_PER_BATCH as u64)
+        .map(|i| provision_record(i, 40 + i as u32, 10, &[0, 1]))
+        .collect();
+    assert!(config_valid(
+        &e,
+        Some(&ops),
+        &held,
+        &full,
+        10 + CONFIG_GRACE_BATCHES
+    ));
+    // Once consumed, a record is refused again and no longer owed.
+    let mut e2 = e.clone();
+    ok.apply(&mut e2);
+    assert!(!config_valid(&e2, Some(&ops), &held, &[ok.clone()], 30));
+    assert!(config_valid(&e2, Some(&ops), &held, &[], 30));
 }

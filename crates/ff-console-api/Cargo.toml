@@ -24,6 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 [dev-dependencies]
 k256 = { workspace = true }
+ff-replica = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

@@ -19,7 +19,7 @@ contract Bridge {
 
     event DomainAdded(uint32 indexed domain, address token, uint256 index);
     event Deposited(uint64 indexed id, address indexed account, address token, uint32 domain, uint256 amount, bytes32 head);
-    event Registered(uint64 indexed id, address indexed account, uint32 handle, bytes32 tag, bytes32 head);
+    event Registered(uint64 indexed id, address indexed account, uint32 handle, bytes32 sigR, bytes32 sigS, bytes32 head);
     event PaidOut(address indexed to, uint32 domain, uint256 amount);
 
     struct Domain {
@@ -82,15 +82,16 @@ contract Bridge {
     }
 
     /// @notice Ask the neighborhood to bind `msg.sender` to account `handle`, so deposits held
-    ///         under this address (and later ones) credit that account. `tag` proves the
-    ///         account's invite for this sender; the neighborhood checks it and ignores a bad one.
-    ///         The entry joins the deposit chain (tag 0x13) and takes the next deposit id, so
-    ///         windows consume it in order like a deposit. It moves no funds.
-    function register(uint32 handle, bytes32 tag) external returns (uint64 id) {
+    ///         under this address (and later ones) credit that account. (`sigR`, `sigS`) is the
+    ///         account's invite-key signature (ed25519) over this sender and handle; the
+    ///         neighborhood checks it and ignores a bad one. The entry joins the deposit chain
+    ///         (tag 0x13) and takes the next deposit id, so windows consume it in order like a
+    ///         deposit. It moves no funds.
+    function register(uint32 handle, bytes32 sigR, bytes32 sigS) external returns (uint64 id) {
         id = ++depositCount;
-        depositHead = keccak256(abi.encodePacked(bytes1(0x13), depositHead, id, msg.sender, handle, tag));
+        depositHead = keccak256(abi.encodePacked(bytes1(0x13), depositHead, id, msg.sender, handle, sigR, sigS));
         depositIndexOf[depositHead] = id;
-        emit Registered(id, msg.sender, handle, tag, depositHead);
+        emit Registered(id, msg.sender, handle, sigR, sigS, depositHead);
     }
 
     function payout(address to, uint32 domain, uint256 amount) external {

@@ -67,6 +67,18 @@ pub enum ProposalKind {
     Family3Params {
         tenant: u32,
     },
+    /// Create book account `account` with these limits and an invite key (ed25519 public key).
+    /// Its owner binds their L1 address by registering with a signature from the invite key's
+    /// private half, which the operator hands over off-chain and never enters the console.
+    ProvisionAccount {
+        tenant: u32,
+        account: u32,
+        max_order_qty: u64,
+        max_notional: u64,
+        max_open_orders: u32,
+        #[serde(serialize_with = "crate::hex32")]
+        invite_key: [u8; 32],
+    },
 }
 
 impl ProposalKind {
@@ -78,7 +90,8 @@ impl ProposalKind {
             | Self::ModuleUpgrade { tenant, .. }
             | Self::ModuleRemove { tenant, .. }
             | Self::WithdrawScope { tenant, .. }
-            | Self::Family3Params { tenant } => *tenant,
+            | Self::Family3Params { tenant }
+            | Self::ProvisionAccount { tenant, .. } => *tenant,
         }
     }
 
@@ -133,6 +146,35 @@ impl ProposalKind {
                 out.push(7);
                 out.extend(tenant.to_be_bytes());
             }
+            Self::ProvisionAccount { .. } => {
+                self.book_provision()
+                    .expect("a provisioning kind")
+                    .encode(out);
+            }
+        }
+    }
+
+    /// The book's form of a `ProvisionAccount` (whose encoding the replicas hash).
+    pub fn book_provision(&self) -> Option<ff_book::governed::AccountProvision> {
+        match *self {
+            Self::ProvisionAccount {
+                tenant,
+                account,
+                max_order_qty,
+                max_notional,
+                max_open_orders,
+                invite_key,
+            } => Some(ff_book::governed::AccountProvision {
+                tenant,
+                account,
+                limits: ff_book::AccountLimits {
+                    max_order_qty,
+                    max_notional,
+                    max_open_orders,
+                },
+                invite_key,
+            }),
+            _ => None,
         }
     }
 }
@@ -226,6 +268,22 @@ pub fn verify_signed_config(
         return Err(SignedConfigError::BelowThreshold);
     }
     Ok(())
+}
+
+/// Book changes become the replicas' signed records: operators hand each to every replica
+/// (`Replica::offer_config`), and the book applies it in a batch at or after its activation.
+pub fn to_book_record(c: &SignedConfig) -> Option<ff_replica::config::SignedBookConfig> {
+    let provision = c.kind.book_provision()?;
+    Some(ff_replica::config::SignedBookConfig {
+        proposal_id: c.proposal_id,
+        activate_at_batch: c.activate_at_batch,
+        provision,
+        signatures: c
+            .signatures
+            .iter()
+            .map(|(i, s)| Some((*i, <[u8; 64]>::try_from(s.as_slice()).ok()?)))
+            .collect::<Option<Vec<_>>>()?,
+    })
 }
 
 /// Module changes become the runtime's `ConfigRecord`s (ff-strategy) so every replica switches

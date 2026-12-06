@@ -17,10 +17,11 @@
     "registration": {
       "account": "0x2323232323232323232323232323232323232323",
       "handle": 77,
-      "head": "0xd2b9c7a4e48229126a1ee2d0bc6b3c1e217522b6b63ab6872394cdda59d6c0f6",
+      "head": "0x48525f6517341bd115c4c6d46c289b1c99c4f2ac006c814c1eb9f7aff69add55",
       "id": 2,
       "prev": "0x8f69e4844b3a1b23e66693e6480eb73bce2f852c1f64b36aae4b04b89de146a2",
-      "tag": "0x3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"
+      "r": "0x3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "s": "0x4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
     },
     "withdrawal": {
       "account": "0x2222222222222222222222222222222222222222",

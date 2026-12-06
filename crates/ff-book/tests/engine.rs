@@ -1,6 +1,7 @@
+use ed25519_dalek::{Signer, SigningKey};
 use ff_book::{
-    registration_tag, AccountLimits, Engine, MarketCfg, RegisterRefusal, RejectReason, Status,
-    Verdict,
+    registration_message, AccountLimits, Engine, MarketCfg, ProvisionRefusal, RegisterRefusal,
+    RejectReason, Status, Verdict,
 };
 use ff_wire::{Kind, OrderType, Request, Side};
 
@@ -570,41 +571,56 @@ fn unclaimed_deposits_count_in_totals_and_revert_exactly() {
     assert_eq!(e.state_root(), held);
 }
 
+/// The invite key's signature registering `address` for account `a`.
+fn reg_sig(key: &SigningKey, address: &[u8; 20], a: u32) -> [u8; 64] {
+    key.sign(&registration_message(address, a)).to_bytes()
+}
+
+const LATE_LIMITS: AccountLimits = AccountLimits {
+    max_order_qty: 1_000,
+    max_notional: 1_000_000,
+    max_open_orders: 10,
+};
+
 #[test]
-fn registration_binds_with_a_valid_tag_and_moves_held_deposits() {
+fn registration_binds_with_the_invite_signature_and_moves_held_deposits() {
     let mut e = engine(0, 0);
     e.config_bridged_asset(BASE, [0x70; 20], 1);
     e.config_bridged_asset(QUOTE, [0x71; 20], 2);
-    // Account 20: provisioned with an invite, no balance and no settlement address.
-    e.config_account(
-        20,
-        AccountLimits {
-            max_order_qty: 1_000,
-            max_notional: 1_000_000,
-            max_open_orders: 10,
-        },
-    );
-    let secret = [0x5a; 32]; // ff:synthetic-begin
+    // ff:synthetic-begin
+    let invite = SigningKey::from_bytes(&[0x5a; 32]);
+    let other = SigningKey::from_bytes(&[0x5b; 32]);
     let owner = [0xd1; 20];
-    let thief = [0xd2; 20]; // ff:synthetic-end
-    e.config_invite(20, secret);
+    let thief = [0xd2; 20];
+    // ff:synthetic-end
+    // Account 20: provisioned with an invite key, no balance and no settlement address.
+    e.config_account(20, LATE_LIMITS);
+    e.config_invite(20, invite.verifying_key().to_bytes());
     // Held at the owner's address before registering, plus one amount that cannot fit a balance.
     assert!(e.hold_unclaimed(owner, BASE, 700));
     assert!(e.hold_unclaimed(owner, QUOTE, u128::from(u64::MAX) + 1));
     let totals = (e.total(BASE), e.total(QUOTE));
     let before = e.state_root();
     let mark = e.journal.producer_idx();
-    let tag = registration_tag(&secret, &owner, 20);
-    // A copied tag is worthless from another address, and a tag is bound to its account.
-    assert_eq!(e.register(thief, 20, &tag), Err(RegisterRefusal::BadTag));
+    let sig = reg_sig(&invite, &owner, 20);
+    // A copied signature is worthless from another address; another key's signature is refused;
+    // a signature is bound to its account.
     assert_eq!(
-        e.register(owner, 21, &registration_tag(&secret, &owner, 21)),
+        e.register(thief, 20, &sig),
+        Err(RegisterRefusal::BadSignature)
+    );
+    assert_eq!(
+        e.register(owner, 20, &reg_sig(&other, &owner, 20)),
+        Err(RegisterRefusal::BadSignature)
+    );
+    assert_eq!(
+        e.register(owner, 21, &reg_sig(&invite, &owner, 21)),
         Err(RegisterRefusal::NoInvite)
     );
     // An address already bound elsewhere cannot register.
     e.config_settlement_address(3, [0x33; 20]);
     assert_eq!(
-        e.register([0x33; 20], 20, &registration_tag(&secret, &[0x33; 20], 20)),
+        e.register([0x33; 20], 20, &reg_sig(&invite, &[0x33; 20], 20)),
         Err(RegisterRefusal::AddressBound)
     );
     assert_eq!(
@@ -612,7 +628,7 @@ fn registration_binds_with_a_valid_tag_and_moves_held_deposits() {
         before,
         "a refused registration changes nothing"
     );
-    assert_eq!(e.register(owner, 20, &tag), Ok(()));
+    assert_eq!(e.register(owner, 20, &sig), Ok(()));
     assert_eq!(e.account_of_address(&owner), Some(20));
     assert_eq!(e.settlement_address(20), Some(owner));
     assert_eq!(e.registered(), &[(20, owner)]);
@@ -624,7 +640,7 @@ fn registration_binds_with_a_valid_tag_and_moves_held_deposits() {
     assert_eq!((e.total(BASE), e.total(QUOTE)), totals);
     // Once bound, the account cannot register again (from any address).
     assert_eq!(
-        e.register(thief, 20, &registration_tag(&secret, &thief, 20)),
+        e.register(thief, 20, &reg_sig(&invite, &thief, 20)),
         Err(RegisterRefusal::AccountBound)
     );
     let bound = e.state_root();
@@ -648,6 +664,81 @@ fn registration_binds_with_a_valid_tag_and_moves_held_deposits() {
     assert_eq!(e.settlement_address(20), None);
     assert!(e.registered().is_empty());
     assert_eq!(e.unclaimed_of(&owner, BASE), 700);
-    assert_eq!(e.register(owner, 20, &tag), Ok(()));
+    assert_eq!(e.register(owner, 20, &sig), Ok(()));
     assert_eq!(e.state_root(), bound);
+}
+
+#[test]
+fn provisioning_records_create_accounts_once_and_revert_exactly() {
+    let mut e = engine(0, 0);
+    e.config_bridged_asset(BASE, [0x70; 20], 1);
+    let invite = SigningKey::from_bytes(&[0x5c; 32]); // ff:synthetic
+    let key = invite.verifying_key().to_bytes();
+    let root = e.state_root();
+    let mark = e.journal.producer_idx();
+    let bad_key = (0..=255u8)
+        .map(|b| [b; 32])
+        .find(|k| ed25519_dalek::VerifyingKey::from_bytes(k).is_err())
+        .expect("some byte pattern is not a curve point");
+    // Existing accounts, the fee account, handles outside the book and invalid keys create
+    // nothing; each record is still consumed (so leaders stop carrying it), once.
+    let refusals = [
+        (1, 3, key, ProvisionRefusal::AccountExists),
+        (2, FEE, key, ProvisionRefusal::BadHandle),
+        (3, 64, key, ProvisionRefusal::BadHandle),
+        (4, 30, bad_key, ProvisionRefusal::BadInviteKey),
+    ];
+    for (id, a, k, why) in refusals {
+        assert_eq!(e.provision(id, a, LATE_LIMITS, k), Err(why));
+    }
+    assert_eq!(
+        e.provision(1, 30, LATE_LIMITS, key),
+        Err(ProvisionRefusal::AlreadyApplied)
+    );
+    assert_eq!(e.provisioned().len(), 4);
+    assert!(e.provisioned().iter().all(|p| p.refused.is_some()));
+    assert_eq!(
+        e.register([0xd3; 20], 30, &[0; 64]),
+        Err(RegisterRefusal::NoInvite)
+    );
+    let refused = e.state_root();
+    assert_ne!(refused, root, "consumed records are part of the state root");
+    // Applied: the account exists with its limits and can register.
+    assert_eq!(e.provision(5, 30, LATE_LIMITS, key), Ok(()));
+    assert_eq!(
+        e.provision(5, 31, LATE_LIMITS, key),
+        Err(ProvisionRefusal::AlreadyApplied)
+    );
+    assert_eq!(
+        e.provision(6, 30, LATE_LIMITS, key),
+        Err(ProvisionRefusal::AccountExists)
+    );
+    assert_eq!(e.provisioned().len(), 6);
+    let provisioned = e.state_root();
+    let owner = [0xd3; 20]; // ff:synthetic
+    assert!(e.hold_unclaimed(owner, BASE, 50));
+    assert_eq!(e.register(owner, 30, &reg_sig(&invite, &owner, 30)), Ok(()));
+    assert_eq!(e.balance(30, BASE), (50, 0));
+    // Its limits apply: an order over the limit is refused.
+    let mut t = Trader { id: 30, nonce: 0 };
+    let big = t.req(Side::Sell, OrderType::Limit, Kind::New, 1_010, 1_001, 1);
+    assert_eq!(
+        e.apply(&big, Verdict::Valid).status,
+        Status::Rejected(RejectReason::QtyLimit)
+    );
+    // Revert removes the account, its invite and its binding; replay reaches the same roots.
+    e.revert_to(mark);
+    assert_eq!(e.state_root(), root);
+    assert!(e.provisioned().is_empty());
+    assert_eq!(
+        e.register(owner, 30, &reg_sig(&invite, &owner, 30)),
+        Err(RegisterRefusal::NoInvite)
+    );
+    for (id, a, k, why) in refusals {
+        assert_eq!(e.provision(id, a, LATE_LIMITS, k), Err(why));
+    }
+    assert_eq!(e.state_root(), refused);
+    assert_eq!(e.provision(5, 30, LATE_LIMITS, key), Ok(()));
+    assert!(e.provision(6, 30, LATE_LIMITS, key).is_err());
+    assert_eq!(e.state_root(), provisioned);
 }

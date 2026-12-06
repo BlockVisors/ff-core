@@ -20,23 +20,25 @@ pub struct Deposit {
 }
 
 /// A registration on the deposit chain: the caller (`Deposit::account`, proven by L1 as the
-/// sender) names the account handle it claims and the tag that proves the account's invite.
+/// sender) names the account handle it claims and carries the account's invite-key signature
+/// over (sender, handle), which proves the operator invited this address to this account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub handle: u32,
-    pub tag: [u8; 32],
+    /// ed25519 signature (R ‖ S), passed to `Bridge.register` as two bytes32 words.
+    pub sig: [u8; 64],
 }
 
 impl Deposit {
     /// A registration entry of the deposit chain.
-    pub fn registration(id: u64, account: Address, handle: u32, tag: [u8; 32]) -> Self {
+    pub fn registration(id: u64, account: Address, handle: u32, sig: [u8; 64]) -> Self {
         Self {
             id,
             account,
             token: [0; 20],
             domain: 0,
             amount: 0,
-            register: Some(Registration { handle, tag }),
+            register: Some(Registration { handle, sig }),
         }
     }
 }
@@ -57,7 +59,7 @@ pub fn deposit_next(head: &[u8; 32], d: &Deposit) -> [u8; 32] {
             &d.id.to_be_bytes(),
             &d.account,
             &r.handle.to_be_bytes(),
-            &r.tag,
+            &r.sig,
         ]);
     }
     keccak(&[

@@ -626,6 +626,7 @@ dependencies = [
 name = "ff-book"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "ff-types",
  "ff-wire",
  "sha2",
@@ -639,6 +640,7 @@ dependencies = [
  "ed25519-dalek",
  "ff-auth",
  "ff-control",
+ "ff-replica",
  "ff-settle",
  "ff-soak",
  "http-body-util",
@@ -658,6 +660,8 @@ name = "ff-control"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "ff-book",
+ "ff-replica",
  "ff-strategy",
  "rand_core 0.6.4",
  "serde",

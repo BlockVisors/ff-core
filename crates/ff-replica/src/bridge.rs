@@ -110,12 +110,16 @@ pub fn execute_body_with_verdicts(
     batch_time_ns: u64,
     memo: Option<&VerifyMemo>,
 ) -> (Vec<Outcome>, Vec<u8>) {
+    // Governed config first: an account provisioned here can register in the same batch.
+    for c in &body.config {
+        c.apply(engine);
+    }
     let mut b = engine.bridge();
     let before = b;
     for d in &body.deposits {
         if let Some(r) = &d.register {
             // A refused registration changes nothing but the chain cursor.
-            let _ = engine.register(d.account, r.handle, &r.tag);
+            let _ = engine.register(d.account, r.handle, &r.sig);
             b.deposit_head = deposit_next(&b.deposit_head, d);
             b.deposits_consumed = d.id;
             continue;

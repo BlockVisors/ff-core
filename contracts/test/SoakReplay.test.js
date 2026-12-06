@@ -122,7 +122,7 @@ describe("Soak replay on the local chain", function () {
         // Shares the deposit chain and its ids; moves no funds.
         const who = await actor(e.account);
         await at(e.t_ns);
-        await bridge.connect(who).register(e.handle, e.tag);
+        await bridge.connect(who).register(e.handle, "0x" + e.sig.slice(2, 66), "0x" + e.sig.slice(66));
         expect(await bridge.depositCount()).to.equal(BigInt(e.id));
         counts.register++;
       } else if (e.kind === "forced") {
@@ -296,8 +296,8 @@ async function exitDrill({ T, X, v, bridge, gov, tokens, actor, send, BOND }) {
         refused++;
       }
       prev = ethers.keccak256(ethers.solidityPacked(
-        ["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32"],
-        ["0x13", prev, id, d.account, d.handle, d.tag]));
+        ["bytes1", "bytes32", "uint64", "address", "uint32", "bytes"],
+        ["0x13", prev, id, d.account, d.handle, d.sig]));
       continue;
     }
     const head = ethers.keccak256(ethers.solidityPacked(

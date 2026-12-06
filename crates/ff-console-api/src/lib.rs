@@ -249,6 +249,7 @@ impl From<ControlError> for ApiError {
             | ControlError::UnknownTenant
             | ControlError::UnknownKey
             | ControlError::UnknownProposal => StatusCode::NOT_FOUND,
+            ControlError::BadInviteKey => StatusCode::BAD_REQUEST,
             _ => StatusCode::CONFLICT,
         };
         ApiError(code, format!("{e:?}"))
@@ -337,6 +338,38 @@ async fn proposals(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>,
     })))
 }
 
+/// Approved book changes as the replicas take them (`Replica::offer_config`): each record with
+/// the ops-key signatures that approved it. Operators hand every record to every replica; a
+/// replica checks the signatures against its own ops keys.
+async fn book_records(State(s): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    auth::console_user(&s, &h)?;
+    let c = s.control.lock().expect("lock");
+    let records: Vec<Value> = c
+        .signed_configs()
+        .iter()
+        .filter_map(ff_control::governance::to_book_record)
+        .map(|r| {
+            let p = r.provision;
+            json!({
+                "proposal_id": r.proposal_id,
+                "activate_at_batch": r.activate_at_batch,
+                "digest": hex(&r.digest()),
+                "provision": {
+                    "tenant": p.tenant, "account": p.account,
+                    "max_order_qty": p.limits.max_order_qty,
+                    "max_notional": p.limits.max_notional,
+                    "max_open_orders": p.limits.max_open_orders,
+                    "invite_key": hex(&p.invite_key),
+                },
+                "signatures": r.signatures.iter()
+                    .map(|(i, sig)| json!({"ops_key": i, "signature": hex(sig)}))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(redacted(json!({ "records": records })))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum KindReq {
@@ -369,6 +402,16 @@ pub enum KindReq {
     },
     Family3Params {
         tenant: u32,
+    },
+    /// Create a book account with limits and an invite public key (hex). The private half of
+    /// the invite key never reaches the console.
+    ProvisionAccount {
+        tenant: u32,
+        account: u32,
+        max_order_qty: u64,
+        max_notional: u64,
+        max_open_orders: u32,
+        invite_key: String,
     },
 }
 
@@ -420,6 +463,21 @@ impl KindReq {
                 enable,
             },
             Self::Family3Params { tenant } => ProposalKind::Family3Params { tenant },
+            Self::ProvisionAccount {
+                tenant,
+                account,
+                max_order_qty,
+                max_notional,
+                max_open_orders,
+                invite_key,
+            } => ProposalKind::ProvisionAccount {
+                tenant,
+                account,
+                max_order_qty,
+                max_notional,
+                max_open_orders,
+                invite_key: hex_to_32(&invite_key).ok_or_else(|| bad("invite_key"))?,
+            },
         })
     }
 }
@@ -676,6 +734,7 @@ pub fn app(state: Shared) -> Router {
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/tenants", get(tenants))
         .route("/api/v1/proposals", get(proposals).post(propose))
+        .route("/api/v1/book-records", get(book_records))
         .route("/api/v1/proposals/{id}/approve", post(approve))
         .route("/api/v1/proposals/{id}/reject", post(reject))
         .route("/api/v1/audit", get(audit))
