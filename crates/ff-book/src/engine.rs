@@ -23,7 +23,7 @@ pub struct MarketCfg {
     pub open: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccountLimits {
     pub max_order_qty: u64,
     pub max_notional: u64,
@@ -219,24 +219,51 @@ pub struct Engine {
     /// settlement side gives each an exit leaf at the depositing address.
     unclaimed: Vec<([u8; 20], u8, u128)>,
     unclaimed_index: std::collections::BTreeMap<([u8; 20], u8), usize>,
-    /// Invite secrets of accounts provisioned without a settlement address (governed
-    /// configuration, not part of the state root): an L1 registration from an address with
-    /// [`registration_tag`] of the secret binds that address to the account.
+    /// Invite public keys (ed25519) of accounts provisioned without a settlement address: an
+    /// L1 registration from an address, signed by the invite key over
+    /// [`registration_message`], binds that address to the account. Only public keys: the
+    /// book holds no secret.
     invites: std::collections::BTreeMap<u32, [u8; 32]>,
     /// Bindings made by registrations, in order: (account, address). Part of the state root.
     registered: Vec<(u32, [u8; 20])>,
+    /// Governed provisioning records consumed, in order (applied or refused). Part of the state
+    /// root.
+    provisioned: Vec<Provisioned>,
 }
 
-/// The tag an L1 registration carries: binds the account's invite secret to the registering
-/// address and the account, so a copied tag is worthless from any other address.
-pub fn registration_tag(secret: &[u8; 32], address: &[u8; 20], account: u32) -> [u8; 32] {
+/// An account provisioned by an approved config record ([`Engine::provision`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provisioned {
+    pub proposal_id: u64,
+    pub account: u32,
+    pub limits: AccountLimits,
+    pub invite_key: [u8; 32],
+    /// `None` when the account was created; otherwise why the record changed nothing else.
+    pub refused: Option<ProvisionRefusal>,
+}
+
+/// What an account's invite key signs to register `address` for `account`. Binding the
+/// address means a signature copied from the mempool is worthless from any other sender.
+pub fn registration_message(address: &[u8; 20], account: u32) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"ff-register/v1")
-        .chain_update(secret)
+        .chain_update(b"ff-register/v2")
         .chain_update(address)
         .chain_update(account.to_be_bytes())
         .finalize()
         .into()
+}
+
+/// Why a provisioning record created no account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProvisionRefusal {
+    /// The record was consumed before (nothing recorded again).
+    AlreadyApplied,
+    /// The handle is outside the book, or is the fee account.
+    BadHandle,
+    /// The account already exists.
+    AccountExists,
+    /// The invite key is not a valid ed25519 public key.
+    BadInviteKey,
 }
 
 /// Why a registration bound nothing.
@@ -248,8 +275,8 @@ pub enum RegisterRefusal {
     AccountBound,
     /// The address is already bound to an account.
     AddressBound,
-    /// The tag does not match the invite for this address and account.
-    BadTag,
+    /// The signature is not the invite key's over this address and account.
+    BadSignature,
 }
 
 type R<T> = Result<T, RejectReason>;
@@ -292,6 +319,7 @@ impl Engine {
             unclaimed_index: Default::default(),
             invites: Default::default(),
             registered: Vec::new(),
+            provisioned: Vec::new(),
         };
         e.accounts[fee_account as usize].exists = true;
         e
@@ -358,10 +386,10 @@ impl Engine {
         }
         self.l1_accounts.insert(address, a);
     }
-    /// Provisions account `a` for registration: an L1 registration carrying
-    /// [`registration_tag`] of `secret` binds the registering address to it. The operator hands
-    /// the secret to the account's owner off-chain.
-    pub fn config_invite(&mut self, a: u32, secret: [u8; 32]) {
+    /// Gives account `a` an invite key (genesis configuration; at runtime use
+    /// [`Engine::provision`]): an L1 registration signed by the key's owner over
+    /// [`registration_message`] binds the registering address to it.
+    pub fn config_invite(&mut self, a: u32, invite_key: [u8; 32]) {
         assert!(
             self.accounts[a as usize].exists,
             "configure the account first"
@@ -370,23 +398,78 @@ impl Engine {
             !self.l1_address.contains_key(&a),
             "account already has a settlement address"
         );
-        self.invites.insert(a, secret);
+        self.invites.insert(a, invite_key);
+    }
+    /// Whether account `a` exists.
+    pub fn account_exists(&self, a: u32) -> bool {
+        self.accounts.get(a as usize).is_some_and(|x| x.exists)
+    }
+    /// Provisioning records consumed, in order.
+    pub fn provisioned(&self) -> &[Provisioned] {
+        &self.provisioned
+    }
+    /// Whether the record of proposal `id` was consumed.
+    pub fn config_consumed(&self, id: u64) -> bool {
+        self.provisioned.iter().any(|p| p.proposal_id == id)
+    }
+    /// Applies an approved provisioning record (checked by the caller against the ops keys):
+    /// account `a` comes into existence with `limits` and the invite key, so a registration
+    /// can bind its owner's address. A record whose handle is not a free account slot, or whose
+    /// key is invalid, is consumed but creates nothing; one consumed before changes nothing at
+    /// all. Journaled: a speculative batch that carried it reverts exactly.
+    pub fn provision(
+        &mut self,
+        proposal_id: u64,
+        a: u32,
+        limits: AccountLimits,
+        invite_key: [u8; 32],
+    ) -> Result<(), ProvisionRefusal> {
+        if self.config_consumed(proposal_id) {
+            return Err(ProvisionRefusal::AlreadyApplied);
+        }
+        let refused = if a as usize >= self.accounts.len() || a == self.fee_account {
+            Some(ProvisionRefusal::BadHandle)
+        } else if self.accounts[a as usize].exists || self.invites.contains_key(&a) {
+            Some(ProvisionRefusal::AccountExists)
+        } else if ed25519_dalek::VerifyingKey::from_bytes(&invite_key).is_err() {
+            Some(ProvisionRefusal::BadInviteKey)
+        } else {
+            None
+        };
+        let mut r = rec(kind::B_PROVISION);
+        r.target_slot = a;
+        self.log(r);
+        self.provisioned.push(Provisioned {
+            proposal_id,
+            account: a,
+            limits,
+            invite_key,
+            refused,
+        });
+        if let Some(why) = refused {
+            return Err(why);
+        }
+        let x = &mut self.accounts[a as usize];
+        x.exists = true;
+        x.limits = limits;
+        self.invites.insert(a, invite_key);
+        Ok(())
     }
     /// Bindings made by registrations, in order: (account, address).
     pub fn registered(&self) -> &[(u32, [u8; 20])] {
         &self.registered
     }
-    /// Binds `address` (proven by L1 as the registration's sender) to account `a` if `tag`
-    /// matches `a`'s invite for that address and neither side is bound yet. Then moves every
+    /// Binds `address` (proven by L1 as the registration's sender) to account `a` if `sig` is
+    /// `a`'s invite key over [`registration_message`] and neither side is bound yet. Then moves every
     /// deposit held unclaimed at the address into the account (an amount that does not fit a
     /// balance stays held). All-or-nothing; journaled like any other write.
     pub fn register(
         &mut self,
         address: [u8; 20],
         a: u32,
-        tag: &[u8; 32],
+        sig: &[u8; 64],
     ) -> Result<(), RegisterRefusal> {
-        let secret = self.invites.get(&a).ok_or(RegisterRefusal::NoInvite)?;
+        let key = self.invites.get(&a).ok_or(RegisterRefusal::NoInvite)?;
         if !self.accounts.get(a as usize).is_some_and(|x| x.exists) {
             return Err(RegisterRefusal::NoInvite);
         }
@@ -396,8 +479,15 @@ impl Engine {
         if self.l1_accounts.contains_key(&address) {
             return Err(RegisterRefusal::AddressBound);
         }
-        if registration_tag(secret, &address, a) != *tag {
-            return Err(RegisterRefusal::BadTag);
+        let signed = ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|k| {
+            k.verify_strict(
+                &registration_message(&address, a),
+                &ed25519_dalek::Signature::from_bytes(sig),
+            )
+            .is_ok()
+        });
+        if !signed {
+            return Err(RegisterRefusal::BadSignature);
         }
         let mut r = rec(kind::B_BIND);
         r.target_slot = a;
@@ -588,6 +678,7 @@ impl Engine {
             unclaimed_index: self.unclaimed_index.clone(),
             invites: self.invites.clone(),
             registered: self.registered.clone(),
+            provisioned: self.provisioned.clone(),
         })
     }
 
@@ -656,6 +747,18 @@ impl Engine {
                 h.update(addr);
                 h.update([*asset]);
                 h.update(amount.to_be_bytes());
+            }
+        }
+        if !self.provisioned.is_empty() {
+            h.update(b"ff-book-provisioned/v1");
+            for p in &self.provisioned {
+                h.update(p.proposal_id.to_be_bytes());
+                h.update(p.account.to_be_bytes());
+                h.update(p.limits.max_order_qty.to_be_bytes());
+                h.update(p.limits.max_notional.to_be_bytes());
+                h.update(p.limits.max_open_orders.to_be_bytes());
+                h.update(p.invite_key);
+                h.update([p.refused.map_or(0, |w| w as u8 + 1)]);
             }
         }
         if !self.registered.is_empty() {
@@ -843,6 +946,16 @@ impl Engine {
                     } else {
                         self.unclaimed[i].2 =
                             (u128::from(r.fill_qty) << 64) | u128::from(r.prior_remaining);
+                    }
+                }
+                kind::B_PROVISION => {
+                    let p = self.provisioned.pop().expect("provisioning record");
+                    debug_assert_eq!(p.account, r.target_slot);
+                    if p.refused.is_none() {
+                        self.invites.remove(&p.account);
+                        let x = &mut self.accounts[p.account as usize];
+                        x.exists = false;
+                        x.limits = AccountLimits::default();
                     }
                 }
                 kind::B_BIND => {

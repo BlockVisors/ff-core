@@ -16,12 +16,13 @@
 //! ordered tree with bounded recentering is a Phase 1 follow-up (out-of-window prices are rejected).
 
 mod engine;
+pub mod governed;
 mod idmap;
 pub mod journal;
 
 pub use engine::Verdict;
 pub use engine::{
-    registration_tag, AccountLimits, BridgeState, Engine, FillInfo, MarketCfg, Outcome,
-    RegisterRefusal, RejectReason, Status, ASSETS,
+    registration_message, AccountLimits, BridgeState, Engine, FillInfo, MarketCfg, Outcome,
+    ProvisionRefusal, Provisioned, RegisterRefusal, RejectReason, Status, ASSETS,
 };
 pub use journal::Journal;

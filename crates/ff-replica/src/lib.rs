@@ -22,6 +22,7 @@
 
 pub mod attest;
 pub mod bridge;
+pub mod config;
 pub mod gateway;
 pub mod memo;
 pub mod msg;

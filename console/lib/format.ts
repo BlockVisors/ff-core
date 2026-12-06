@@ -57,6 +57,8 @@ export function proposalLabel(kind: Record<string, Record<string, unknown>>): st
       return `Module remove · market ${b.market}`;
     case "WithdrawScope":
       return `Withdrawal scope ${b.enable ? "ON" : "OFF"} · key ${b.key_id}`;
+    case "ProvisionAccount":
+      return `New account ${b.account} with invite key ${shortHash(String(b.invite_key))} · tenant ${b.tenant}`;
     default:
       return name;
   }

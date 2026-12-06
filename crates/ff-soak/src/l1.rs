@@ -47,10 +47,10 @@ impl L1Bridge {
         })
     }
 
-    /// `register(handle, tag)` from `account` at `now_ns`: a registration entry on the deposit
+    /// `register(handle, r, s)` from `account` at `now_ns`: a registration entry on the deposit
     /// chain, taking the next deposit id.
-    pub fn register(&self, now_ns: u64, account: Address, handle: u32, tag: [u8; 32]) -> Deposit {
-        self.push(now_ns, |id| Deposit::registration(id, account, handle, tag))
+    pub fn register(&self, now_ns: u64, account: Address, handle: u32, sig: [u8; 64]) -> Deposit {
+        self.push(now_ns, |id| Deposit::registration(id, account, handle, sig))
     }
 
     fn push(&self, now_ns: u64, make: impl FnOnce(u64) -> Deposit) -> Deposit {

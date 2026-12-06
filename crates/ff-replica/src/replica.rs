@@ -137,6 +137,10 @@ pub struct Replica {
     l1: Option<std::sync::Arc<dyn crate::bridge::L1View>>,
     /// Signed requests whose digests a client queued (or may queue) for forced inclusion.
     forced_held: BTreeMap<[u8; 32], SignedRequest>,
+    /// Ops keys that sign governed config records; `None`: no records accepted.
+    ops: Option<crate::config::OpsKeys>,
+    /// Signed config records offered to this replica, by proposal id, until consumed.
+    config_held: BTreeMap<u64, crate::config::SignedBookConfig>,
     pub engine: Engine,
     pub epoch: u64,
     log: Vec<(BatchHeader, BatchBody, Qc)>,
@@ -255,6 +259,8 @@ impl Replica {
             attestor: None,
             l1: None,
             forced_held: BTreeMap::new(),
+            ops: None,
+            config_held: BTreeMap::new(),
             engine,
             epoch: 0,
             log: Vec::new(),
@@ -398,6 +404,37 @@ impl Replica {
         }
     }
 
+    /// Sets the ops keys that sign governed config records. Without them the replica proposes
+    /// no records and refuses bodies that carry any.
+    pub fn set_ops_keys(&mut self, ops: crate::config::OpsKeys) {
+        self.ops = Some(ops);
+    }
+
+    /// Hands the replica a signed config record (from the control plane). Kept until a
+    /// committed batch consumes it. Ignored unless signed by the threshold of the ops keys, or
+    /// once [`crate::config::CONFIG_HELD_MAX`] are held. Returns whether it is held.
+    pub fn offer_config(&mut self, c: crate::config::SignedBookConfig) -> bool {
+        let ok = self.ops.as_ref().is_some_and(|o| c.verify(o))
+            && !self.engine.config_consumed(c.proposal_id)
+            && self.config_held.len() < crate::config::CONFIG_HELD_MAX;
+        if ok {
+            self.config_held.insert(c.proposal_id, c);
+        }
+        ok
+    }
+
+    /// Number of config records this replica holds.
+    pub fn config_held(&self) -> usize {
+        self.config_held.len()
+    }
+
+    fn ready_config(&self, seq: u64) -> Vec<crate::config::SignedBookConfig> {
+        if self.ops.is_none() {
+            return Vec::new();
+        }
+        crate::config::next_config(&self.engine, &self.config_held, seq)
+    }
+
     /// Number of forced requests this replica holds.
     pub fn forced_held(&self) -> usize {
         self.forced_held.len()
@@ -476,7 +513,11 @@ impl Replica {
                 v.confirmed_deposit(self.engine.bridge().deposits_consumed + 1, now)
                     .is_some()
             });
-            if !self.mempool.is_empty() || deposits_waiting || !self.ready_forced(now).is_empty() {
+            if !self.mempool.is_empty()
+                || deposits_waiting
+                || !self.ready_forced(now).is_empty()
+                || !self.ready_config(self.committed_seq() + 1).is_empty()
+            {
                 self.propose(None, now, out);
             }
         }
@@ -540,12 +581,14 @@ impl Replica {
                     None => Vec::new(),
                 };
                 let forced = self.ready_forced(now);
+                let config = self.ready_config(self.committed_seq() + 1);
                 (
                     BatchBody {
                         requests: reqs,
                         skipped,
                         deposits,
                         forced,
+                        config,
                     },
                     now,
                 )
@@ -843,6 +886,15 @@ impl Replica {
         ) {
             return bad(self, "forced");
         }
+        if !crate::config::config_valid(
+            &self.engine,
+            self.ops.as_ref(),
+            &self.config_held,
+            &body.config,
+            header.batch_seq,
+        ) {
+            return bad(self, "config");
+        }
         if !header.neighbor_refs.is_empty() {
             return bad(self, "neighbor_refs must be empty in v1");
         }
@@ -998,6 +1050,9 @@ impl Replica {
         }
         for f in &body.forced {
             self.forced_held.remove(&f.entry.digest);
+        }
+        for c in &body.config {
+            self.config_held.remove(&c.proposal_id);
         }
         // Publisher: LOCALLY_FINAL receipts only for committed batches (at or below commit_idx).
         let qh = qc.hash();

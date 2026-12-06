@@ -53,6 +53,20 @@ fn short_soak_holds_every_invariant() {
         (4, 4, 1, 3),
         "{g:?}"
     );
+    // Governed provisioning: the late accounts come from 2-of-3 signed records, a record for an
+    // existing account is consumed without effect, an under-signed one is held by no replica.
+    let c = &b.config;
+    assert_eq!(
+        (
+            c.offered,
+            c.offers_refused,
+            c.consumed,
+            c.accounts_created,
+            c.refused
+        ),
+        (5, 1, 4, 3, 1),
+        "{c:?}"
+    );
     // Strict sequential nonces: a skipped or invalid request rejects whatever that client already
     // had in flight behind it. The client model resyncs; the share stays bounded.
     assert!(

@@ -366,11 +366,72 @@ dg's choice after the follow-up above. A deposit held unclaimed no longer needs 
 The short golden trace in CI covers the copied tag, the owner's registration, the repeat and the bound address (4 registrations, 1 bound), and also ends with zero reserves.
 
 **Open items.**
-- `config_invite` is a configuration call, like `config_settlement_address`. The governed console path has no proposal kind for it yet, so provisioning an invited account at runtime still needs that wiring.
-- The invite secret sits in each replica's configuration. In the pilot it should come from the sealed store, like other operator secrets.
+- `config_invite` is a configuration call, like `config_settlement_address`. The governed console path has no proposal kind for it yet, so provisioning an invited account at runtime still needs that wiring. (Done in the next follow-up.)
+- The invite secret sits in each replica's configuration. In the pilot it should come from the sealed store, like other operator secrets. (Superseded in the next follow-up: invites became public keys.)
 - Anyone can send registrations for the price of gas. Like small deposits, they take deposit-chain slots (at most `MAX_DEPOSITS_PER_BATCH` per batch). A bond or a minimum fee is possible if this becomes a problem.
 - An address that never registers still recovers its deposits only in Exit Mode, through its leaf.
 
 Tests: 186 Rust tests (new: `registration_binds_with_a_valid_tag_and_moves_held_deposits`), 34 contract tests (new: registrations join the deposit chain and cannot be reclaimed) and 9 TypeScript tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/registration-soak-300s.json`, `docs/evidence/registration-replay-300s.json`.
+
+## Follow-up: governed account invites (2026-12-06)
+
+dg's choice after the follow-up above, whose main open item was that invites could only be set as genesis configuration. Accounts can now be provisioned at runtime through an approved console proposal. The proposal reaches the book through a new replicated config path.
+
+**Invites are now public keys.** The previous change used a shared invite secret, which would have to sit in each replica's configuration. That is replaced, before anything shipped, with an invite key pair:
+
+- The proposal names the account, its limits and the invite's ed25519 public key.
+- The operator hands the private half to the account's owner off-chain.
+- The owner calls `Bridge.register(handle, sigR, sigS)` from their deposit address, with a signature by the invite key over (sender, handle).
+
+No secret is in the proposal, the console, the audit log, the replicas or the book. As before, a signature copied from the mempool is worthless when sent from another address. Measured gas for `register`: 58,312.
+
+**The path from approval to the book.**
+- **Control plane (`ff-control`).** New proposal kind `ProvisionAccount` (tenant, account, limits, invite key). It is approved by 2 of 3 ops keys like every other kind. The control plane refuses an invalid key, and a second live proposal for the same account. Activation records the account and its public key on the tenant. `to_book_record` turns an approved proposal into the record the replicas take. Its digest is the proposal digest the approvers signed, and a test checks the two are byte-identical.
+- **Console API.** The `provision_account` kind can be proposed. `GET /api/v1/book-records` (behind a session) serves every approved record with its signatures, for operators to hand to the replicas. The proposal list labels the new kind.
+- **Replicas (`ff-replica::config`).** `Replica::offer_config` holds a record only if it is signed by the threshold of the replica's own ops keys. A leader puts held records that have reached their activation batch into the batch body, at most 4 per batch.
+- **Follower checks.** A follower refuses a body whose records are under-signed, tampered with, not yet due, already consumed, repeated or out of order. It also refuses a body that leaves out a record it holds once that record is 16 batches past activation and the body has room, so a leader cannot hold a change back. Records are part of the batch hash and the batch chain commitment.
+- **Book (`Engine::provision`).** Execution applies records first, before deposits. Each record is consumed exactly once, and the account exists from that batch on, with its limits and invite key. A record for an existing account, the fee account, a handle outside the book or an invalid key is still consumed, so leaders stop carrying it, but it creates nothing. Everything is journaled, reverts exactly, and is part of the state root.
+
+**Soak.** The late accounts no longer exist at genesis. At 0.5 s, five records go to every replica:
+- three 2-of-3 records that create the late accounts;
+- one 2-of-3 record for an existing trader, which is consumed without effect;
+- one under-signed record, which every replica refuses to hold.
+
+A new counter, `config_mismatch`, checks:
+- that each expected record is consumed once, never before its activation batch, with the expected effect;
+- that no record arrives that the harness did not expect;
+- that every record is consumed within its grace window.
+
+Registrations then work as before. They are now signed by the invite keys, and the harness also requires the account to exist.
+
+**Result.** 303-second soak (seed 0x5eed), replayed on the contracts, then Exit Mode at window 249:
+
+| Measure | Result |
+| --- | ---: |
+| Soak: requests committed, windows accepted, invariant counters | 4,988,246, 249 of 250, all 23 zero |
+| Records offered / refused at offer / consumed / accounts created / consumed without effect | 5 / 1 / 4 / 3 / 1 |
+| Batches between activation and the batch that consumed each record (most) | 0 |
+| Registrations sent / bound / refused | 6 / 3 / 3 |
+| Held deposits moved into registered accounts | 4,481 (domain 1), 3,655,597 (domain 2) |
+| Contract replay | all 249 windows accepted with matching state; 6 registrations replayed |
+| Exit claims / deposits reclaimed / forged or replayed attempts refused | 50 / 27 / 10 |
+| **Bridge reserves left in each domain** | **0** |
+
+**Open items.**
+- Operators still carry the records from the console to the replicas by hand. In the pilot the replicas should fetch `book-records` themselves, or receive them through the deployment pipeline.
+- The ops keys a replica checks against are set at start-up (`set_ops_keys`). Rotating them follows the same timelock as the settlement keys, and is not built here.
+- Only provisioning has a book record so far. Other book configuration, such as markets, limits and bridged assets, can use the same path when needed.
+- An activation batch is a lower bound. A record applies in the first batch at or after it whose leader holds it. In the soak that was always the activation batch itself.
+
+Tests: 191 Rust tests and 34 contract tests pass. New Rust tests:
+- `provisioning_records_create_accounts_once_and_revert_exactly`
+- `signed_config_records_provision_accounts_on_every_replica_at_their_batch`
+- `followers_refuse_bad_or_withheld_config_records`
+- `provisioning_proposals_become_book_records_the_replicas_verify`
+- `provisioning_proposal_becomes_a_verified_book_record`
+
+The registration test now uses signatures. 9 TypeScript tests pass, and the console typechecks. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+Evidence: `docs/evidence/governed-invites-soak-300s.json`, `docs/evidence/governed-invites-replay-300s.json`.

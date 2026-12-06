@@ -95,6 +95,8 @@ pub struct Tenant {
     pub family1: Family1Settings,
     /// market -> (module hash hex, vault account).
     pub modules: BTreeMap<u32, (String, u32)>,
+    /// Book accounts provisioned by activated proposals: account -> invite public key hex.
+    pub accounts: BTreeMap<u32, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +118,10 @@ pub enum ControlError {
     WrongOpsKey,
     BadSignature,
     NotPending,
+    /// A provisioning proposal's invite key is not a valid ed25519 public key.
+    BadInviteKey,
+    /// Another live proposal already provisions this account.
+    AccountAlreadyProposed,
 }
 
 pub struct Control {
@@ -227,6 +233,7 @@ impl Control {
                     disposition: QuarantineDisposition::DelayReinspect,
                 },
                 modules: BTreeMap::new(),
+                accounts: BTreeMap::new(),
             },
         );
         self.audit.append(
@@ -366,6 +373,24 @@ impl Control {
         if let ProposalKind::WithdrawScope { key_id, tenant, .. } = &kind {
             if !matches!(self.keys.get(key_id), Some(k) if k.tenant == *tenant) {
                 return Err(ControlError::UnknownKey);
+            }
+        }
+        if let ProposalKind::ProvisionAccount {
+            account,
+            invite_key,
+            ..
+        } = &kind
+        {
+            if VerifyingKey::from_bytes(invite_key).is_err() {
+                return Err(ControlError::BadInviteKey);
+            }
+            let taken = self.tenants.values().any(|t| t.accounts.contains_key(account))
+                || self.proposals.values().any(|p| {
+                    matches!(p.status, ProposalStatus::Pending | ProposalStatus::Approved)
+                        && matches!(p.kind, ProposalKind::ProvisionAccount { account: a, .. } if a == *account)
+                });
+            if taken {
+                return Err(ControlError::AccountAlreadyProposed);
             }
         }
         if activate_at_batch < self.committed_batch + self.min_lead_batches {
@@ -555,6 +580,17 @@ impl Control {
                     } else {
                         k.scopes.remove(&Scope::Withdraw);
                     }
+                }
+            }
+            ProposalKind::ProvisionAccount {
+                tenant,
+                account,
+                invite_key,
+                ..
+            } => {
+                if let Some(t) = self.tenants.get_mut(&tenant) {
+                    t.accounts
+                        .insert(account, format!("0x{}", hex(&invite_key)));
                 }
             }
             ProposalKind::Family3Params { .. } => unreachable!("refused at propose"),
