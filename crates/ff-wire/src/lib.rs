@@ -120,6 +120,28 @@ impl Request {
         o
     }
 
+    /// Inverse of [`Request::encode`]: `None` unless `b` is exactly one v2 request with valid
+    /// enum bytes.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != ENCODED_LEN || b[0] != REQUEST_FORMAT {
+            return None;
+        }
+        let u32_at = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().expect("4 bytes"));
+        let u64_at = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        Some(Self {
+            trader_handle: u32_at(1),
+            nonce: u64_at(5),
+            market_id: u32_at(13),
+            side: Side::from_u8(b[17])?,
+            order_type: OrderType::from_u8(b[18])?,
+            kind: Kind::from_u8(b[19])?,
+            price_ticks: u64_at(20),
+            qty: u64_at(28),
+            client_ref: u64_at(36),
+            expires_at_ns: u64_at(44),
+        })
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         Sha256::new()
             .chain_update(DOMAIN)

@@ -477,3 +477,40 @@ Tests: 194 Rust tests and 34 contract tests pass. New Rust tests:
 fmt, clippy (no new warnings) and the guardrail lint are clean.
 
 Evidence: `docs/evidence/feed-soak-300s.json`, `docs/evidence/feed-replay-300s.json`.
+
+## Follow-up: a replica runs as its own process (2026-12-06)
+
+**What changed.** A new crate, `ff-node`, runs one replica as a process: `ff-node <config.json>`. Until now replicas only ran inside the simulator.
+
+- **Peer messages.** `ff-node::codec` encodes every replica message on the wire (`ff-peer/v1`). It is big-endian with counted lists. Decoding is strict: unknown tags, bad enum bytes, counts the frame cannot hold, and trailing bytes are all refused, and nothing is allocated from a forged count. Frames are capped at 32 MiB. Long sync responses go out as ordered frames of 64 batches.
+- **Peer links.** Each node dials every peer and writes only on the links it dialed. The dialer proves its replica id by signing the acceptor's fresh challenge, the network id and both ids with its vote key. The network id is the genesis state root, so nodes built from different genesis books refuse each other. Everything read on an accepted link is attributed to that peer, which is what the replica's `from` relies on.
+- **Event loop.** One task owns the replica. It handles peer messages, ticks every millisecond on wall-clock time, and routes what the replica sends. A full send queue drops the message, which the protocol already tolerates.
+- **Record feed.** The node polls the console's replica feed with the PR 27 fetcher and hands accepted records to the replica. Refused responses and unreachable polls are counted.
+- **API.** Loopback only (a non-loopback address is refused at load). `POST /v1/requests` takes a 148-byte signed request and checks its signature. `GET /v1/status` returns epoch, committed sequence and root, mempool, held and consumed records, and feed counters, with no secrets.
+- **Configuration.** One JSON file per node: id, addresses, peers' public vote keys, the genesis book (markets and bridged assets; accounts come from governed records), ops public keys and threshold, and the feed. The vote key and the feed token are read from files the configuration names. Load errors name the field or file, never its contents. A key that does not match the node's own entry in `peers` is refused.
+
+**How it was checked.**
+- The codec round-trips every message of a 4-replica simulator run with a silent leader and a partition: proposals, votes, QCs, view changes, checkpoints and sync responses. Hand-built messages use every field: deposits, registrations, forced items and governed records. Every truncation, every flipped byte and a trailing byte are refused without a panic.
+- A 4-node cluster on loopback:
+  - Each node fetches the three records from its feed, and batch 1 applies them on all four. Node 3's feed alters a record once; that response is refused whole and the next poll is accepted.
+  - Client requests submitted to every node commit with equal roots.
+  - The current leader is stopped. The other three change view and keep committing.
+  - The stopped node restarts from genesis, with no state kept, and catches up from its peers' logs to the same root and the same consumed records.
+- Handshakes are refused for an impostor key, another genesis book, and a node claiming to be its own peer. The API refuses a bad signature. Configuration refuses a public API address and a mismatched key, without printing the key.
+- Four real `ff-node` processes started from JSON configurations, linked up and reported the same genesis root.
+
+**Open items.**
+- **No persistence.** A restarted node replays the whole log from its peers. Nodes therefore keep their whole log (`retain_batches` unlimited), and memory grows with it. Snapshots on disk and checkpoint transfer between processes are needed before long runs; the node logs when a peer asks for a checkpoint.
+- **Links authenticate but do not encrypt.** Replica traffic carries no secrets, but it should run on a private network until TLS or Noise is added.
+- **No L1 view yet.** Nodes take no deposits, registrations or forced entries. Wiring each node to its own L1 node (local Hardhat) is the next piece for the bridge flows.
+- **Clients submit to every node**, as the simulator's gateway does. Request forwarding between nodes is not built.
+- **No measurements.** No latency or throughput figures were measured. Targets stay targets until measured on reference hardware.
+
+Tests: 199 Rust tests pass. New tests:
+- `every_message_of_a_replica_run_round_trips`
+- `malformed_frames_are_refused_without_panicking`
+- `long_sync_responses_go_out_in_ordered_frames`
+- `four_nodes_fetch_records_commit_and_recover_a_restarted_node`
+- `peers_that_cannot_prove_their_key_or_network_are_refused`
+
+fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.

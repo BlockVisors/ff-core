@@ -1,0 +1,430 @@
+//! Four `ff-node` replicas on loopback: they fetch governed records, refuse a lying feed,
+//! commit client requests, keep going with one node down, and a node restarted from genesis
+//! catches up from its peers. Also: the peer handshake refuses impostors.
+// ff:synthetic-begin (test keys, ports and values)
+
+use ed25519_dalek::{Signer, SigningKey as EdKey};
+use ff_book::governed::AccountProvision;
+use ff_book::AccountLimits;
+use ff_node::node::{
+    encode_signed_request, start_with, FeedSettings, GenesisConfig, Loaded, MarketSpec, NodeConfig,
+    NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status,
+};
+use ff_replica::config::SignedBookConfig;
+use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
+use k256::ecdsa::SigningKey;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+
+fn vote_key(i: u32) -> SigningKey {
+    SigningKey::from_slice(&[i as u8 + 1; 32]).unwrap()
+}
+fn ops_key(i: u8) -> EdKey {
+    EdKey::from_bytes(&[200 + i; 32])
+}
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn record(id: u64, account: u32, signers: &[u8]) -> SignedBookConfig {
+    let mut c = SignedBookConfig {
+        proposal_id: id,
+        activate_at_batch: 1,
+        provision: AccountProvision {
+            tenant: 1,
+            account,
+            limits: AccountLimits {
+                max_order_qty: 1_000,
+                max_notional: 1 << 40,
+                max_open_orders: 50,
+            },
+            invite_key: EdKey::from_bytes(&[account as u8 + 50; 32])
+                .verifying_key()
+                .to_bytes(),
+        },
+        signatures: vec![],
+    };
+    let d = c.digest();
+    c.signatures = signers
+        .iter()
+        .map(|&i| (i, ops_key(i).sign(&d).to_bytes()))
+        .collect();
+    c
+}
+
+fn records() -> Vec<SignedBookConfig> {
+    vec![
+        record(1, 1, &[0, 2]),
+        record(2, 2, &[1, 2]),
+        record(3, 3, &[0, 1]),
+    ]
+}
+
+/// A stand-in for the console's replica feed. When `lie` is set, the first response alters one
+/// record's limits (its signatures no longer match) and the feed is honest afterwards.
+async fn feed_server(lie: bool) -> (SocketAddr, Arc<AtomicU64>) {
+    use axum::{extract::Query, routing, Json, Router};
+    #[derive(serde::Deserialize)]
+    struct Q {
+        after: u64,
+    }
+    let served = Arc::new(AtomicU64::new(0));
+    let lying = Arc::new(AtomicBool::new(lie));
+    let s2 = served.clone();
+    let app = Router::new().route(
+        "/api/v1/replica/book-records",
+        routing::get(move |Query(q): Query<Q>| {
+            let served = s2.clone();
+            let lying = lying.clone();
+            async move {
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut v: Vec<_> = records()
+                    .into_iter()
+                    .filter(|r| r.proposal_id > q.after)
+                    .collect();
+                if lying.swap(false, Ordering::SeqCst) && !v.is_empty() {
+                    v[0].provision.limits.max_order_qty += 1;
+                }
+                Json(ff_config_feed::wire::encode_feed(&v))
+            }
+        }),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (a, served)
+}
+
+struct Cluster {
+    dir: std::path::PathBuf,
+    /// Held for the whole test, so a stopped node's ports stay reserved for its restart.
+    peer_listeners: Vec<std::net::TcpListener>,
+    api_listeners: Vec<std::net::TcpListener>,
+    peer_addrs: Vec<SocketAddr>,
+    api_addrs: Vec<SocketAddr>,
+    feeds: Vec<SocketAddr>,
+}
+
+impl Cluster {
+    async fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ff-node-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bind = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        };
+        let peer_listeners: Vec<_> = (0..4).map(|_| bind()).collect();
+        let api_listeners: Vec<_> = (0..4).map(|_| bind()).collect();
+        let peer_addrs = peer_listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap())
+            .collect();
+        let api_addrs = api_listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap())
+            .collect();
+        let mut feeds = vec![];
+        for i in 0..4 {
+            feeds.push(feed_server(i == 3).await.0);
+        }
+        std::fs::write(dir.join("feed.token"), "synthetic-feed-token\n").unwrap();
+        for i in 0..4u32 {
+            std::fs::write(
+                dir.join(format!("vote-{i}.key")),
+                hex(&vote_key(i).to_bytes()),
+            )
+            .unwrap();
+        }
+        Self {
+            dir,
+            peer_listeners,
+            api_listeners,
+            peer_addrs,
+            api_addrs,
+            feeds,
+        }
+    }
+
+    fn config(&self, i: u32) -> NodeConfig {
+        NodeConfig {
+            id: i,
+            peer_listen: self.peer_addrs[i as usize].to_string(),
+            api_listen: self.api_addrs[i as usize].to_string(),
+            peers: (0..4u32)
+                .map(|p| PeerConfig {
+                    addr: self.peer_addrs[p as usize].to_string(),
+                    vote_key: hex(&vote_key(p).verifying_key().to_sec1_bytes()),
+                })
+                .collect(),
+            key_file: self.dir.join(format!("vote-{i}.key")).display().to_string(),
+            genesis: genesis(),
+            replica: ReplicaParams {
+                batch_max: 64,
+                t_vc_ms: 300,
+                max_skew_ms: 500,
+                checkpoint_every: 10,
+            },
+            ops: OpsConfig {
+                keys: (0..3)
+                    .map(|k| hex(ops_key(k).verifying_key().as_bytes()))
+                    .collect(),
+                threshold: 2,
+            },
+            feed: Some(FeedSettings {
+                base_url: format!("http://{}", self.feeds[i as usize]),
+                token_file: self.dir.join("feed.token").display().to_string(),
+                allow_http_loopback: true,
+                poll_ms: 100,
+            }),
+        }
+    }
+
+    async fn start(&self, i: u32) -> NodeHandle {
+        let l: Loaded = self.config(i).load().expect("valid config");
+        let take = |l: &std::net::TcpListener| {
+            TcpListener::from_std(l.try_clone().expect("clone listener")).expect("tokio listener")
+        };
+        start_with(
+            l,
+            take(&self.peer_listeners[i as usize]),
+            take(&self.api_listeners[i as usize]),
+        )
+    }
+}
+
+fn genesis() -> GenesisConfig {
+    GenesisConfig {
+        max_accounts: 64,
+        max_orders: 4096,
+        journal_cap: 1 << 16,
+        fee_account: 0,
+        markets: vec![MarketSpec {
+            base: 0,
+            quote: 1,
+            window_lo: 1_000,
+            window: 256,
+            band_ticks: 0,
+            maker_bps: 2,
+            taker_bps: 5,
+            open: true,
+        }],
+        bridged_assets: vec![],
+    }
+}
+
+async fn status(http: &reqwest::Client, a: SocketAddr) -> Option<Status> {
+    http.get(format!("http://{a}/v1/status"))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+async fn wait_for<F: Fn(&[Status]) -> bool>(
+    http: &reqwest::Client,
+    addrs: &[SocketAddr],
+    what: &str,
+    f: F,
+) -> Vec<Status> {
+    let t = Instant::now();
+    loop {
+        let mut v = vec![];
+        for a in addrs {
+            if let Some(s) = status(http, *a).await {
+                v.push(s);
+            }
+        }
+        if v.len() == addrs.len() && f(&v) {
+            return v;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "timed out: {what}: {v:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn agree(v: &[Status]) -> bool {
+    v.iter()
+        .all(|s| s.committed_seq == v[0].committed_seq && s.committed_root == v[0].committed_root)
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+fn order(trader: u32, nonce: u64) -> SignedRequest {
+    SignedRequest::sign(
+        Request {
+            trader_handle: trader,
+            nonce,
+            market_id: 0,
+            side: if nonce % 2 == 0 {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            order_type: OrderType::Limit,
+            kind: Kind::New,
+            price_ticks: 1_100,
+            qty: 1,
+            client_ref: nonce,
+            expires_at_ns: now_ns() + 30_000_000_000,
+        },
+        &EdKey::from_bytes(&[trader as u8 + 100; 32]),
+    )
+}
+
+/// Submits to every listed node, as a gateway does.
+async fn submit(http: &reqwest::Client, addrs: &[SocketAddr], r: &SignedRequest) {
+    for a in addrs {
+        let resp = http
+            .post(format!("http://{a}/v1/requests"))
+            .body(encode_signed_request(r))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_nodes_fetch_records_commit_and_recover_a_restarted_node() {
+    let c = Cluster::new("cluster").await;
+    let http = reqwest::Client::new();
+    let mut nodes: Vec<Option<NodeHandle>> = vec![];
+    for i in 0..4 {
+        nodes.push(Some(c.start(i).await));
+    }
+    let all = c.api_addrs.clone();
+
+    // 1. The records reach every node through its feed, and batch 1 applies all three.
+    let v = wait_for(&http, &all, "records consumed everywhere", |v| {
+        agree(v) && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+    })
+    .await;
+    assert!(v[0].committed_seq >= 1);
+    assert_eq!(
+        v[0].genesis_root,
+        hex(&nodes[0].as_ref().unwrap().genesis_root)
+    );
+    // Node 3's feed lied once: that response was refused whole, then it fetched again.
+    let v = wait_for(&http, &all, "node 3 refetched", |v| v[3].feed.polls_ok > 0).await;
+    assert_eq!(v[3].feed.refused, 1);
+    assert!(v[..3].iter().all(|s| s.feed.refused == 0));
+    assert!(v.iter().all(|s| s.feed.cursor == 3));
+
+    // 2. Client requests commit on all four.
+    let mut nonce = 0;
+    for _ in 0..40 {
+        submit(&http, &all, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
+        nonce += 1;
+    }
+    let v = wait_for(&http, &all, "requests committed", |v| {
+        agree(v) && v.iter().all(|s| s.mempool == 0) && v[0].committed_seq >= 2
+    })
+    .await;
+    let before = v[0].committed_seq;
+    let epoch = v[0].epoch;
+
+    // 3. The current leader stops. The other three change view and keep committing (quorum 3
+    // of 4).
+    let leader = (epoch % 4) as usize;
+    nodes[leader].take().unwrap().stop();
+    let up: Vec<_> = (0..4).filter(|&i| i != leader).map(|i| all[i]).collect();
+    for _ in 0..40 {
+        submit(&http, &up, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
+        nonce += 1;
+    }
+    let v = wait_for(&http, &up, "three nodes commit", |v| {
+        agree(v) && v.iter().all(|s| s.mempool == 0) && v[0].committed_seq > before
+    })
+    .await;
+    assert!(v.iter().all(|s| s.epoch > epoch));
+    let target = v[0].committed_seq;
+
+    // 4. The stopped node restarts from genesis (no state kept) and catches up from its peers'
+    // logs.
+    nodes[leader] = Some(c.start(leader as u32).await);
+    for _ in 0..10 {
+        submit(&http, &all, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
+        nonce += 1;
+    }
+    let v = wait_for(&http, &all, "restarted node caught up", |v| {
+        agree(v) && v.iter().all(|s| s.mempool == 0) && v[0].committed_seq > target
+    })
+    .await;
+    assert_eq!(v[leader].records_consumed, vec![1, 2, 3]);
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
+    use ff_node::net::{dial_hello, read_frame};
+    let c = Cluster::new("handshake").await;
+    let node = c.start(0).await;
+    let me = node.genesis_root;
+
+    // Claims to be replica 1 but signs with replica 2's key.
+    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+        .await
+        .unwrap();
+    dial_hello(&mut s, 1, 0, &me, &vote_key(2)).await.unwrap();
+    // The node closes the link: nothing more can be read.
+    assert!(read_frame(&mut s).await.is_err());
+
+    // Right key, other genesis book.
+    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+        .await
+        .unwrap();
+    dial_hello(&mut s, 1, 0, &[7; 32], &vote_key(1))
+        .await
+        .unwrap();
+    assert!(read_frame(&mut s).await.is_err());
+
+    // Claims to be the node itself.
+    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+        .await
+        .unwrap();
+    dial_hello(&mut s, 0, 0, &me, &vote_key(0)).await.unwrap();
+    assert!(read_frame(&mut s).await.is_err());
+
+    // A configuration with a public API address, or a key that is not its own, is refused.
+    let mut bad = c.config(0);
+    bad.api_listen = "0.0.0.0:7500".into();
+    assert!(bad.load().is_err());
+    let mut bad = c.config(0);
+    bad.key_file = c.dir.join("vote-1.key").display().to_string();
+    let e = bad.load().err().unwrap();
+    assert!(!e.0.contains(&hex(&vote_key(1).to_bytes())));
+
+    // The API refuses a request whose signature does not verify.
+    let http = reqwest::Client::new();
+    let mut r = order(1, 0);
+    r.signature[3] ^= 1;
+    let resp = http
+        .post(format!("http://{}/v1/requests", c.api_addrs[0]))
+        .body(encode_signed_request(&r))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    node.stop();
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+// ff:synthetic-end

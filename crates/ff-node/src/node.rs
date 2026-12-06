@@ -1,0 +1,586 @@
+//! One replica as a process: peer links, the record feed, a loopback API, and the event loop
+//! that owns the [`Replica`].
+
+use crate::net;
+use ff_book::{Engine, MarketCfg};
+use ff_config_feed::{FeedConfig, Fetcher};
+use ff_replica::config::{OpsKeys, SignedBookConfig};
+use ff_replica::replica::{Admission, Config, To};
+use ff_replica::{Msg, Replica};
+use ff_wire::{Request, SignedRequest, ENCODED_LEN};
+use k256::ecdsa::{SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+/// The node's configuration file (JSON). Secrets are never in it: the vote key and the feed
+/// token are read from the files it names.
+#[derive(Clone, Debug, Deserialize)]
+pub struct NodeConfig {
+    /// This replica's index in `peers`.
+    pub id: u32,
+    /// Where this node accepts peer links.
+    pub peer_listen: String,
+    /// Where the node API listens. Loopback only; a gateway in front of it serves clients.
+    pub api_listen: String,
+    /// Every replica of the neighborhood, this one included, in replica-id order.
+    pub peers: Vec<PeerConfig>,
+    /// File holding this replica's secp256k1 vote key as 64 hex characters.
+    pub key_file: String,
+    pub genesis: GenesisConfig,
+    #[serde(default)]
+    pub replica: ReplicaParams,
+    pub ops: OpsConfig,
+    /// The control plane's record feed. Without it the node takes no governed records.
+    #[serde(default)]
+    pub feed: Option<FeedSettings>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PeerConfig {
+    pub addr: String,
+    /// SEC1 public vote key, hex (compressed or not).
+    pub vote_key: String,
+}
+
+/// The genesis book. Every replica must use the same one: its state root is the network id the
+/// peer handshake checks. Accounts are not listed here; they come from governed records.
+#[derive(Clone, Debug, Deserialize)]
+pub struct GenesisConfig {
+    pub max_accounts: u32,
+    pub max_orders: u32,
+    pub journal_cap: usize,
+    pub fee_account: u32,
+    #[serde(default)]
+    pub markets: Vec<MarketSpec>,
+    #[serde(default)]
+    pub bridged_assets: Vec<BridgedAssetSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MarketSpec {
+    pub base: u8,
+    pub quote: u8,
+    pub window_lo: u64,
+    pub window: u32,
+    pub band_ticks: u64,
+    pub maker_bps: u32,
+    pub taker_bps: u32,
+    pub open: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BridgedAssetSpec {
+    pub asset: u8,
+    /// L1 token address, hex.
+    pub token: String,
+    pub domain: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ReplicaParams {
+    pub batch_max: usize,
+    pub t_vc_ms: u64,
+    pub max_skew_ms: u64,
+    pub checkpoint_every: u64,
+}
+
+impl Default for ReplicaParams {
+    fn default() -> Self {
+        Self {
+            batch_max: 64,
+            t_vc_ms: 1_000,
+            max_skew_ms: 500,
+            checkpoint_every: 100,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpsConfig {
+    /// ed25519 ops public keys, hex, in key-index order.
+    pub keys: Vec<String>,
+    pub threshold: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FeedSettings {
+    pub base_url: String,
+    /// File holding the feed bearer token.
+    pub token_file: String,
+    #[serde(default)]
+    pub allow_http_loopback: bool,
+    #[serde(default = "default_poll_ms")]
+    pub poll_ms: u64,
+}
+
+fn default_poll_ms() -> u64 {
+    2_000
+}
+
+#[derive(Debug)]
+pub struct ConfigError(pub String);
+
+fn err<T>(m: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(m.into()))
+}
+
+pub fn hex_bytes(s: &str, what: &str) -> Result<Vec<u8>, ConfigError> {
+    let s = s.trim();
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() % 2 != 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return err(format!("{what}: not hex"));
+    }
+    Ok((0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex checked"))
+        .collect())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl GenesisConfig {
+    pub fn engine(&self) -> Result<Engine, ConfigError> {
+        let mut e = Engine::new(
+            self.max_accounts,
+            self.max_orders,
+            self.journal_cap,
+            self.fee_account,
+        );
+        for m in &self.markets {
+            if !(64..=1024).contains(&m.window) || !m.window.is_power_of_two() {
+                return err("genesis market window: power of two, 64..=1024");
+            }
+            e.config_add_market(MarketCfg {
+                base: m.base,
+                quote: m.quote,
+                window_lo: m.window_lo,
+                window: m.window,
+                band_ticks: m.band_ticks,
+                maker_bps: m.maker_bps,
+                taker_bps: m.taker_bps,
+                open: m.open,
+            });
+        }
+        for a in &self.bridged_assets {
+            let token: [u8; 20] = hex_bytes(&a.token, "bridged asset token")?
+                .try_into()
+                .map_err(|_| ConfigError("bridged asset token: 20 bytes".into()))?;
+            e.config_bridged_asset(a.asset, token, a.domain);
+        }
+        Ok(e)
+    }
+}
+
+/// Everything a node needs, loaded and checked.
+pub struct Loaded {
+    pub cfg: NodeConfig,
+    pub key: SigningKey,
+    pub peers: Vec<VerifyingKey>,
+    pub ops: OpsKeys,
+    pub feed_token: Option<String>,
+}
+
+impl NodeConfig {
+    /// Reads the key and token files and checks the configuration. Error messages name the
+    /// field or file, never its contents.
+    pub fn load(self) -> Result<Loaded, ConfigError> {
+        let api: SocketAddr = self
+            .api_listen
+            .parse()
+            .map_err(|_| ConfigError("api_listen: not an address".into()))?;
+        if !api.ip().is_loopback() {
+            return err("api_listen must be a loopback address");
+        }
+        let n = self.peers.len();
+        if n < 4 || (n - 1) % 3 != 0 {
+            return err("peers: n = 3f + 1 replicas, at least 4");
+        }
+        if self.id as usize >= n {
+            return err("id: not an index into peers");
+        }
+        let peers = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                VerifyingKey::from_sec1_bytes(&hex_bytes(&p.vote_key, "peer vote key")?)
+                    .map_err(|_| ConfigError(format!("peers[{i}].vote_key: not a secp256k1 key")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let secret = std::fs::read_to_string(&self.key_file)
+            .map_err(|_| ConfigError(format!("key_file {} unreadable", self.key_file)))?;
+        let key = SigningKey::from_slice(&hex_bytes(&secret, "key_file")?)
+            .map_err(|_| ConfigError("key_file: not a secp256k1 secret key".into()))?;
+        if *key.verifying_key() != peers[self.id as usize] {
+            return err("key_file does not match peers[id].vote_key");
+        }
+        let keys = self
+            .ops
+            .keys
+            .iter()
+            .map(|k| {
+                let b: [u8; 32] = hex_bytes(k, "ops key")?
+                    .try_into()
+                    .map_err(|_| ConfigError("ops key: 32 bytes".into()))?;
+                ed25519_dalek::VerifyingKey::from_bytes(&b)
+                    .map_err(|_| ConfigError("ops key: not an ed25519 key".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.ops.threshold == 0 || self.ops.threshold > keys.len() {
+            return err("ops.threshold: 1..=number of ops keys");
+        }
+        let ops = OpsKeys {
+            keys,
+            threshold: self.ops.threshold,
+        };
+        let feed_token = match &self.feed {
+            None => None,
+            Some(f) => Some(
+                std::fs::read_to_string(&f.token_file)
+                    .map_err(|_| {
+                        ConfigError(format!("feed token_file {} unreadable", f.token_file))
+                    })?
+                    .trim()
+                    .to_string(),
+            ),
+        };
+        self.genesis.engine()?;
+        Ok(Loaded {
+            cfg: self,
+            key,
+            peers,
+            ops,
+            feed_token,
+        })
+    }
+}
+
+/// What `GET /v1/status` returns. No secrets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Status {
+    pub id: u32,
+    pub epoch: u64,
+    pub committed_seq: u64,
+    /// State root after the last committed batch, hex.
+    pub committed_root: String,
+    pub genesis_root: String,
+    pub mempool: usize,
+    pub config_held: usize,
+    /// Governed records this node's book has consumed, by proposal id (applied or refused).
+    pub records_consumed: Vec<u64>,
+    pub feed: FeedStatus,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedStatus {
+    pub cursor: u64,
+    pub polls_ok: u64,
+    /// Responses refused (a record that does not verify, out of order, malformed).
+    pub refused: u64,
+    /// Polls that failed to reach the feed.
+    pub unreachable: u64,
+    pub records_held: u64,
+}
+
+enum Cmd {
+    Submit(SignedRequest, oneshot::Sender<Admission>),
+    Status(oneshot::Sender<Status>),
+}
+
+enum FeedEvent {
+    Records(Vec<SignedBookConfig>, u64),
+    Refused,
+    Unreachable,
+}
+
+/// A running node. Dropping it does not stop it; call [`NodeHandle::stop`].
+pub struct NodeHandle {
+    pub peer_addr: SocketAddr,
+    pub api_addr: SocketAddr,
+    pub genesis_root: [u8; 32],
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl NodeHandle {
+    /// Stops every task of the node; its listeners close.
+    pub fn stop(self) {
+        for t in self.tasks {
+            t.abort();
+        }
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Starts a node, binding its listeners from the configuration.
+pub async fn start(l: Loaded) -> std::io::Result<NodeHandle> {
+    let peer = TcpListener::bind(&l.cfg.peer_listen).await?;
+    let api = TcpListener::bind(&l.cfg.api_listen).await?;
+    Ok(start_with(l, peer, api))
+}
+
+/// Starts a node on listeners the caller bound (tests bind port 0 first).
+pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListener) -> NodeHandle {
+    let Loaded {
+        cfg,
+        key,
+        peers,
+        ops,
+        feed_token,
+    } = l;
+    let engine = cfg.genesis.engine().expect("checked by load");
+    let genesis_root = engine.state_root();
+    let n = peers.len() as u32;
+    let p = &cfg.replica;
+    let mut replica = Replica::new(
+        cfg.id,
+        Config {
+            n,
+            batch_max: p.batch_max,
+            t_vc_ns: p.t_vc_ms * 1_000_000,
+            max_skew_ns: p.max_skew_ms * 1_000_000,
+            checkpoint_every: p.checkpoint_every,
+            // State transfer between processes ships batches, not checkpoints (open item), so a
+            // node keeps its whole log to serve any peer that restarts.
+            retain_batches: u64::MAX,
+        },
+        key.clone(),
+        peers.clone(),
+        engine,
+    );
+    replica.set_ops_keys(ops.clone());
+    let peer_addr = peer_listener.local_addr().expect("bound");
+    let api_addr = api_listener.local_addr().expect("bound");
+    let me = cfg.id;
+    let mut tasks = Vec::new();
+
+    let (in_tx, mut in_rx) = mpsc::channel::<(u32, Msg)>(net::SEND_QUEUE);
+    tasks.push(tokio::spawn(net::serve(
+        peer_listener,
+        me,
+        genesis_root,
+        peers.clone(),
+        in_tx,
+    )));
+    let mut out_tx: Vec<Option<mpsc::Sender<Msg>>> = Vec::new();
+    for (i, pc) in cfg.peers.iter().enumerate() {
+        if i as u32 == me {
+            out_tx.push(None);
+            continue;
+        }
+        let (tx, rx) = mpsc::channel(net::SEND_QUEUE);
+        out_tx.push(Some(tx));
+        tasks.push(tokio::spawn(net::dial(
+            me,
+            i as u32,
+            pc.addr.clone(),
+            genesis_root,
+            key.clone(),
+            rx,
+        )));
+    }
+
+    let (feed_tx, mut feed_rx) = mpsc::channel::<FeedEvent>(16);
+    if let (Some(f), Some(token)) = (cfg.feed.clone(), feed_token) {
+        tasks.push(tokio::spawn(feed_loop(f, token, ops, feed_tx, me)));
+    }
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(1024);
+    tasks.push(tokio::spawn(api_serve(api_listener, cmd_tx)));
+
+    tasks.push(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut feed = FeedStatus::default();
+        let mut warned_checkpoint = false;
+        let mut out: Vec<(To, Msg)> = Vec::new();
+        loop {
+            tokio::select! {
+                Some((from, m)) = in_rx.recv() => replica.handle(now_ns(), from, m, &mut out),
+                Some(ev) = feed_rx.recv() => match ev {
+                    FeedEvent::Records(v, cursor) => {
+                        feed.polls_ok += 1;
+                        feed.cursor = cursor;
+                        feed.records_held += ff_config_feed::deliver(&mut replica, v) as u64;
+                    }
+                    FeedEvent::Refused => feed.refused += 1,
+                    FeedEvent::Unreachable => feed.unreachable += 1,
+                },
+                Some(c) = cmd_rx.recv() => match c {
+                    Cmd::Submit(r, reply) => {
+                        let _ = reply.send(replica.submit(r));
+                    }
+                    Cmd::Status(reply) => {
+                        let _ = reply.send(Status {
+                            id: me,
+                            epoch: replica.epoch,
+                            committed_seq: replica.committed_seq(),
+                            committed_root: hex(
+                                &replica.roots.last().map(|r| r.1).unwrap_or(genesis_root),
+                            ),
+                            genesis_root: hex(&genesis_root),
+                            mempool: replica.mempool_len(),
+                            config_held: replica.config_held(),
+                            records_consumed: replica
+                                .engine
+                                .provisioned()
+                                .iter()
+                                .map(|p| p.proposal_id)
+                                .collect(),
+                            feed: feed.clone(),
+                        });
+                    }
+                },
+                _ = tick.tick() => replica.tick(now_ns(), &mut out),
+            }
+            for (to, m) in out.drain(..) {
+                let send = |p: usize, m: Msg| {
+                    if let Some(Some(tx)) = out_tx.get(p) {
+                        // A full queue drops the message; the protocol recovers.
+                        let _ = tx.try_send(m);
+                    }
+                };
+                match to {
+                    To::All => {
+                        for p in 0..out_tx.len() {
+                            send(p, m.clone());
+                        }
+                    }
+                    To::One(p) => send(p as usize, m),
+                }
+            }
+            if !replica.pending_ckpt_for.is_empty() {
+                replica.pending_ckpt_for.clear();
+                if !warned_checkpoint {
+                    warned_checkpoint = true;
+                    eprintln!(
+                        "ff-node {me}: a peer asked for a checkpoint; checkpoint transfer \
+                         between processes is not built, it catches up from the log instead"
+                    );
+                }
+            }
+        }
+    }));
+
+    NodeHandle {
+        peer_addr,
+        api_addr,
+        genesis_root,
+        tasks,
+    }
+}
+
+async fn feed_loop(
+    f: FeedSettings,
+    token: String,
+    ops: OpsKeys,
+    tx: mpsc::Sender<FeedEvent>,
+    me: u32,
+) {
+    let mut fetcher = match Fetcher::new(
+        FeedConfig {
+            base_url: f.base_url.clone(),
+            token,
+            allow_http_loopback: f.allow_http_loopback,
+        },
+        ops,
+    ) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("ff-node {me}: record feed not started: {e:?}");
+            return;
+        }
+    };
+    let mut every = tokio::time::interval(Duration::from_millis(f.poll_ms.max(50)));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let ev = match fetcher.poll().await {
+            Ok(v) => FeedEvent::Records(v, fetcher.cursor()),
+            Err(ff_config_feed::FeedError::Transport(_))
+            | Err(ff_config_feed::FeedError::Status(_)) => FeedEvent::Unreachable,
+            Err(e) => {
+                eprintln!("ff-node {me}: refused a record feed response: {e:?}");
+                FeedEvent::Refused
+            }
+        };
+        if tx.send(ev).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
+    use axum::{
+        body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing, Json,
+        Router,
+    };
+    async fn status(State(cmd): State<mpsc::Sender<Cmd>>) -> axum::response::Response {
+        let (tx, rx) = oneshot::channel();
+        if cmd.send(Cmd::Status(tx)).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match rx.await {
+            Ok(s) => Json(s).into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    async fn submit(State(cmd): State<mpsc::Sender<Cmd>>, body: Bytes) -> axum::response::Response {
+        let Some(r) = decode_signed_request(&body) else {
+            return (StatusCode::BAD_REQUEST, "malformed request").into_response();
+        };
+        if !r.verify() {
+            return (StatusCode::BAD_REQUEST, "bad signature").into_response();
+        }
+        let (tx, rx) = oneshot::channel();
+        if cmd.send(Cmd::Submit(r, tx)).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match rx.await {
+            Ok(a) => Json(serde_json::json!({ "admission": format!("{a:?}") })).into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    let app = Router::new()
+        .route("/v1/status", routing::get(status))
+        .route(
+            "/v1/requests",
+            routing::post(submit).layer(axum::extract::DefaultBodyLimit::max(SIGNED_REQUEST_BYTES)),
+        )
+        .with_state(cmd);
+    let _ = axum::serve(listener, app).await;
+}
+
+/// A signed request as the node API takes it: the 52-byte request, the 32-byte public key, the
+/// 64-byte signature.
+pub const SIGNED_REQUEST_BYTES: usize = ENCODED_LEN + 32 + 64;
+
+pub fn encode_signed_request(r: &SignedRequest) -> Vec<u8> {
+    let mut v = r.req.encode().to_vec();
+    v.extend(r.pubkey);
+    v.extend(r.signature);
+    v
+}
+
+pub fn decode_signed_request(b: &[u8]) -> Option<SignedRequest> {
+    if b.len() != SIGNED_REQUEST_BYTES {
+        return None;
+    }
+    Some(SignedRequest {
+        req: Request::decode(&b[..ENCODED_LEN])?,
+        pubkey: b[ENCODED_LEN..ENCODED_LEN + 32].try_into().ok()?,
+        signature: b[ENCODED_LEN + 32..].try_into().ok()?,
+    })
+}
