@@ -994,3 +994,158 @@ async fn provisioning_proposal_becomes_a_verified_book_record() {
     };
     assert!(book.verify(&ops));
 }
+
+/// Replicas fetch approved records themselves: the feed serves them behind the replica token,
+/// the fetcher takes only records signed by the threshold of its own ops keys, keeps a cursor,
+/// and refuses a feed that forges or reorders records without moving past them.
+#[tokio::test]
+async fn replicas_fetch_approved_records_and_trust_only_the_signatures() {
+    use ff_config_feed::{wire, FeedConfig, FeedError, Fetcher};
+    let token = "synthetic-replica-feed-token"; // ff:synthetic
+    let s = ff_console_api::new_state_with(ff_console_api::auth::AuthConfig {
+        replica_feed_token: Some(token.into()),
+        ..ff_console_api::auth::AuthConfig::dev()
+    })
+    .unwrap();
+    let op = sign_in(&s, "operator-a").await;
+    let a1 = sign_in(&s, "approver-1").await;
+    let a3 = sign_in(&s, "approver-3").await;
+    let invite = ed25519_dalek::SigningKey::from_bytes(&[0x63; 32]); // ff:synthetic
+    let hexkey: String = invite
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut ids = Vec::new();
+    for account in [51u32, 52] {
+        let (st, p) = call_as(
+            &s,
+            Some(&op),
+            "POST",
+            "/api/v1/proposals",
+            Some(json!({
+            "kind": {"type": "provision_account", "tenant": 1, "account": account,
+                "max_order_qty": 1000, "max_notional": 1000000, "max_open_orders": 10,
+                "invite_key": hexkey}, "activate_in_batches": 10})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{p}");
+        ids.push(p["id"].as_u64().unwrap());
+    }
+    // Only the first is approved so far.
+    let uri = format!("/api/v1/proposals/{}/approve", ids[0]);
+    for (t, k) in [(&a1, 0u8), (&a3, 2)] {
+        let sig = wallet_sig(&s, t, ids[0], k).await;
+        let (st, _) = call_as(&s, Some(t), "POST", &uri, Some(json!({"signature": sig}))).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let served = app(s.clone());
+    tokio::spawn(async move { axum::serve(l, served).await.unwrap() });
+    let ops = || ff_replica::config::OpsKeys {
+        keys: (0..3)
+            .map(|i| ff_console_api::dev_ops_key(i).verifying_key())
+            .collect(),
+        threshold: 2,
+    };
+    let fetcher = |url: &str, tok: &str, loopback: bool| {
+        Fetcher::new(
+            FeedConfig {
+                base_url: url.into(),
+                token: tok.into(),
+                allow_http_loopback: loopback,
+            },
+            ops(),
+        )
+    };
+    // Plain HTTP only to loopback, and only where allowed (tests).
+    assert_eq!(
+        fetcher(&base, token, false).err(),
+        Some(FeedError::InsecureUrl)
+    );
+    let mut wrong = fetcher(&base, "not-the-token", true).unwrap();
+    assert_eq!(wrong.poll().await, Err(FeedError::Status(401)));
+    let mut f = fetcher(&base, token, true).unwrap();
+    let got = f.poll().await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].proposal_id, ids[0]);
+    assert_eq!(f.cursor(), ids[0]);
+    assert!(
+        f.poll().await.unwrap().is_empty(),
+        "nothing new after the cursor"
+    );
+    // The second proposal is approved later; the next poll brings only it.
+    let uri = format!("/api/v1/proposals/{}/approve", ids[1]);
+    for (t, k) in [(&a1, 0u8), (&a3, 2)] {
+        let sig = wallet_sig(&s, t, ids[1], k).await;
+        call_as(&s, Some(t), "POST", &uri, Some(json!({"signature": sig}))).await;
+    }
+    let later = f.poll().await.unwrap();
+    assert_eq!(
+        later.iter().map(|r| r.proposal_id).collect::<Vec<_>>(),
+        vec![ids[1]]
+    );
+    // A replica holds what the fetcher delivers, once.
+    let mut replica = ff_replica::Replica::new(
+        0,
+        ff_replica::replica::Config {
+            n: 4,
+            batch_max: 64,
+            t_vc_ns: 20_000_000,
+            max_skew_ns: 50_000_000,
+            checkpoint_every: 25,
+            retain_batches: 200,
+        },
+        k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap(),
+        Vec::new(),
+        ff_soak::genesis_engine(),
+    );
+    replica.set_ops_keys(ops());
+    let all = [got.clone(), later.clone()].concat();
+    assert_eq!(ff_config_feed::deliver(&mut replica, all.clone()), 2);
+    assert_eq!(replica.config_held(), 2);
+    assert_eq!(
+        ff_config_feed::deliver(&mut replica, all.clone()),
+        2,
+        "re-offers replace"
+    );
+    assert_eq!(replica.config_held(), 2);
+
+    // A lying feed: altered and reordered records are refused, and the cursor does not move.
+    let mut altered = all.clone();
+    altered[0].provision.limits.max_order_qty += 1;
+    let mut reordered = all.clone();
+    reordered.reverse();
+    for (bad, first_bad) in [(altered, ids[0]), (reordered, ids[0])] {
+        let body = wire::encode_feed(&bad);
+        let stub = axum::Router::new().route(
+            "/api/v1/replica/book-records",
+            axum::routing::get(move || {
+                let b = body.clone();
+                async move { axum::Json(b) }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, stub).await.unwrap() });
+        let mut liar = fetcher(&url, token, true).unwrap();
+        let e = liar.poll().await.unwrap_err();
+        assert!(matches!(e, FeedError::BadRecord(_)), "{e:?}");
+        if let FeedError::BadRecord(id) = e {
+            assert!(id == first_bad || id == ids[1]);
+        }
+        assert_eq!(liar.cursor(), 0);
+    }
+    // A feed that is down: a transport error, cursor unchanged.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let mut down = fetcher(&dead, token, true).unwrap();
+    assert!(matches!(down.poll().await, Err(FeedError::Transport(_))));
+    assert_eq!(down.cursor(), 0);
+    // With a token configured, the feed needs it.
+    let (st, _) = call(&s, "GET", "/api/v1/replica/book-records", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "token configured: required");
+}

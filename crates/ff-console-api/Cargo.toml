@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 ff-control = { workspace = true }
+ff-config-feed = { workspace = true, features = ["fetch"] }
+ff-replica = { workspace = true }
 ff-soak = { workspace = true }
 ff-settle = { workspace = true }
 ff-auth = { workspace = true }

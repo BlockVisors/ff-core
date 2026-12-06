@@ -633,12 +633,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ff-config-feed"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "ff-book",
+ "ff-replica",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ff-console-api"
 version = "0.1.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
  "ff-auth",
+ "ff-config-feed",
  "ff-control",
  "ff-replica",
  "ff-settle",
@@ -852,6 +866,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "ff-book",
+ "ff-config-feed",
  "ff-ingress",
  "ff-replica",
  "ff-settle",

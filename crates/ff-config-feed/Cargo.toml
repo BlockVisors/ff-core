@@ -1,0 +1,28 @@
+[package]
+name = "ff-config-feed"
+description = "Approved book-config records from the control plane to the replicas: the wire format, and a fetcher each replica runs that trusts only the ops-key signatures (Arch §6.12)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-book = { workspace = true }
+ff-replica = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+tokio = { version = "1", features = ["time"], optional = true }
+
+[features]
+default = ["fetch"]
+# The HTTP fetcher. Without it: the wire format and the acceptance rule only.
+fetch = ["dep:reqwest", "dep:tokio"]
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[lints]
+workspace = true

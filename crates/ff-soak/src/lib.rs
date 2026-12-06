@@ -147,6 +147,10 @@ pub struct ConfigReport {
     pub refused: u64,
     /// Most batches between a record's activation and the batch that consumed it.
     pub max_delay_batches: u64,
+    /// Feed responses a fetcher refused (a lying feed), and records the refused replica held
+    /// after fetching again (those its book had not consumed yet).
+    pub feed_refused: u64,
+    pub refetched: u64,
 }
 
 /// Registrations over the run.
@@ -307,6 +311,8 @@ const LATE_LIMITS: AccountLimits = AccountLimits {
 /// batches after the then-committed one they activate.
 const PROVISION_AT_MS: u64 = 500;
 const PROVISION_LEAD_BATCHES: u64 = 10;
+/// Replica 3's fetcher polls again this long after its feed lied.
+const REFETCH_AFTER_MS: u64 = 1_000;
 
 /// Synthetic ops key `i` of the soak's control plane (2 of 3 approve).
 fn ops_key(i: u8) -> EdKey {
@@ -841,6 +847,8 @@ pub struct Soak {
     /// whether it should create the account).
     config_expect: std::collections::BTreeMap<u64, (u64, bool)>,
     config: ConfigReport,
+    /// Records replica 3 fetches again after its feed lied.
+    feed_retry: Option<Vec<ff_replica::config::SignedBookConfig>>,
     genesis_deposit_count: u64,
     genesis_exit_root: [u8; 32],
     /// L1 actions in order, when `trace_l1` (see [`Soak::l1_trace`]).
@@ -1025,6 +1033,7 @@ impl Soak {
             },
             config_expect: Default::default(),
             config: ConfigReport::default(),
+            feed_retry: None,
             genesis_deposit_count,
             genesis_exit_root,
             trace: Vec::new(),
@@ -1906,6 +1915,9 @@ impl Soak {
                 if ms == PROVISION_AT_MS {
                     self.offer_provisioning();
                 }
+                if ms == PROVISION_AT_MS + REFETCH_AFTER_MS {
+                    self.refetch();
+                }
                 self.l1_register(ms, now);
             }
         } else if ms == self.cfg.load_ms {
@@ -2054,20 +2066,86 @@ impl Soak {
         let n = self.late.len() as u64;
         records.push((make(n + 1, 1, &[1, 2]), true, false));
         records.push((make(n + 2, self.late[0].0 + 10, &[1]), false, false));
+        // The approved records reach replicas 0-2 through the replica feed's wire format, as
+        // their fetchers would take them. Replica 3's feed lies first (an altered record): it
+        // takes nothing and fetches again later. The under-signed record never reaches the
+        // feed; an operator offers it by hand, and every replica refuses it.
+        let approved: Vec<_> = records
+            .iter()
+            .filter(|r| r.1)
+            .map(|r| r.0.clone())
+            .collect();
+        let feed = serde_json::to_vec(&ff_config_feed::wire::encode_feed(&approved))
+            .expect("serializable");
+        let ops = ff_replica::config::OpsKeys {
+            keys: (0..3).map(|i| ops_key(i).verifying_key()).collect(),
+            threshold: OPS_THRESHOLD,
+        };
+        let fetched = ff_config_feed::wire::parse_feed(&feed)
+            .ok()
+            .and_then(|v| ff_config_feed::accept(&v, 0, &ops).ok());
+        let mut lie = approved.clone();
+        lie[0].provision.limits.max_order_qty += 1;
+        if ff_config_feed::accept(&lie, 0, &ops).is_ok() {
+            self.violations.config_mismatch += 1;
+        }
+        self.config.feed_refused += 1;
+        self.feed_retry = Some(approved);
+        let Some(fetched) = fetched else {
+            self.violations.config_mismatch += 1;
+            return;
+        };
         for (c, accepted, creates) in records {
             self.config.offered += 1;
             let mut held = 0;
-            for r in self.sim.replicas.iter_mut() {
-                held += u32::from(r.offer_config(c.clone()));
+            for r in self.sim.replicas.iter_mut().take(3) {
+                if accepted {
+                    if fetched.iter().any(|f| f.proposal_id == c.proposal_id) {
+                        held += ff_config_feed::deliver(r, vec![c.clone()]) as u32;
+                    }
+                } else {
+                    held += u32::from(r.offer_config(c.clone()));
+                }
+            }
+            if !accepted {
+                held += u32::from(self.sim.replicas[3].offer_config(c.clone()));
             }
             match (accepted, held) {
-                (true, 4) => {
+                (true, 3) => {
                     self.config_expect
                         .insert(c.proposal_id, (c.activate_at_batch, creates));
                 }
                 (false, 0) => self.config.offers_refused += 1,
                 _ => self.violations.config_mismatch += 1,
             }
+        }
+    }
+
+    /// Replica 3 fetches again, from an honest feed this time.
+    fn refetch(&mut self) {
+        let Some(approved) = self.feed_retry.take() else {
+            return;
+        };
+        let ops = ff_replica::config::OpsKeys {
+            keys: (0..3).map(|i| ops_key(i).verifying_key()).collect(),
+            threshold: OPS_THRESHOLD,
+        };
+        let feed = serde_json::to_vec(&ff_config_feed::wire::encode_feed(&approved))
+            .expect("serializable");
+        match ff_config_feed::wire::parse_feed(&feed)
+            .ok()
+            .and_then(|v| ff_config_feed::accept(&v, 0, &ops).ok())
+        {
+            Some(v) => {
+                let n = v.len();
+                // Records already consumed are not held again.
+                let held = ff_config_feed::deliver(&mut self.sim.replicas[3], v);
+                self.config.refetched = held as u64;
+                if held > n {
+                    self.violations.config_mismatch += 1;
+                }
+            }
+            None => self.violations.config_mismatch += 1,
         }
     }
 
