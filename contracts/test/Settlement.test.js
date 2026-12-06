@@ -175,8 +175,8 @@ describe("Settlement (local chain)", function () {
       expect(keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "address", "uint32", "uint256"],
         ["0x10", ZeroHash, d.id, d.account, d.token, d.domain, d.amount]))).to.equal(d.head);
       const r = G.chains.registration;
-      expect(keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32"],
-        ["0x13", r.prev, r.id, r.account, r.handle, r.tag]))).to.equal(r.head);
+      expect(keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32", "bytes32"],
+        ["0x13", r.prev, r.id, r.account, r.handle, r.r, r.s]))).to.equal(r.head);
       const w = G.chains.withdrawal;
       expect(withdrawalNext(ZeroHash, { account: w.account, asset: w.token, domain: w.domain, amount: w.amount })).to.equal(w.head);
       expect(forcedNext(ZeroHash, G.chains.forced.digest, G.chains.forced.verdict)).to.equal(G.chains.forced.head);
@@ -250,14 +250,16 @@ describe("Settlement (local chain)", function () {
     it("registrations join the deposit chain, are consumed in order and cannot be reclaimed", async function () {
       const c = await deployAll();
       const A = await c.A.getAddress();
-      const tag = keccak256(ethers.toUtf8Bytes("synthetic registration tag"));
+      // A signature's two words (the book checks it; the contract only records it).
+      const sr = keccak256(ethers.toUtf8Bytes("synthetic registration r"));
+      const ss = keccak256(ethers.toUtf8Bytes("synthetic registration s"));
       await c.bridge.connect(c.alice).deposit(0, 1000);
       const h1 = await c.bridge.depositHead();
-      await expect(gas("Bridge.register", c.bridge.connect(c.carol).register(7, tag)))
+      await expect(gas("Bridge.register", c.bridge.connect(c.carol).register(7, sr, ss)))
         .to.emit(c.bridge, "Registered");
       const h2 = await c.bridge.depositHead();
-      expect(h2).to.equal(keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32"],
-        ["0x13", h1, 2, c.carol.address, 7, tag])));
+      expect(h2).to.equal(keccak256(solidityPacked(["bytes1", "bytes32", "uint64", "address", "uint32", "bytes32", "bytes32"],
+        ["0x13", h1, 2, c.carol.address, 7, sr, ss])));
       expect(await c.bridge.depositIndexOf(h2)).to.equal(2n);
       expect(await c.bridge.reservesAt(0)).to.equal(1000n, "a registration moves no funds");
       // A window consumes the registration with the deposit before it.
@@ -265,7 +267,7 @@ describe("Settlement (local chain)", function () {
       await (await window(c, { totals: [1000, 0], exit })).commit();
       expect(await c.v.depositsConsumed()).to.equal(2n);
       // Unconsumed at Exit Mode: a registration returns nothing, the deposit after it is reclaimed.
-      await c.bridge.connect(c.carol).register(8, tag);
+      await c.bridge.connect(c.carol).register(8, sr, ss);
       const h3 = await c.bridge.depositHead();
       await c.bridge.connect(c.bob).deposit(0, 40);
       await network.provider.send("evm_increaseTime", [6 * HOUR + 1]);

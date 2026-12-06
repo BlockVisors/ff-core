@@ -56,6 +56,9 @@ pub struct BatchBody {
     /// L1 forced-inclusion entries this batch covers, in queue order, continuing the book's
     /// forced cursor. Applied after the deposits and before the requests.
     pub forced: Vec<crate::bridge::ForcedItem>,
+    /// Governed config records this batch applies, by proposal id. Applied first, before the
+    /// deposits (see [`crate::config`]).
+    pub config: Vec<crate::config::SignedBookConfig>,
 }
 
 impl BatchBody {
@@ -74,6 +77,12 @@ impl BatchBody {
             h.update(b"ff-deposits/v1");
             for d in &self.deposits {
                 h.update(deposit_digest(d));
+            }
+        }
+        if !self.config.is_empty() {
+            h.update(b"ff-config/v1");
+            for c in &self.config {
+                h.update(c.hash());
             }
         }
         if !self.forced.is_empty() {
@@ -106,6 +115,14 @@ pub fn chain_commitment(
     result_commitment: &[u8; 32],
 ) -> [u8; 32] {
     let mut c = *prev;
+    for r in &body.config {
+        c = Sha256::new()
+            .chain_update(b"ff-chain-cfg")
+            .chain_update(c)
+            .chain_update(r.digest())
+            .finalize()
+            .into();
+    }
     for d in &body.deposits {
         c = Sha256::new()
             .chain_update(b"ff-chain-dep")

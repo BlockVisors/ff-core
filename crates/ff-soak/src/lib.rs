@@ -132,6 +132,21 @@ pub struct BridgeReport {
     pub reserves: Vec<u128>,
     pub forced: ForcedReport,
     pub registrations: RegistrationReport,
+    pub config: ConfigReport,
+}
+
+/// Governed provisioning records over the run.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ConfigReport {
+    /// Records offered to the replicas, and offers every replica refused (under-signed).
+    pub offered: u64,
+    pub offers_refused: u64,
+    /// Records the book consumed: accounts created, and records consumed without effect.
+    pub consumed: u64,
+    pub accounts_created: u64,
+    pub refused: u64,
+    /// Most batches between a record's activation and the batch that consumed it.
+    pub max_delay_batches: u64,
 }
 
 /// Registrations over the run.
@@ -275,34 +290,61 @@ pub fn genesis_deposits(extra: u32) -> Vec<Deposit> {
 /// Accounts that only queue forced-inclusion entries (handles after the traders). Present in
 /// the genesis book only when forced traffic is on, so other runs keep their roots.
 pub const FORCED_ACCOUNTS: u32 = 4;
-/// Accounts the operator provisions with an invite but no settlement address (handles after
-/// the traders and forced-only accounts): their owners deposit first, then register on L1, and
-/// what was held at their address moves into the account. Present only when the run models
-/// the bridge, so other runs keep their roots.
+/// Accounts the operator provisions during the run through governed config records (handles
+/// after the traders and forced-only accounts), each with an invite key and no settlement
+/// address: their owners deposit first, then register on L1, and what was held at their
+/// address moves into the account. Only when the run models the bridge.
 pub const LATE_ACCOUNTS: u32 = 3;
+
+/// Limits of a provisioned late account.
+const LATE_LIMITS: AccountLimits = AccountLimits {
+    max_order_qty: 10_000,
+    max_notional: u64::MAX / 4,
+    max_open_orders: 400,
+};
+
+/// Load ms at which the ops-approved provisioning records reach every replica, and how many
+/// batches after the then-committed one they activate.
+const PROVISION_AT_MS: u64 = 500;
+const PROVISION_LEAD_BATCHES: u64 = 10;
+
+/// Synthetic ops key `i` of the soak's control plane (2 of 3 approve).
+fn ops_key(i: u8) -> EdKey {
+    EdKey::from_bytes(&Sha256::digest(format!("ff-synthetic-ops-key/{i}")).into())
+}
+const OPS_THRESHOLD: usize = 2;
 
 /// Handle of late account `k` in a book with `extra` forced-only accounts.
 fn late_handle(extra: u32, k: u32) -> u32 {
     TRADERS + extra + 1 + k
 }
 
-/// Synthetic invite secret of account `a` (the operator hands it to the owner off-chain).
-fn invite_secret(a: u32) -> [u8; 32] {
-    Sha256::digest(format!("ff-synthetic-invite/{a}")).into()
+/// Synthetic invite key of account `a`: the provisioning record names its public half, and the
+/// operator hands the private half to the owner off-chain.
+fn invite_key(a: u32) -> EdKey {
+    EdKey::from_bytes(&Sha256::digest(format!("ff-synthetic-invite/{a}")).into())
+}
+
+/// The invite key of `handle` signing a registration of `address`.
+fn registration_sig(handle: u32, address: &Address) -> [u8; 64] {
+    use ed25519_dalek::Signer;
+    invite_key(handle)
+        .sign(&ff_book::registration_message(address, handle))
+        .to_bytes()
 }
 
 /// A registration the soak sends to L1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     /// Someone else copies late account k's registration from the mempool and sends it from
-    /// their own address (the tag does not match that sender: refused).
+    /// their own address (the signature does not cover that sender: refused).
     Copied,
     /// Late account k's owner registers (bound, held deposits move into the account).
     Own,
     /// The owner sends the same registration again (account already bound: refused).
     Repeat,
-    /// Late account 0's owner, already bound, registers for account k with a tag valid for its
-    /// address (address already bound: refused).
+    /// Late account 0's owner, already bound, registers for account k with a valid signature
+    /// for its address (address already bound: refused).
     BoundAddress,
 }
 
@@ -350,20 +392,6 @@ pub fn genesis_engine_with(extra: u32, seeded: bool) -> Engine {
             e.config_credit(a, asset, GENESIS_BALANCE[i]);
         }
         e.config_settlement_address(a, account_address(a));
-    }
-    if seeded {
-        for k in 0..LATE_ACCOUNTS {
-            let a = late_handle(extra, k);
-            e.config_account(
-                a,
-                AccountLimits {
-                    max_order_qty: 10_000,
-                    max_notional: u64::MAX / 4,
-                    max_open_orders: 400,
-                },
-            );
-            e.config_invite(a, invite_secret(a));
-        }
     }
     e.config_settlement_address(FEE_ACCOUNT, account_address(FEE_ACCOUNT));
     for &asset in &ASSETS {
@@ -602,6 +630,9 @@ pub struct Violations {
     /// A registration's effect on the book differs from what the harness expects (bound when it
     /// should be refused or the reverse, or deposits left held at a registered address).
     pub registration_mismatch: u64,
+    /// A config record consumed before its activation batch, one the harness did not expect,
+    /// with an effect the harness did not expect, or a due record never consumed.
+    pub config_mismatch: u64,
 }
 
 impl Violations {
@@ -628,6 +659,7 @@ impl Violations {
             + self.forced_chain_mismatch
             + self.forced_stale
             + self.registration_mismatch
+            + self.config_mismatch
     }
 }
 
@@ -805,6 +837,10 @@ pub struct Soak {
     /// Deposits held unclaimed per (address, asset index), by the harness's own bookkeeping.
     held: std::collections::BTreeMap<(Address, usize), u128>,
     registrations: RegistrationReport,
+    /// Provisioning records offered and still expected: proposal id → (activation batch,
+    /// whether it should create the account).
+    config_expect: std::collections::BTreeMap<u64, (u64, bool)>,
+    config: ConfigReport,
     genesis_deposit_count: u64,
     genesis_exit_root: [u8; 32],
     /// L1 actions in order, when `trace_l1` (see [`Soak::l1_trace`]).
@@ -893,6 +929,12 @@ impl Soak {
         };
         for r in reps.iter_mut() {
             r.set_l1_view(l1.clone());
+            if cfg.bridge.is_on() {
+                r.set_ops_keys(ff_replica::config::OpsKeys {
+                    keys: (0..3).map(|i| ops_key(i).verifying_key()).collect(),
+                    threshold: OPS_THRESHOLD,
+                });
+            }
         }
         let mut sim = Sim::new(reps, cfg.seed);
         sim.drop_per_million = cfg.drop_per_million;
@@ -981,6 +1023,8 @@ impl Soak {
                 moved: vec![0; ASSETS.len()],
                 ..Default::default()
             },
+            config_expect: Default::default(),
+            config: ConfigReport::default(),
             genesis_deposit_count,
             genesis_exit_root,
             trace: Vec::new(),
@@ -1302,7 +1346,7 @@ impl Soak {
             for d in &body.deposits {
                 if let Some(r) = &d.register {
                     self.registrations.processed += 1;
-                    if !self.expect_bound(&d.account, r.handle, &r.tag) {
+                    if !self.expect_bound(&d.account, r.handle, &r.sig) {
                         self.registrations.refused += 1;
                         continue;
                     }
@@ -1331,12 +1375,42 @@ impl Soak {
                 }
             }
             let registered_before = self.follower.registered().len();
+            // Provisioning records: each one the harness expects, consumed once, never before its
+            // activation batch.
+            let mut provisioning = Vec::new();
+            for c in &body.config {
+                self.config.consumed += 1;
+                match self.config_expect.remove(&c.proposal_id) {
+                    Some((at, creates)) if at <= h.batch_seq => {
+                        self.config.max_delay_batches =
+                            self.config.max_delay_batches.max(h.batch_seq - at);
+                        provisioning.push((c.proposal_id, c.provision.account, creates));
+                    }
+                    _ => self.violations.config_mismatch += 1,
+                }
+            }
             let (outcomes, verdicts) = ff_replica::bridge::execute_body_with_verdicts(
                 &mut self.follower,
                 body,
                 h.batch_time_ns,
                 self.memo.as_deref(),
             );
+            for (id, account, creates) in provisioning {
+                let rec = self
+                    .follower
+                    .provisioned()
+                    .iter()
+                    .find(|p| p.proposal_id == id);
+                let created = rec.is_some_and(|p| p.refused.is_none());
+                if rec.is_none() || created != creates || !self.follower.account_exists(account) {
+                    self.violations.config_mismatch += 1;
+                }
+                if created {
+                    self.config.accounts_created += 1;
+                } else {
+                    self.config.refused += 1;
+                }
+            }
             // Registrations bound exactly the ones the harness expects, and left nothing held at
             // the registered addresses.
             if self.follower.registered().len() != registered_before + registering.len()
@@ -1829,6 +1903,9 @@ impl Soak {
                 self.l1_forced(now);
             }
             if self.cfg.bridge.deposit_every_ms > 0 {
+                if ms == PROVISION_AT_MS {
+                    self.offer_provisioning();
+                }
                 self.l1_register(ms, now);
             }
         } else if ms == self.cfg.load_ms {
@@ -1944,6 +2021,56 @@ impl Soak {
         self.reserves[i] += amount;
     }
 
+    /// The control plane's approved provisioning records reach every replica: one per late
+    /// account (2 of 3 ops signatures), one for an existing trader (signed, consumed without
+    /// effect) and one under-signed (refused by every replica, never consumed).
+    fn offer_provisioning(&mut self) {
+        let at = self.followed + PROVISION_LEAD_BATCHES;
+        let make = |id: u64, account: u32, signers: &[u8]| {
+            let provision = ff_book::governed::AccountProvision {
+                tenant: 1,
+                account,
+                limits: LATE_LIMITS,
+                invite_key: invite_key(account).verifying_key().to_bytes(),
+            };
+            let digest = ff_book::governed::proposal_digest(id, at, &provision);
+            ff_replica::config::SignedBookConfig {
+                proposal_id: id,
+                activate_at_batch: at,
+                provision,
+                signatures: signers
+                    .iter()
+                    .map(|&i| {
+                        use ed25519_dalek::Signer;
+                        (i, ops_key(i).sign(&digest).to_bytes())
+                    })
+                    .collect(),
+            }
+        };
+        let mut records = Vec::new();
+        for (k, &(h, _)) in self.late.iter().enumerate() {
+            records.push((make(1 + k as u64, h, &[0, 2]), true, true));
+        }
+        let n = self.late.len() as u64;
+        records.push((make(n + 1, 1, &[1, 2]), true, false));
+        records.push((make(n + 2, self.late[0].0 + 10, &[1]), false, false));
+        for (c, accepted, creates) in records {
+            self.config.offered += 1;
+            let mut held = 0;
+            for r in self.sim.replicas.iter_mut() {
+                held += u32::from(r.offer_config(c.clone()));
+            }
+            match (accepted, held) {
+                (true, 4) => {
+                    self.config_expect
+                        .insert(c.proposal_id, (c.activate_at_batch, creates));
+                }
+                (false, 0) => self.config.offers_refused += 1,
+                _ => self.violations.config_mismatch += 1,
+            }
+        }
+    }
+
     /// Registrations of [`REGISTER_PLAN`] due at load ms `ms` go to the modeled L1.
     fn l1_register(&mut self, ms: u64, now: u64) {
         for &(at, k, attempt) in &REGISTER_PLAN {
@@ -1958,33 +2085,34 @@ impl Soak {
                 Attempt::Copied => (UNBOUND_ADDRESS, handle),
                 Attempt::BoundAddress => (self.late[0].1, handle),
             };
-            // A copied registration carries the owner's tag; the others are computed for their
-            // own sender (as an owner holding the invite would).
+            // A copied registration carries the owner's signature; the others are signed for
+            // their own sender (as an owner holding the invite key would).
             let signer = if attempt == Attempt::Copied {
                 owner
             } else {
                 from
             };
-            let tag = ff_book::registration_tag(&invite_secret(handle), &signer, handle);
-            let d = self.l1.register(now, from, handle, tag);
+            let sig = registration_sig(handle, &signer);
+            let d = self.l1.register(now, from, handle, sig);
             self.registrations.sent += 1;
             if self.cfg.trace_l1 {
                 self.trace.push(json!({
                     "kind": "register", "t_ns": now, "id": d.id, "account": hex(&from),
-                    "handle": handle, "tag": hex(&tag), "owner": attempt == Attempt::Own,
+                    "handle": handle, "sig": hex(&sig), "owner": attempt == Attempt::Own,
                 }));
             }
         }
     }
 
     /// Whether the book should bind `from` to `handle`, by the harness's own rules: a late
-    /// account not yet bound, an address not yet bound, and the tag of that account's invite for
-    /// that address.
-    fn expect_bound(&self, from: &Address, handle: u32, tag: &[u8; 32]) -> bool {
+    /// account already provisioned and not yet bound, an address not yet bound, and that
+    /// account's invite signature for that address.
+    fn expect_bound(&self, from: &Address, handle: u32, sig: &[u8; 64]) -> bool {
         self.late.iter().any(|&(h, _)| h == handle)
+            && self.follower.account_exists(handle)
             && !self.exit_accounts.iter().any(|&(h, _)| h == handle)
             && !self.accounts.contains(from)
-            && *tag == ff_book::registration_tag(&invite_secret(handle), from, handle)
+            && *sig == registration_sig(handle, from)
     }
 
     /// A forced-only account with nothing pending queues a forced entry on the modeled L1 and
@@ -2059,6 +2187,14 @@ impl Soak {
     /// unclaimed), plus withdrawals debited but not yet paid out (their windows not yet accepted).
     /// Deposits still waiting for confirmations count as not yet consumed.
     fn check_bridge_accounting(&mut self) {
+        // Every offered record was consumed once its activation passed by the leaders' grace.
+        let overdue = self
+            .config_expect
+            .values()
+            .any(|&(at, _)| self.followed > at + ff_replica::config::CONFIG_GRACE_BATCHES + 4);
+        if overdue {
+            self.violations.config_mismatch += 1;
+        }
         let consumed = self.follower.bridge().deposits_consumed;
         let mut waiting = vec![0u128; ASSETS.len()];
         for id in consumed + 1..=self.l1.count() {
@@ -2153,6 +2289,7 @@ impl Soak {
                 withdrawals: self.withdrawals,
                 forced: self.forced.clone(),
                 registrations: self.registrations.clone(),
+                config: self.config.clone(),
                 withdrawn: self.withdrawn.clone(),
                 paid_out: self.paid.clone(),
                 reserves: self.reserves.clone(),

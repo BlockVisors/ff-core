@@ -906,3 +906,91 @@ async fn pilot_bootstrap_enrollment_for_the_first_admin() {
         "pilot without a scraper token serves no metrics"
     );
 }
+
+/// A provisioning proposal: proposed by an operator, approved by 2 of 3 ops wallets, served as a
+/// book record the replicas verify against the ops keys. Only the invite's public key is in it.
+#[tokio::test]
+async fn provisioning_proposal_becomes_a_verified_book_record() {
+    let s = new_state();
+    let op = sign_in(&s, "operator-a").await;
+    let a1 = sign_in(&s, "approver-1").await;
+    let a3 = sign_in(&s, "approver-3").await;
+    // ff:synthetic-begin
+    let invite = ed25519_dalek::SigningKey::from_bytes(&[0x62; 32]);
+    // ff:synthetic-end
+    let key = invite.verifying_key().to_bytes();
+    let hexkey: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let body = |k: &str| {
+        json!({"kind": {"type": "provision_account", "tenant": 1, "account": 50,
+            "max_order_qty": 1000, "max_notional": 1000000, "max_open_orders": 10,
+            "invite_key": k}, "activate_in_batches": 10})
+    };
+    let (st, _) = call_as(
+        &s,
+        Some(&op),
+        "POST",
+        "/api/v1/proposals",
+        Some(body("0x12")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "invite key must be 32 bytes");
+    let (st, p) = call_as(
+        &s,
+        Some(&op),
+        "POST",
+        "/api/v1/proposals",
+        Some(body(&hexkey)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let id = p["id"].as_u64().unwrap();
+    let (st, e) = call_as(
+        &s,
+        Some(&op),
+        "POST",
+        "/api/v1/proposals",
+        Some(body(&hexkey)),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"].as_str()),
+        (StatusCode::CONFLICT, Some("AccountAlreadyProposed"))
+    );
+    let uri = format!("/api/v1/proposals/{id}/approve");
+    for (t, k) in [(&a1, 0u8), (&a3, 2)] {
+        let sig = wallet_sig(&s, t, id, k).await;
+        let (st, _) = call_as(&s, Some(t), "POST", &uri, Some(json!({"signature": sig}))).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _) = call(&s, "GET", "/api/v1/book-records", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "no session");
+    let (st, r) = call_as(&s, Some(&op), "GET", "/api/v1/book-records", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let recs = r["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 1, "{r}");
+    let rec = &recs[0];
+    assert_eq!(rec["proposal_id"], id);
+    assert_eq!(rec["provision"]["account"], 50);
+    assert_eq!(
+        rec["provision"]["invite_key"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+        hexkey
+    );
+    assert_eq!(rec["signatures"].as_array().unwrap().len(), 2);
+    // The record the replicas get verifies against the ops keys.
+    let c = s.control.lock().unwrap();
+    let book = c
+        .signed_configs()
+        .iter()
+        .find_map(ff_control::governance::to_book_record)
+        .unwrap();
+    let ops = ff_replica::config::OpsKeys {
+        keys: (0..3)
+            .map(|i| ff_console_api::dev_ops_key(i).verifying_key())
+            .collect(),
+        threshold: 2,
+    };
+    assert!(book.verify(&ops));
+}

@@ -29,6 +29,8 @@ pub mod kind {
     pub const B_UNCLAIMED: u8 = 24;
     /// A registration's binding of an address to the account `target_slot` (revert unbinds it).
     pub const B_BIND: u8 = 25;
+    /// A config record's provisioning of the account `target_slot` (revert removes it).
+    pub const B_PROVISION: u8 = 26;
     pub fn is_result(k: u8) -> bool {
         k <= REGISTER
     }
