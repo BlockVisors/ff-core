@@ -62,6 +62,7 @@ fn read(d: &std::path::Path, root: [u8; 32], id: u32) -> Result<(Store, Vec<Stri
         seen.push(match r {
             Record::Batch(b) => format!("b{}", b.0.batch_seq),
             Record::Checkpoint(v) => format!("c{}/{}", v.batch_seq, v.voter),
+            Record::Snapshot(c) => format!("s{}", c.batch_seq),
         });
         Ok(())
     })?;
@@ -135,6 +136,159 @@ fn corruption_and_foreign_logs_are_refused() {
         read(&d, [5; 32], 2),
         Err(StoreError::Corrupt { .. })
     ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Batches and stable checkpoints from a real 4-replica run.
+fn replica_run() -> (
+    Vec<(BatchHeader, BatchBody, Qc)>,
+    Vec<ff_replica::replica::Checkpoint>,
+) {
+    use ff_book::{AccountLimits, Engine, MarketCfg};
+    use ff_replica::replica::Config;
+    use ff_replica::sim::Sim;
+    use ff_replica::Replica;
+    use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
+    const MS: u64 = 1_000_000;
+    let keys: Vec<SigningKey> = (0..4u8)
+        .map(|i| SigningKey::from_slice(&[i + 1; 32]).unwrap())
+        .collect();
+    let peers = keys.iter().map(|k| *k.verifying_key()).collect::<Vec<_>>();
+    let book = || {
+        let mut e = Engine::new(16, 1024, 1 << 16, 0);
+        e.config_add_market(MarketCfg {
+            base: 0,
+            quote: 1,
+            window_lo: 1_000,
+            window: 64,
+            band_ticks: 0,
+            maker_bps: 2,
+            taker_bps: 5,
+            open: true,
+        });
+        for a in 1..=4 {
+            e.config_account(
+                a,
+                AccountLimits {
+                    max_order_qty: 1_000,
+                    max_notional: u64::MAX / 4,
+                    max_open_orders: 100,
+                },
+            );
+            e.config_credit(a, 0, 1_000_000);
+            e.config_credit(a, 1, 1_000_000_000);
+        }
+        e
+    };
+    let reps = (0..4)
+        .map(|i| {
+            Replica::new(
+                i,
+                Config {
+                    n: 4,
+                    batch_max: 2,
+                    t_vc_ns: 20 * MS,
+                    max_skew_ns: 50 * MS,
+                    checkpoint_every: 10,
+                    retain_batches: u64::MAX,
+                },
+                keys[i as usize].clone(),
+                peers.clone(),
+                book(),
+            )
+        })
+        .collect();
+    let mut s = Sim::new(reps, 3);
+    let mut ckpts = Vec::new();
+    for n in 0..120u64 {
+        let t = 1 + (n % 4) as u32;
+        let r = SignedRequest::sign(
+            Request {
+                trader_handle: t,
+                nonce: n / 4,
+                market_id: 0,
+                side: if n % 2 == 0 { Side::Buy } else { Side::Sell },
+                order_type: OrderType::Limit,
+                kind: Kind::New,
+                price_ticks: 1_010 + n % 5,
+                qty: 1 + n % 3,
+                client_ref: n,
+                expires_at_ns: 30_000_000_000,
+            },
+            &ed25519_dalek::SigningKey::from_bytes(&[t as u8 + 100; 32]),
+        );
+        for rep in s.replicas.iter_mut() {
+            rep.submit(r);
+        }
+        s.run_until((n + 1) * MS, 100_000);
+        if let Some(c) = &s.replicas[0].stable_checkpoint {
+            if ckpts
+                .last()
+                .map_or(true, |x: &ff_replica::replica::Checkpoint| {
+                    x.batch_seq < c.batch_seq
+                })
+            {
+                ckpts.push(c.clone());
+            }
+        }
+    }
+    s.run_until(200 * MS, 100_000);
+    let r0 = &s.replicas[0];
+    let batches = (1..=r0.committed_seq())
+        .map(|q| r0.batch(q).unwrap().clone())
+        .collect();
+    (batches, ckpts)
+}
+
+#[test]
+fn snapshots_start_the_log_after_them_and_come_back_first() {
+    let (batches, ckpts) = replica_run();
+    assert!(
+        batches.len() > 40 && ckpts.len() >= 3,
+        "{} {}",
+        batches.len(),
+        ckpts.len()
+    );
+    let d = dir("snap");
+    let root = [5; 32];
+    let (mut s, _) = read(&d, root, 0).unwrap();
+    let mut written = vec![];
+    for b in &batches {
+        s.append_batch(b).unwrap();
+        if let Some(c) = ckpts.iter().find(|c| c.batch_seq == b.0.batch_seq) {
+            s.write_snapshot(c).unwrap();
+            written.push(c.batch_seq);
+        }
+    }
+    s.sync().unwrap();
+    let last = *written.last().unwrap();
+    assert_eq!((s.snapshot_seq, s.log_base()), (last, last));
+    assert_eq!(s.stored_seq(), batches.len() as u64);
+    // Only the newest snapshots stay, and the log holds only the batches after the last one.
+    let snaps: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("snapshot-") && n.ends_with(".bin"))
+        .collect();
+    assert_eq!(snaps.len(), ff_node::store::SNAPSHOTS_KEPT);
+    let (s, seen) = read(&d, root, 0).unwrap();
+    let mut want = vec![format!("s{last}")];
+    want.extend((last + 1..=batches.len() as u64).map(|q| format!("b{q}")));
+    assert_eq!(seen, want);
+    assert_eq!(
+        s.read_batches(1, u64::MAX, 1_000).unwrap(),
+        batches[last as usize..].to_vec()
+    );
+
+    // The newest snapshot damaged: the older one is used, but the log starts after the newest,
+    // so batches would be missing between them. The node refuses to start.
+    let newest = d.join(format!("snapshot-{last:020}.bin"));
+    let mut b = std::fs::read(&newest).unwrap();
+    let mid = b.len() / 2;
+    b[mid] ^= 1;
+    std::fs::write(&newest, &b).unwrap();
+    assert!(matches!(read(&d, root, 0), Err(StoreError::Gap { .. })));
     let _ = std::fs::remove_dir_all(&d);
 }
 // ff:synthetic-end

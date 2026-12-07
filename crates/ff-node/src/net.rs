@@ -10,13 +10,12 @@
 //! `network` is the genesis state root, so nodes built from different genesis books refuse each
 //! other. Every frame read on an accepted connection is then attributed to that peer, which is
 //! what the replica's `from` relies on. Frames are a `u32` big-endian length and one encoded
-//! message ([`crate::codec`]).
+//! message ([`crate::codec`]), or a whole checkpoint for a peer too far behind for the log.
 //!
 //! The links authenticate peers but do not encrypt. Replica traffic carries signed requests and
 //! batch data, no secrets; it should still run on a private network (open item: TLS or Noise).
 
-use crate::codec::{self, MAX_FRAME};
-use ff_replica::Msg;
+use crate::codec::{self, Wire, MAX_FRAME};
 use k256::ecdsa::signature::{Signer, Verifier};
 use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -133,7 +132,7 @@ pub async fn serve(
     me: u32,
     network: [u8; 32],
     peers: Vec<VerifyingKey>,
-    inbound: mpsc::Sender<(u32, Msg)>,
+    inbound: mpsc::Sender<(u32, Wire)>,
 ) {
     loop {
         let Ok((mut s, addr)) = listener.accept().await else {
@@ -158,7 +157,7 @@ pub async fn serve(
                         return;
                     }
                 };
-                match codec::decode(&frame) {
+                match codec::decode_wire(&frame) {
                     Ok(m) => {
                         if inbound.send((from, m)).await.is_err() {
                             return;
@@ -182,7 +181,7 @@ pub async fn dial(
     addr: String,
     network: [u8; 32],
     key: SigningKey,
-    mut rx: mpsc::Receiver<Msg>,
+    mut rx: mpsc::Receiver<Wire>,
 ) {
     let mut backoff = Duration::from_millis(50);
     loop {
@@ -204,8 +203,18 @@ pub async fn dial(
         backoff = Duration::from_millis(50);
         while let Some(m) = rx.recv().await {
             let mut failed = false;
-            for part in codec::split_for_send(m) {
-                if write_frame(&mut s, &codec::encode(&part)).await.is_err() {
+            let parts = match m {
+                Wire::Msg(m) => codec::split_for_send(m)
+                    .into_iter()
+                    .map(Wire::Msg)
+                    .collect(),
+                w => vec![w],
+            };
+            for part in parts {
+                if write_frame(&mut s, &codec::encode_wire(&part))
+                    .await
+                    .is_err()
+                {
                     failed = true;
                     break;
                 }

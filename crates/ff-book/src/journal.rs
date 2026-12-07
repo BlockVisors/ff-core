@@ -136,6 +136,16 @@ impl Journal {
     }
 
     /// Re-allocates the ring of a detached journal. Positions carry over unchanged.
+    /// A detached journal (no ring) whose committed position is `idx`: what a book image
+    /// restores before [`Journal::reattached`].
+    pub fn detached_at(idx: u64) -> Self {
+        Self {
+            ring: Vec::new(),
+            commit_idx: idx,
+            producer_idx: idx,
+        }
+    }
+
     pub fn reattached(&self, capacity: usize) -> Self {
         assert!(capacity > 0 && self.commit_idx == self.producer_idx);
         Self {

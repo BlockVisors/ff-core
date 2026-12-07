@@ -191,6 +191,7 @@ impl Cluster {
             storage: StorageParams {
                 retain_batches: 128,
                 fsync: false,
+                snapshot_every: 100,
             },
         }
     }
@@ -530,6 +531,9 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
         assert!(s.storage.on_disk && s.storage.checkpoint_seq > 0);
         assert!(s.storage.log_base > 0, "old batches left memory: {s:?}");
         assert!(s.storage.retained_batches < 200, "{s:?}");
+        // Snapshots every 100 batches; the log on disk starts at the newest.
+        assert!(s.storage.snapshot_seq >= 300, "{s:?}");
+        assert_eq!(s.storage.disk_log_base, s.storage.snapshot_seq);
     }
 
     // 2. A follower stops, and restarts from its own disk: replay alone brings it back to the
@@ -545,7 +549,16 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     }
     nodes[a] = Some(c.start(a as u32).await);
     let s = status(&http, all[a]).await.unwrap();
-    assert_eq!(s.storage.replayed, stopped_at.committed_seq);
+    // It installed its newest snapshot, then replayed only the log after it.
+    assert_eq!(
+        s.storage.started_from_snapshot,
+        stopped_at.storage.snapshot_seq
+    );
+    assert_eq!(
+        s.storage.replayed,
+        stopped_at.committed_seq - stopped_at.storage.snapshot_seq
+    );
+    assert!(s.storage.replayed < 100);
     assert!(s.committed_seq >= stopped_at.committed_seq);
     if s.committed_seq == stopped_at.committed_seq {
         assert_eq!(s.committed_root, stopped_at.committed_root);
@@ -557,8 +570,9 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     })
     .await;
 
-    // 3. Another follower loses its disk and starts empty. Its peers no longer hold the early
-    // batches in memory, so they serve them from disk.
+    // 3. Another follower loses its disk and starts empty. No peer holds the early batches any
+    // more, in memory or on disk, so a peer ships it the stable checkpoint, and it takes the
+    // rest from the log.
     let v = wait_for(&http, &all, "quiet", agree).await;
     let leader = (v[0].epoch % 4) as usize;
     let b = (0..4).find(|&i| i != leader && i != a).unwrap();
@@ -570,11 +584,14 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     })
     .await;
     assert_eq!(v[b].storage.replayed, 0);
-    assert!(v.iter().map(|s| s.storage.served_from_disk).sum::<u64>() > 0);
+    assert!(v[b].storage.checkpoints_installed >= 1, "{:?}", v[b]);
+    assert!(v.iter().map(|s| s.storage.checkpoints_sent).sum::<u64>() >= 1);
+    // The installed checkpoint became its first snapshot.
+    assert!(v[b].storage.snapshot_seq > 0, "{:?}", v[b]);
     assert_eq!(v[b].records_consumed, vec![1, 2, 3]);
 
-    // 4. A stored batch altered, with its record hash recomputed so the file itself looks
-    // sound, is caught by replay: the node refuses to start.
+    // 4. A stored batch after the snapshot altered, with its record hash recomputed so the
+    // file itself looks sound, is caught by replay: the node refuses to start.
     let x = (0..4).find(|&i| i != b && nodes[i].is_some()).unwrap();
     let root = nodes[x].as_ref().unwrap().genesis_root;
     nodes[x].take().unwrap().stop();
@@ -587,24 +604,28 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     })
     .unwrap();
     let mut w = Store::open(&forged, root, x as u32, |_| Ok(())).unwrap();
+    let mut altered = None;
     for r in records {
         match r {
+            Record::Snapshot(cp) => w.write_snapshot(&cp).unwrap(),
             Record::Batch(mut bt) => {
-                if bt.0.batch_seq == 50 {
+                if altered.is_none() {
                     bt.0.batch_time_ns += 1;
+                    altered = Some(bt.0.batch_seq);
                 }
                 w.append_batch(&bt).unwrap();
             }
             Record::Checkpoint(v) => w.append_checkpoint(&[v]).unwrap(),
         }
     }
+    let altered = altered.expect("the log holds batches after the snapshot");
     w.sync().unwrap();
     drop(w);
     let mut cfg = c.config(x as u32);
     cfg.data_dir = Some(forged.display().to_string());
     match c.try_start(cfg).await {
         Err(ff_node::node::StartError::Store(ff_node::store::StoreError::Replay { seq })) => {
-            assert_eq!(seq, 50)
+            assert_eq!(seq, altered)
         }
         Err(e) => panic!("unexpected error {e:?}"),
         Ok(_) => panic!("a forged log was accepted"),
