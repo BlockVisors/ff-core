@@ -21,6 +21,8 @@ pub struct Sim {
     transfers: Vec<(u64, u32, Checkpoint)>,
     pub checkpoint_transfer_ns: u64,
     pub checkpoint_transfers: u64,
+    /// When set, every message sent is also copied here (codec tests use it as a corpus).
+    pub recorded: Option<Vec<Msg>>,
 }
 
 impl Sim {
@@ -40,6 +42,7 @@ impl Sim {
             transfers: Vec::new(),
             checkpoint_transfer_ns: 2_000_000,
             checkpoint_transfers: 0,
+            recorded: None,
         }
     }
 
@@ -51,6 +54,9 @@ impl Sim {
     }
 
     fn send(&mut self, from: u32, to: u32, msg: Msg) {
+        if let Some(r) = self.recorded.as_mut() {
+            r.push(msg.clone());
+        }
         if self.partitioned.contains(&from)
             || self.partitioned.contains(&to)
             || (self.drop_per_million > 0 && self.rand() % 1_000_000 < self.drop_per_million)

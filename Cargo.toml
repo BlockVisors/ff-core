@@ -39,6 +39,7 @@ ff-soak = { path = "crates/ff-soak" }
 ff-sdk = { path = "crates/ff-sdk" }
 ff-auth = { path = "crates/ff-auth" }
 ff-config-feed = { path = "crates/ff-config-feed", default-features = false }
+ff-node = { path = "crates/ff-node" }
 sha3 = "0.10"
 arc-swap = "1"
 ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
