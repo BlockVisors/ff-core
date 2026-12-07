@@ -37,6 +37,35 @@ pub struct NodeConfig {
     /// The control plane's record feed. Without it the node takes no governed records.
     #[serde(default)]
     pub feed: Option<FeedSettings>,
+    /// Where the node keeps its committed batches and checkpoint certificates. Without it the
+    /// node keeps nothing on disk and its whole log in memory.
+    #[serde(default)]
+    pub data_dir: Option<String>,
+    #[serde(default)]
+    pub storage: StorageParams,
+}
+
+/// Fewest batches a node with a data directory keeps in memory. More than one sync frame
+/// (64 batches) commits in one step, so nothing leaves memory before it is written.
+pub const MIN_RETAIN: u64 = 128;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct StorageParams {
+    /// Batches kept in memory behind the stable checkpoint (with a data directory; at least
+    /// [`MIN_RETAIN`]). Older ones are served to peers from disk.
+    pub retain_batches: u64,
+    /// fsync after each write. Off only for tests.
+    pub fsync: bool,
+}
+
+impl Default for StorageParams {
+    fn default() -> Self {
+        Self {
+            retain_batches: 1_000,
+            fsync: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -276,6 +305,28 @@ pub struct Status {
     /// Governed records this node's book has consumed, by proposal id (applied or refused).
     pub records_consumed: Vec<u64>,
     pub feed: FeedStatus,
+    pub storage: StorageStatus,
+    /// Peer messages dropped because the sender they name is not the peer that sent them.
+    pub peer_msgs_refused: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageStatus {
+    /// Whether the node keeps state on disk.
+    pub on_disk: bool,
+    /// Batches replayed from disk at start.
+    pub replayed: u64,
+    /// Batches on disk.
+    pub stored_seq: u64,
+    /// Highest checkpoint whose certificate is on disk.
+    pub checkpoint_seq: u64,
+    /// Batches held in memory, and the first of them.
+    pub retained_batches: u64,
+    pub log_base: u64,
+    /// Batches served to peers from disk.
+    pub served_from_disk: u64,
+    /// A torn record was dropped from the end of the file at start.
+    pub truncated_tail: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -324,15 +375,31 @@ fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// Starts a node, binding its listeners from the configuration.
-pub async fn start(l: Loaded) -> std::io::Result<NodeHandle> {
-    let peer = TcpListener::bind(&l.cfg.peer_listen).await?;
-    let api = TcpListener::bind(&l.cfg.api_listen).await?;
-    Ok(start_with(l, peer, api))
+#[derive(Debug)]
+pub enum StartError {
+    Bind(std::io::Error),
+    Store(crate::store::StoreError),
 }
 
-/// Starts a node on listeners the caller bound (tests bind port 0 first).
-pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListener) -> NodeHandle {
+/// Starts a node, binding its listeners from the configuration.
+pub async fn start(l: Loaded) -> Result<NodeHandle, StartError> {
+    let peer = TcpListener::bind(&l.cfg.peer_listen)
+        .await
+        .map_err(StartError::Bind)?;
+    let api = TcpListener::bind(&l.cfg.api_listen)
+        .await
+        .map_err(StartError::Bind)?;
+    start_with(l, peer, api)
+}
+
+/// Starts a node on listeners the caller bound (tests bind port 0 first). With a data
+/// directory, the node first replays what it stored; it refuses to start if that does not
+/// check out.
+pub fn start_with(
+    l: Loaded,
+    peer_listener: TcpListener,
+    api_listener: TcpListener,
+) -> Result<NodeHandle, StartError> {
     let Loaded {
         cfg,
         key,
@@ -352,15 +419,65 @@ pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListen
             t_vc_ns: p.t_vc_ms * 1_000_000,
             max_skew_ns: p.max_skew_ms * 1_000_000,
             checkpoint_every: p.checkpoint_every,
-            // State transfer between processes ships batches, not checkpoints (open item), so a
-            // node keeps its whole log to serve any peer that restarts.
-            retain_batches: u64::MAX,
+            // Without a data directory a node keeps its whole log in memory to serve any peer
+            // that restarts. With one, older batches are served from disk.
+            retain_batches: if cfg.data_dir.is_some() {
+                cfg.storage.retain_batches.max(MIN_RETAIN)
+            } else {
+                u64::MAX
+            },
         },
         key.clone(),
         peers.clone(),
         engine,
     );
     replica.set_ops_keys(ops.clone());
+    let mut storage = StorageStatus::default();
+    let mut store = match &cfg.data_dir {
+        None => None,
+        Some(dir) => {
+            let mut scratch = Vec::new();
+            let r = &mut replica;
+            let s =
+                crate::store::Store::open(std::path::Path::new(dir), genesis_root, cfg.id, |rec| {
+                    match rec {
+                        crate::store::Record::Batch(b) => {
+                            let seq = b.0.batch_seq;
+                            r.handle(
+                                now_ns(),
+                                cfg.id,
+                                Msg::SyncResponse { batches: vec![*b] },
+                                &mut scratch,
+                            );
+                            if r.committed_seq() != seq {
+                                return Err(crate::store::StoreError::Replay { seq });
+                            }
+                        }
+                        crate::store::Record::Checkpoint(v) => {
+                            r.handle(now_ns(), v.voter, Msg::Checkpoint(v), &mut scratch)
+                        }
+                    }
+                    // What the replica would send while replaying (its own checkpoint votes)
+                    // goes nowhere: peers have it already, or will ask.
+                    scratch.clear();
+                    r.pending_ckpt_for.clear();
+                    Ok(())
+                })
+                .map_err(StartError::Store)?;
+            let mut s = s;
+            s.fsync = cfg.storage.fsync;
+            storage.on_disk = true;
+            storage.replayed = s.stored_seq();
+            storage.truncated_tail = s.truncated_tail;
+            if s.truncated_tail {
+                eprintln!(
+                    "ff-node {}: dropped a torn record at the end of its log",
+                    cfg.id
+                );
+            }
+            Some(s)
+        }
+    };
     let peer_addr = peer_listener.local_addr().expect("bound");
     let api_addr = api_listener.local_addr().expect("bound");
     let me = cfg.id;
@@ -405,10 +522,37 @@ pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListen
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut feed = FeedStatus::default();
         let mut warned_checkpoint = false;
+        let mut peer_msgs_refused = 0u64;
         let mut out: Vec<(To, Msg)> = Vec::new();
         loop {
             tokio::select! {
-                Some((from, m)) = in_rx.recv() => replica.handle(now_ns(), from, m, &mut out),
+                Some((from, m)) = in_rx.recv() => {
+                    // The link proved who sent this; a message naming another sender is refused.
+                    let named = match &m {
+                        Msg::ViewChange { from: f, .. }
+                        | Msg::SyncRequest { from: f, .. }
+                        | Msg::Fault { from: f, .. } => Some(*f),
+                        _ => None,
+                    };
+                    if named.is_some_and(|f| f != from) {
+                        peer_msgs_refused += 1;
+                    } else {
+                        if let (Msg::SyncRequest { have_seq, .. }, Some(st)) = (&m, store.as_ref()) {
+                            // Batches the replica no longer holds in memory come from disk.
+                            if *have_seq < replica.log_base() {
+                                match st.read_batches(have_seq + 1, replica.log_base(), 64) {
+                                    Ok(b) if !b.is_empty() => {
+                                        storage.served_from_disk += b.len() as u64;
+                                        out.push((To::One(from), Msg::SyncResponse { batches: b }));
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => eprintln!("ff-node {me}: could not read its log: {e:?}"),
+                                }
+                            }
+                        }
+                        replica.handle(now_ns(), from, m, &mut out)
+                    }
+                }
                 Some(ev) = feed_rx.recv() => match ev {
                     FeedEvent::Records(v, cursor) => {
                         feed.polls_ok += 1;
@@ -440,10 +584,26 @@ pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListen
                                 .map(|p| p.proposal_id)
                                 .collect(),
                             feed: feed.clone(),
+                            storage: StorageStatus {
+                                stored_seq: store.as_ref().map_or(0, |s| s.stored_seq()),
+                                checkpoint_seq: store.as_ref().map_or(0, |s| s.checkpoint_seq),
+                                retained_batches: replica.retained()[0] as u64,
+                                log_base: replica.log_base(),
+                                ..storage.clone()
+                            },
+                            peer_msgs_refused,
                         });
                     }
                 },
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
+            }
+            // Committed batches and new stable checkpoints go to disk before anything the
+            // replica sent leaves. A node that cannot write stops.
+            if let Some(st) = store.as_mut() {
+                if let Err(e) = persist(st, &replica) {
+                    eprintln!("ff-node {me}: cannot write its log, stopping: {e}");
+                    return;
+                }
             }
             for (to, m) in out.drain(..) {
                 let send = |p: usize, m: Msg| {
@@ -463,7 +623,7 @@ pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListen
             }
             if !replica.pending_ckpt_for.is_empty() {
                 replica.pending_ckpt_for.clear();
-                if !warned_checkpoint {
+                if store.is_none() && !warned_checkpoint {
                     warned_checkpoint = true;
                     eprintln!(
                         "ff-node {me}: a peer asked for a checkpoint; checkpoint transfer \
@@ -474,12 +634,36 @@ pub fn start_with(l: Loaded, peer_listener: TcpListener, api_listener: TcpListen
         }
     }));
 
-    NodeHandle {
+    Ok(NodeHandle {
         peer_addr,
         api_addr,
         genesis_root,
         tasks,
+    })
+}
+
+/// Appends what the replica committed since the last call, and the votes of a newer stable
+/// checkpoint, then syncs once.
+fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
+    let mut wrote = false;
+    while st.stored_seq() < r.committed_seq() {
+        let seq = st.stored_seq() + 1;
+        let b = r.batch(seq).ok_or_else(|| {
+            std::io::Error::other(format!("batch {seq} left memory before it was stored"))
+        })?;
+        st.append_batch(b)?;
+        wrote = true;
     }
+    if let Some(c) = &r.stable_checkpoint {
+        if c.batch_seq > st.checkpoint_seq && c.batch_seq <= st.stored_seq() {
+            st.append_checkpoint(&c.votes)?;
+            wrote = true;
+        }
+    }
+    if wrote {
+        st.sync()?;
+    }
+    Ok(())
 }
 
 async fn feed_loop(

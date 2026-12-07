@@ -514,3 +514,42 @@ Tests: 199 Rust tests pass. New tests:
 - `peers_that_cannot_prove_their_key_or_network_are_refused`
 
 fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: node state on disk (2026-12-07)
+
+**What changed.** A node with a `data_dir` keeps its state on disk, restarts from it, and holds only recent batches in memory.
+
+- **The log.** `ff-node::store` writes one append-only file, `node.log`. It has a header (format, genesis root, replica id), then hashed records: each committed batch, and the votes of each stable checkpoint. Batches and new checkpoint certificates are written, and synced, before anything the replica sent leaves the node. A node that cannot write stops.
+- **Restart.** The node streams the file through its replica before its links come up. The replica checks every commit certificate and re-executes every batch, as it does for a sync from peers. The stored checkpoint certificates then let it prune memory as it did when live. Nothing is trusted because it is on disk:
+  - a record cut short at the end (a crash mid-write) is dropped and the file truncated;
+  - a hash mismatch elsewhere, a file from another genesis book or replica, or a batch that does not replay stops the node from starting.
+- **Bounded memory.** With a data directory the replica keeps `storage.retain_batches` batches behind the stable checkpoint (default 1,000, at least 128 so a 64-batch sync frame never prunes unwritten batches). A peer asking for older batches gets them from disk, 64 per response.
+- **Fix found on the way.** Peer links authenticate the sender, but three messages also name a sender inside them (view change, sync request, fault), and the node did not check the two agree. An authenticated peer could have cast a view-change vote in another replica's name. Nodes now refuse such messages and count them (`peer_msgs_refused`).
+
+**How it was checked.**
+- **Store tests:**
+  - records come back in order, and batches can be read back by number;
+  - a torn tail is dropped and the log continues after it;
+  - a flipped byte, another genesis root and another replica id are each refused.
+- **4-node cluster on disk** (one request per batch, 128 batches in memory):
+  - about 460 batches commit. Every node has every batch on disk and holds only 128 to 138 in memory.
+  - A follower stops and restarts from its own disk. Replay alone brings it back to the 401 batches it had stored, with the same root and records, before it hears from a peer. Then it catches up.
+  - Another follower loses its disk and starts empty. Its peers serve the early batches from disk (518 batches served), and it reaches the same root.
+  - A copy of a log with one batch's time changed, its record hash recomputed so the file looks sound, is refused at start: replay fails at batch 50.
+- An authenticated peer sending a view change in another replica's name is refused.
+- Real `ff-node` processes with a data directory created the log, and one restarted from it.
+
+**Open items.**
+- **Replay time grows with history.** A restart re-executes every stored batch. Engine snapshots on disk would bound it, but the engine has no serialization yet.
+- **Disk grows without bound.** The log is never compacted. Snapshots would allow dropping batches before them.
+- **No checkpoint transfer.** Peers serve old batches from disk instead of shipping checkpoints, which needs the same engine serialization.
+- **Locks and votes are not stored.** A replica that crashes and restarts forgets its locked QC and its votes in the current view. That is safe while at most f replicas misbehave, counting such restarts among them. Storing the lock before voting removes the case.
+- **Not measured.** The cost of fsync per commit has not been measured. It is on by default, and the tests turn it off for speed.
+
+Tests: 203 Rust tests pass. New tests:
+- `records_come_back_in_order_and_batches_can_be_read_by_number`
+- `a_torn_tail_is_dropped_and_the_log_continues`
+- `corruption_and_foreign_logs_are_refused`
+- `nodes_restart_from_disk_and_serve_old_batches_from_it`
+
+The handshake test now also covers a forged sender. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.

@@ -2,6 +2,7 @@
 //!
 //! - [`codec`]: replica messages on the wire between nodes.
 //! - [`net`]: authenticated peer links.
+//! - [`store`]: committed batches and checkpoint certificates on disk, replayed on restart.
 //! - [`node`]: configuration, the event loop that owns the replica, the governed-record feed
 //!   loop, and a loopback API (submit a signed request, read status).
 //!
@@ -10,3 +11,4 @@
 pub mod codec;
 pub mod net;
 pub mod node;
+pub mod store;

@@ -8,7 +8,7 @@ use ff_book::governed::AccountProvision;
 use ff_book::AccountLimits;
 use ff_node::node::{
     encode_signed_request, start_with, FeedSettings, GenesisConfig, Loaded, MarketSpec, NodeConfig,
-    NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status,
+    NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status, StorageParams,
 };
 use ff_replica::config::SignedBookConfig;
 use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
@@ -100,6 +100,8 @@ async fn feed_server(lie: bool) -> (SocketAddr, Arc<AtomicU64>) {
 
 struct Cluster {
     dir: std::path::PathBuf,
+    /// Nodes keep state on disk, commit one request per batch and keep few batches in memory.
+    on_disk: bool,
     /// Held for the whole test, so a stopped node's ports stay reserved for its restart.
     peer_listeners: Vec<std::net::TcpListener>,
     api_listeners: Vec<std::net::TcpListener>,
@@ -110,6 +112,10 @@ struct Cluster {
 
 impl Cluster {
     async fn new(tag: &str) -> Self {
+        Self::with(tag, false).await
+    }
+
+    async fn with(tag: &str, on_disk: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("ff-node-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bind = || {
@@ -141,6 +147,7 @@ impl Cluster {
         }
         Self {
             dir,
+            on_disk,
             peer_listeners,
             api_listeners,
             peer_addrs,
@@ -163,7 +170,7 @@ impl Cluster {
             key_file: self.dir.join(format!("vote-{i}.key")).display().to_string(),
             genesis: genesis(),
             replica: ReplicaParams {
-                batch_max: 64,
+                batch_max: if self.on_disk { 1 } else { 64 },
                 t_vc_ms: 300,
                 max_skew_ms: 500,
                 checkpoint_every: 10,
@@ -180,11 +187,25 @@ impl Cluster {
                 allow_http_loopback: true,
                 poll_ms: 100,
             }),
+            data_dir: self.on_disk.then(|| self.data_dir(i).display().to_string()),
+            storage: StorageParams {
+                retain_batches: 128,
+                fsync: false,
+            },
         }
     }
 
+    fn data_dir(&self, i: u32) -> std::path::PathBuf {
+        self.dir.join(format!("data-{i}"))
+    }
+
     async fn start(&self, i: u32) -> NodeHandle {
-        let l: Loaded = self.config(i).load().expect("valid config");
+        self.try_start(self.config(i)).await.expect("node starts")
+    }
+
+    async fn try_start(&self, cfg: NodeConfig) -> Result<NodeHandle, ff_node::node::StartError> {
+        let i = cfg.id;
+        let l: Loaded = cfg.load().expect("valid config");
         let take = |l: &std::net::TcpListener| {
             TcpListener::from_std(l.try_clone().expect("clone listener")).expect("tokio listener")
         };
@@ -403,6 +424,26 @@ async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
     dial_hello(&mut s, 0, 0, &me, &vote_key(0)).await.unwrap();
     assert!(read_frame(&mut s).await.is_err());
 
+    // An authenticated peer that names another replica as the sender is refused.
+    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+        .await
+        .unwrap();
+    dial_hello(&mut s, 1, 0, &me, &vote_key(1)).await.unwrap();
+    let forged = ff_replica::Msg::ViewChange {
+        from: 2,
+        new_epoch: 1,
+        locked: None,
+        committed_seq: 0,
+    };
+    ff_node::net::write_frame(&mut s, &ff_node::codec::encode(&forged))
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    wait_for(&http, &c.api_addrs[..1], "forged sender refused", |v| {
+        v[0].peer_msgs_refused == 1
+    })
+    .await;
+
     // A configuration with a public API address, or a key that is not its own, is refused.
     let mut bad = c.config(0);
     bad.api_listen = "0.0.0.0:7500".into();
@@ -413,7 +454,6 @@ async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
     assert!(!e.0.contains(&hex(&vote_key(1).to_bytes())));
 
     // The API refuses a request whose signature does not verify.
-    let http = reqwest::Client::new();
     let mut r = order(1, 0);
     r.signature[3] ^= 1;
     let resp = http
@@ -425,6 +465,154 @@ async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
     assert_eq!(resp.status(), 400);
 
     node.stop();
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Submits one more request to `addrs` until `f` holds: catching up needs live proposals,
+/// which is when a lagging replica asks for what it missed.
+async fn drive_until<F: Fn(&[Status]) -> bool>(
+    http: &reqwest::Client,
+    addrs: &[SocketAddr],
+    nonce: &mut u64,
+    what: &str,
+    f: F,
+) -> Vec<Status> {
+    let t = Instant::now();
+    loop {
+        let mut v = vec![];
+        for a in addrs {
+            if let Some(s) = status(http, *a).await {
+                v.push(s);
+            }
+        }
+        if v.len() == addrs.len() && f(&v) {
+            return v;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "timed out: {what}: {v:#?}"
+        );
+        submit(http, addrs, &order(1 + (*nonce % 3) as u32, *nonce / 3)).await;
+        *nonce += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
+    use ff_node::store::{Record, Store};
+    let c = Cluster::with("disk", true).await;
+    let http = reqwest::Client::new();
+    let mut nodes: Vec<Option<NodeHandle>> = vec![];
+    for i in 0..4 {
+        nodes.push(Some(c.start(i).await));
+    }
+    let all = c.api_addrs.clone();
+    wait_for(&http, &all, "records consumed", |v| {
+        agree(v) && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+    })
+    .await;
+
+    // 1. Enough batches (one request each) that memory holds only the newest of them.
+    let mut nonce = 0;
+    for _ in 0..400 {
+        submit(&http, &all, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
+        nonce += 1;
+    }
+    let v = wait_for(&http, &all, "400 batches committed and stored", |v| {
+        agree(v)
+            && v.iter()
+                .all(|s| s.mempool == 0 && s.storage.stored_seq == s.committed_seq)
+            && v[0].committed_seq >= 400
+    })
+    .await;
+    for s in &v {
+        assert!(s.storage.on_disk && s.storage.checkpoint_seq > 0);
+        assert!(s.storage.log_base > 0, "old batches left memory: {s:?}");
+        assert!(s.storage.retained_batches < 200, "{s:?}");
+    }
+
+    // 2. A follower stops, and restarts from its own disk: replay alone brings it back to the
+    // state it stopped at, before it has heard from any peer.
+    let leader = (v[0].epoch % 4) as usize;
+    let a = (leader + 1) % 4;
+    let stopped_at = v[a].clone();
+    nodes[a].take().unwrap().stop();
+    let up: Vec<_> = (0..4).filter(|&i| i != a).map(|i| all[i]).collect();
+    for _ in 0..50 {
+        submit(&http, &up, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
+        nonce += 1;
+    }
+    nodes[a] = Some(c.start(a as u32).await);
+    let s = status(&http, all[a]).await.unwrap();
+    assert_eq!(s.storage.replayed, stopped_at.committed_seq);
+    assert!(s.committed_seq >= stopped_at.committed_seq);
+    if s.committed_seq == stopped_at.committed_seq {
+        assert_eq!(s.committed_root, stopped_at.committed_root);
+    }
+    assert!(s.storage.log_base > 0, "replay pruned memory too: {s:?}");
+    assert_eq!(s.records_consumed, vec![1, 2, 3]);
+    drive_until(&http, &all, &mut nonce, "restarted node caught up", |v| {
+        agree(v) && v[a].committed_seq > stopped_at.committed_seq
+    })
+    .await;
+
+    // 3. Another follower loses its disk and starts empty. Its peers no longer hold the early
+    // batches in memory, so they serve them from disk.
+    let v = wait_for(&http, &all, "quiet", agree).await;
+    let leader = (v[0].epoch % 4) as usize;
+    let b = (0..4).find(|&i| i != leader && i != a).unwrap();
+    nodes[b].take().unwrap().stop();
+    std::fs::remove_dir_all(c.data_dir(b as u32)).unwrap();
+    nodes[b] = Some(c.start(b as u32).await);
+    let v = drive_until(&http, &all, &mut nonce, "emptied node caught up", |v| {
+        agree(v) && v[b].storage.stored_seq == v[b].committed_seq
+    })
+    .await;
+    assert_eq!(v[b].storage.replayed, 0);
+    assert!(v.iter().map(|s| s.storage.served_from_disk).sum::<u64>() > 0);
+    assert_eq!(v[b].records_consumed, vec![1, 2, 3]);
+
+    // 4. A stored batch altered, with its record hash recomputed so the file itself looks
+    // sound, is caught by replay: the node refuses to start.
+    let x = (0..4).find(|&i| i != b && nodes[i].is_some()).unwrap();
+    let root = nodes[x].as_ref().unwrap().genesis_root;
+    nodes[x].take().unwrap().stop();
+    let src = c.data_dir(x as u32);
+    let forged = c.dir.join("forged");
+    let mut records = vec![];
+    Store::open(&src, root, x as u32, |r| {
+        records.push(r);
+        Ok(())
+    })
+    .unwrap();
+    let mut w = Store::open(&forged, root, x as u32, |_| Ok(())).unwrap();
+    for r in records {
+        match r {
+            Record::Batch(mut bt) => {
+                if bt.0.batch_seq == 50 {
+                    bt.0.batch_time_ns += 1;
+                }
+                w.append_batch(&bt).unwrap();
+            }
+            Record::Checkpoint(v) => w.append_checkpoint(&[v]).unwrap(),
+        }
+    }
+    w.sync().unwrap();
+    drop(w);
+    let mut cfg = c.config(x as u32);
+    cfg.data_dir = Some(forged.display().to_string());
+    match c.try_start(cfg).await {
+        Err(ff_node::node::StartError::Store(ff_node::store::StoreError::Replay { seq })) => {
+            assert_eq!(seq, 50)
+        }
+        Err(e) => panic!("unexpected error {e:?}"),
+        Ok(_) => panic!("a forged log was accepted"),
+    }
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
     let _ = std::fs::remove_dir_all(&c.dir);
 }
 // ff:synthetic-end

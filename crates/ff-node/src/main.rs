@@ -27,7 +27,7 @@ async fn main() {
     let h = match ff_node::node::start(loaded).await {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("ff-node: could not bind: {e}");
+            eprintln!("ff-node: could not start: {e:?}");
             std::process::exit(2);
         }
     };
