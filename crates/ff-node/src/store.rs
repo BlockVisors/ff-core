@@ -1,30 +1,42 @@
-//! A node's state on disk: its committed batches and the checkpoint certificates it saw, in
-//! one append-only file (`node.log` in the data directory).
+//! A node's state on disk, in its data directory:
 //!
-//! The file starts with a header (`ff-node-log/v1`, the genesis state root, the replica id).
-//! Then records, each `tag(1) ‖ len(4) ‖ payload ‖ sha256(tag ‖ len ‖ payload)`:
+//! - `snapshot-<seq>.bin`: a stable checkpoint (the book image and the replica state the
+//!   checkpoint carries, with its 2f+1 votes), written whole to a temporary file, synced, then
+//!   renamed. The two newest are kept.
+//! - `node.log`: the committed batches after the newest snapshot, and the votes of stable
+//!   checkpoints since, appended as they happen. Each time a snapshot is written the log is
+//!   rewritten to start after it, so the log stays short.
+//!
+//! The log starts with a header (`ff-node-log/v2`, the genesis state root, the replica id, the
+//! sequence number its first batch follows). Then records, each
+//! `tag(1) ‖ len(4) ‖ payload ‖ sha256(tag ‖ len ‖ payload)`:
 //! - tag 1: one committed batch, as a [`crate::codec`] sync response holding that batch;
 //! - tag 2: one checkpoint vote of a stable checkpoint, as a codec checkpoint message.
 //!
-//! On restart the node replays the file through its replica, which checks every commit
-//! certificate and re-executes every batch, then applies the checkpoint certificates so the
-//! replica prunes as it did when live. Nothing on disk is trusted because it is on disk.
+//! On restart the node installs the newest snapshot that checks out (its own hash, its 2f+1
+//! votes, the book's state root), then replays the log after it through its replica, which
+//! checks every commit certificate and re-executes every batch. Nothing on disk is trusted
+//! because it is on disk.
 //!
-//! A record cut short at the end of the file (a crash during a write) is dropped and the file
-//! truncated there; the node fetches those batches from its peers. A record whose hash does not
-//! match anywhere else is corruption: the node refuses to start.
+//! A log record cut short at the end of the file (a crash during a write) is dropped and the
+//! file truncated there; the node fetches those batches from its peers. A record whose hash
+//! does not match anywhere else is corruption: the node refuses to start.
 
 use crate::codec;
+use ff_replica::replica::Checkpoint;
 use ff_replica::{BatchBody, BatchHeader, CheckpointVote, Msg, Qc};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 14] = b"ff-node-log/v1";
-const HEADER_LEN: u64 = 14 + 32 + 4;
+const MAGIC: &[u8; 14] = b"ff-node-log/v2";
+const HEADER_LEN: u64 = 14 + 32 + 4 + 8;
+const SNAP_MAGIC: &[u8; 15] = b"ff-node-snap/v1";
 const TAG_BATCH: u8 = 1;
 const TAG_CHECKPOINT: u8 = 2;
+/// Snapshots kept on disk.
+pub const SNAPSHOTS_KEPT: usize = 2;
 
 pub type Batch = (BatchHeader, BatchBody, Qc);
 
@@ -33,7 +45,7 @@ pub enum StoreError {
     Io(std::io::Error),
     /// The file belongs to another genesis book or another replica.
     WrongNode,
-    /// A record in the middle of the file does not match its hash, or does not decode.
+    /// A record in the middle of the log does not match its hash, or does not decode.
     Corrupt {
         offset: u64,
     },
@@ -45,6 +57,15 @@ pub enum StoreError {
     Replay {
         seq: u64,
     },
+    /// The log starts after every snapshot that checks out: the batches between are missing.
+    Gap {
+        snapshot: u64,
+        log_base: u64,
+    },
+    /// A snapshot did not install (its votes, or its book against the state root).
+    Snapshot {
+        seq: u64,
+    },
 }
 
 impl From<std::io::Error> for StoreError {
@@ -53,21 +74,32 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
-/// One record of the file, handed to the replica in order on restart.
+/// What the store holds, handed to the replica in order on restart: at most one snapshot,
+/// first, then the log after it.
 pub enum Record {
+    Snapshot(Box<Checkpoint>),
     Batch(Box<Batch>),
     Checkpoint(CheckpointVote),
 }
 
 pub struct Store {
+    dir: PathBuf,
     path: PathBuf,
     file: File,
-    /// File offset of each stored batch's record, by sequence number from 1.
+    genesis_root: [u8; 32],
+    id: u32,
+    /// The log's first batch follows this one (the snapshot it was rewritten after).
+    base: u64,
+    /// File offset of each stored batch's record, for batches base+1, base+2, ...
     index: Vec<u64>,
-    /// Highest checkpoint whose certificate is stored.
+    /// Highest checkpoint whose certificate is stored (in the log or a snapshot).
     pub checkpoint_seq: u64,
+    /// Batch the newest snapshot on disk is at (0: none).
+    pub snapshot_seq: u64,
     pub fsync: bool,
-    /// A torn record was dropped from the end of the file when it was opened.
+    /// Batches between snapshots (the node sets it from its configuration).
+    pub snapshot_every: u64,
+    /// A torn record was dropped from the end of the log when it was opened.
     pub truncated_tail: bool,
 }
 
@@ -80,9 +112,73 @@ fn digest(tag: u8, payload: &[u8]) -> [u8; 32] {
         .into()
 }
 
+fn header(genesis_root: [u8; 32], id: u32, base: u64) -> Vec<u8> {
+    let mut h = MAGIC.to_vec();
+    h.extend(genesis_root);
+    h.extend(id.to_be_bytes());
+    h.extend(base.to_be_bytes());
+    h
+}
+
+fn record(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(payload.len() + 37);
+    rec.push(tag);
+    rec.extend((payload.len() as u32).to_be_bytes());
+    rec.extend_from_slice(payload);
+    rec.extend(digest(tag, payload));
+    rec
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+fn snapshot_name(seq: u64) -> String {
+    format!("snapshot-{seq:020}.bin")
+}
+
+/// Snapshot files in `dir`, newest first.
+fn snapshot_files(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(seq) = name
+            .strip_prefix("snapshot-")
+            .and_then(|s| s.strip_suffix(".bin"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            v.push((seq, e.path()));
+        }
+    }
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
+    Ok(v)
+}
+
+/// Reads a snapshot file; `None` if it is not whole, not this node's, or does not decode.
+fn read_snapshot(path: &Path, genesis_root: [u8; 32], id: u32) -> Option<Checkpoint> {
+    let b = std::fs::read(path).ok()?;
+    let head = SNAP_MAGIC.len() + 32 + 4;
+    if b.len() < head + 32 || &b[..SNAP_MAGIC.len()] != SNAP_MAGIC {
+        return None;
+    }
+    let (body, sum) = b.split_at(b.len() - 32);
+    if Sha256::digest(body).as_slice() != sum
+        || body[SNAP_MAGIC.len()..SNAP_MAGIC.len() + 32] != genesis_root
+        || body[SNAP_MAGIC.len() + 32..head] != id.to_be_bytes()
+    {
+        return None;
+    }
+    Checkpoint::decode(&body[head..]).ok()
+}
+
 impl Store {
-    /// Opens (or creates) the store in `dir`, handing each record it holds to `replay` in
-    /// order. Records stream from the file; the whole log is never in memory at once.
+    /// Opens (or creates) the store in `dir`, handing what it holds to `replay` in order: the
+    /// newest snapshot that checks out, then each log record after it. Records stream from the
+    /// file; the whole log is never in memory at once. `replay` returns an error to refuse a
+    /// record (a snapshot that will not install, a batch that will not replay).
     pub fn open(
         dir: &Path,
         genesis_root: [u8; 32],
@@ -96,32 +192,50 @@ impl Store {
             .append(true)
             .create(true)
             .open(&path)?;
-        let mut header = MAGIC.to_vec();
-        header.extend(genesis_root);
-        header.extend(id.to_be_bytes());
         let len = file.metadata()?.len();
         if len == 0 {
-            file.write_all(&header)?;
+            file.write_all(&header(genesis_root, id, 0))?;
             file.sync_all()?;
-            if let Some(d) = path.parent() {
-                // Make the new file's directory entry durable too.
-                if let Ok(d) = File::open(d) {
-                    let _ = d.sync_all();
-                }
-            }
+            sync_dir(dir);
         }
+        let len = file.metadata()?.len();
         file.seek(SeekFrom::Start(0))?;
         let mut r = std::io::BufReader::with_capacity(1 << 20, &file);
         let mut got = vec![0u8; HEADER_LEN as usize];
-        if r.read_exact(&mut got).is_err() || got != header {
+        if r.read_exact(&mut got).is_err()
+            || got[..HEADER_LEN as usize - 8]
+                != header(genesis_root, id, 0)[..HEADER_LEN as usize - 8]
+        {
             return Err(StoreError::WrongNode);
         }
+        let base = u64::from_be_bytes(got[HEADER_LEN as usize - 8..].try_into().expect("8 bytes"));
+
+        // The newest snapshot that is whole and this node's. A snapshot that is whole but does
+        // not install (votes, root) is refused outright: that is not a crash, it is tampering.
+        let mut snapshot_seq = 0;
+        for (seq, p) in snapshot_files(dir)? {
+            if let Some(c) = read_snapshot(&p, genesis_root, id) {
+                if c.batch_seq != seq {
+                    return Err(StoreError::Snapshot { seq });
+                }
+                replay(Record::Snapshot(Box::new(c))).map_err(|_| StoreError::Snapshot { seq })?;
+                snapshot_seq = seq;
+                break;
+            }
+        }
+        if base > snapshot_seq {
+            return Err(StoreError::Gap {
+                snapshot: snapshot_seq,
+                log_base: base,
+            });
+        }
+
         let mut index = Vec::new();
-        let mut checkpoint_seq = 0;
+        let mut checkpoint_seq = snapshot_seq;
         let mut at = HEADER_LEN;
         let mut truncated_tail = false;
         let mut payload = Vec::new();
-        while at < len.max(HEADER_LEN) {
+        while at < len {
             let mut head = [0u8; 5];
             if r.read_exact(&mut head).is_err() {
                 truncated_tail = true;
@@ -144,15 +258,19 @@ impl Store {
             match (tag, codec::decode(&payload)) {
                 (TAG_BATCH, Ok(Msg::SyncResponse { mut batches })) if batches.len() == 1 => {
                     let b = batches.pop().expect("one batch");
-                    if b.0.batch_seq != index.len() as u64 + 1 {
+                    if b.0.batch_seq != base + index.len() as u64 + 1 {
                         return Err(StoreError::OutOfOrder { offset: at });
                     }
                     index.push(at);
-                    replay(Record::Batch(Box::new(b)))?;
+                    if b.0.batch_seq > snapshot_seq {
+                        replay(Record::Batch(Box::new(b)))?;
+                    }
                 }
                 (TAG_CHECKPOINT, Ok(Msg::Checkpoint(v))) => {
-                    checkpoint_seq = checkpoint_seq.max(v.batch_seq);
-                    replay(Record::Checkpoint(v))?;
+                    if v.batch_seq > snapshot_seq {
+                        checkpoint_seq = checkpoint_seq.max(v.batch_seq);
+                        replay(Record::Checkpoint(v))?;
+                    }
                 }
                 _ => return Err(StoreError::Corrupt { offset: at }),
             }
@@ -163,39 +281,52 @@ impl Store {
             file.set_len(at)?;
             file.sync_all()?;
         }
-        Ok(Self {
+        let mut s = Self {
+            dir: dir.to_path_buf(),
             path,
             file,
+            genesis_root,
+            id,
+            base,
             index,
             checkpoint_seq,
+            snapshot_seq,
             fsync: true,
+            snapshot_every: 1_000,
             truncated_tail,
-        })
+        };
+        // A crash between writing a snapshot and rewriting the log can leave a log that ends
+        // before the snapshot: start the log after the snapshot.
+        if s.snapshot_seq > s.base + s.index.len() as u64 {
+            let seq = s.snapshot_seq;
+            s.compact_log(seq)?;
+        }
+        Ok(s)
     }
 
-    /// Batches stored, which are 1..=stored_seq.
+    /// Batches on disk end here (in the log, or covered by the newest snapshot).
     pub fn stored_seq(&self) -> u64 {
-        self.index.len() as u64
+        (self.base + self.index.len() as u64).max(self.snapshot_seq)
     }
 
-    fn append(&mut self, tag: u8, payload: &[u8]) -> std::io::Result<u64> {
-        let at = self.file.metadata()?.len();
-        let mut rec = Vec::with_capacity(payload.len() + 37);
-        rec.push(tag);
-        rec.extend((payload.len() as u32).to_be_bytes());
-        rec.extend_from_slice(payload);
-        rec.extend(digest(tag, payload));
-        self.file.write_all(&rec)?;
-        Ok(at)
+    /// The log's first batch follows this one.
+    pub fn log_base(&self) -> u64 {
+        self.base
     }
 
     /// Appends the next committed batch (`stored_seq() + 1`).
     pub fn append_batch(&mut self, b: &Batch) -> std::io::Result<()> {
         assert_eq!(b.0.batch_seq, self.stored_seq() + 1, "batches in order");
+        assert_eq!(
+            self.stored_seq(),
+            self.base + self.index.len() as u64,
+            "log continues"
+        );
         let payload = codec::encode(&Msg::SyncResponse {
             batches: vec![b.clone()],
         });
-        let at = self.append(TAG_BATCH, &payload)?;
+        let at = self.file.metadata()?.len();
+        self.file.write_all(&record(TAG_BATCH, &payload))?;
         self.index.push(at);
         Ok(())
     }
@@ -203,7 +334,8 @@ impl Store {
     /// Appends the votes of a stable checkpoint.
     pub fn append_checkpoint(&mut self, votes: &[CheckpointVote]) -> std::io::Result<()> {
         for v in votes {
-            self.append(TAG_CHECKPOINT, &codec::encode(&Msg::Checkpoint(v.clone())))?;
+            let p = codec::encode(&Msg::Checkpoint(v.clone()));
+            self.file.write_all(&record(TAG_CHECKPOINT, &p))?;
             self.checkpoint_seq = self.checkpoint_seq.max(v.batch_seq);
         }
         Ok(())
@@ -217,13 +349,84 @@ impl Store {
         Ok(())
     }
 
-    /// Stored batches `from..=to` (at most `max`), read back from the file.
+    /// Writes `c` as the newest snapshot, then rewrites the log to hold only the batches after
+    /// it, and drops all but the newest [`SNAPSHOTS_KEPT`] snapshots. Each step is durable
+    /// before the next: a crash anywhere leaves a snapshot and a log that start where the
+    /// other ends, or overlap.
+    pub fn write_snapshot(&mut self, c: &Checkpoint) -> std::io::Result<()> {
+        let seq = c.batch_seq;
+        let mut body = SNAP_MAGIC.to_vec();
+        body.extend(self.genesis_root);
+        body.extend(self.id.to_be_bytes());
+        body.extend(c.encode());
+        let sum = Sha256::digest(&body);
+        body.extend(sum);
+        let tmp = self.dir.join(format!("{}.tmp", snapshot_name(seq)));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.dir.join(snapshot_name(seq)))?;
+        sync_dir(&self.dir);
+        self.snapshot_seq = seq;
+        self.checkpoint_seq = self.checkpoint_seq.max(seq);
+
+        self.compact_log(seq)?;
+        for (_, p) in snapshot_files(&self.dir)?.into_iter().skip(SNAPSHOTS_KEPT) {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(())
+    }
+
+    /// Rewrites the log to start after batch `seq` (the newest snapshot), keeping the batches
+    /// after it.
+    fn compact_log(&mut self, seq: u64) -> std::io::Result<()> {
+        let keep = if self.base + (self.index.len() as u64) > seq {
+            self.read_batches(seq + 1, u64::MAX, usize::MAX)
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?
+        } else {
+            Vec::new()
+        };
+        let tmp = self.dir.join("node.log.tmp");
+        let mut index = Vec::with_capacity(keep.len());
+        {
+            let mut f = File::create(&tmp)?;
+            let mut at = HEADER_LEN;
+            f.write_all(&header(self.genesis_root, self.id, seq))?;
+            for b in &keep {
+                let rec = record(
+                    TAG_BATCH,
+                    &codec::encode(&Msg::SyncResponse {
+                        batches: vec![b.clone()],
+                    }),
+                );
+                f.write_all(&rec)?;
+                index.push(at);
+                at += rec.len() as u64;
+            }
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        sync_dir(&self.dir);
+        self.file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        self.base = seq;
+        self.index = index;
+
+        Ok(())
+    }
+
+    /// Stored batches `from..=to` still in the log (at most `max`), read back from the file.
     pub fn read_batches(&self, from: u64, to: u64, max: usize) -> Result<Vec<Batch>, StoreError> {
         let mut f = File::open(&self.path)?;
         let mut out = Vec::new();
-        let mut seq = from.max(1);
-        while seq <= to.min(self.stored_seq()) && out.len() < max {
-            let at = self.index[(seq - 1) as usize];
+        let mut seq = from.max(self.base + 1);
+        let last = self.base + self.index.len() as u64;
+        while seq <= to.min(last) && out.len() < max {
+            let at = self.index[(seq - self.base - 1) as usize];
             f.seek(SeekFrom::Start(at))?;
             let mut head = [0u8; 5];
             f.read_exact(&mut head)?;

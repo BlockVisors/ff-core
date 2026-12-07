@@ -35,6 +35,16 @@ impl IdMap {
         }
     }
 
+    /// Rebuilds a map from its table (a book image). `None` unless the table length is a power
+    /// of two, at least 2, and every entry's state is known.
+    pub fn from_table(t: Vec<Entry>) -> Option<Self> {
+        if t.len() < 2 || !t.len().is_power_of_two() || t.iter().any(|e| e.state > TOMB) {
+            return None;
+        }
+        let mask = t.len() - 1;
+        Some(Self { t, mask })
+    }
+
     pub fn find(&self, trader: u32, client_ref: u64) -> Option<(usize, u32)> {
         let mut i = h(trader, client_ref) as usize & self.mask;
         for _ in 0..=self.mask {

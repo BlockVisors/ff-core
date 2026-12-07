@@ -553,3 +553,41 @@ Tests: 203 Rust tests pass. New tests:
 - `nodes_restart_from_disk_and_serve_old_batches_from_it`
 
 The handshake test now also covers a forged sender. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: book snapshots (2026-12-07)
+
+**What changed.** Nodes snapshot the book and the replica's checkpoint state, restart from the newest snapshot, keep only a short log, and ship a checkpoint to a peer too far behind for any log.
+
+- **Book images.** `Engine::encode_image` and `Engine::decode_image` (`ff-book-image/v1`) cover every field of the committed book: markets with their price levels and bitmaps, accounts, the order slab and free list, the id map, bridge state and configuration, held deposits, invites, registrations and provisioning records. The encoding is canonical, so two replicas at the same batch produce the same bytes. Decoding is strict: counts must fit, every index must point inside its table, enum bytes must be known, and nothing may follow.
+- **Checkpoints as bytes.** `Checkpoint::encode` and `Checkpoint::decode` (`ff-checkpoint/v1`) carry the batch, the state root, the 2f+1 votes, the chain head, the header hash, the replica's unspent-request set and the book image. Decoding refuses a book whose state root is not the one named. Installing still checks the votes.
+- **On disk.** Each snapshot file is written to a temporary file, synced, renamed, and the directory synced. The two newest are kept. When the stable checkpoint passes `storage.snapshot_every` batches (default 1,000), the node writes a snapshot, then rewrites the log to start after it, so the log stays short. A crash between the two leaves a snapshot and a log that meet or overlap; at start, a log that ends before the snapshot is reset to follow it.
+- **Restart.** The node installs the newest snapshot that is whole and its own, then replays only the log after it. If the newest snapshot is damaged and the log starts after it, the batches in between are missing, and the node refuses to start.
+- **Checkpoint transfer.** When a peer asks for batches that no node holds any more, the replica already marked it for a checkpoint. The node now ships its stable checkpoint, at most once a second per peer. The receiver installs it only with 2f+1 valid votes on a root its book matches, only ahead of what it has committed, and writes it as its first snapshot.
+
+**How it was checked.**
+- A restored book is the same book. A book using every part of the state (two markets, resting orders, held deposits, a registration, provisioning records) was restored from its image after 3,000 requests. It had the same root and re-encoded to the same bytes. For 3,000 more requests it gave the same outcome and the same journal records as the original. Images exist only at commit boundaries. Sampled truncations and byte flips are refused without a panic.
+- A real 4-replica run's batches and checkpoints were written to the store with snapshots:
+  - only the newest two snapshots remain, and the log starts after the newest;
+  - reopening gives the snapshot first and then the later batches;
+  - a damaged newest snapshot makes start refuse with the gap named.
+- A checkpoint round-trips through the wire format, and damaged checkpoints never decode to a different book under the same root.
+- **4-node cluster** (snapshots every 100 batches, about 450 batches):
+  - every node had a snapshot at 400 and a log starting there;
+  - a stopped follower restarted from its batch-400 snapshot and replayed 1 batch;
+  - a follower that lost its disk was shipped the checkpoint at batch 450, installed it, wrote it as its snapshot, and caught up;
+  - a log with a batch after the snapshot altered (record hash recomputed) was refused at start.
+
+**Open items.**
+- **Image size and frames.** A checkpoint frame may now be up to 64 MiB, to fit the book image. A book configured past that (several million order slots) would need chunked transfer.
+- **What the root does not cover.** The state root does not cover the free list, the id map or the level bitmaps. A peer with valid votes could ship altered internals. The receiving replica would then diverge at its next batch and its result commitments would expose it, so this is a liveness risk for that replica, not a safety one. Covering them in the root would close it.
+- **Locks and votes are still not stored** (see the previous section).
+- **Not measured.** The cost of encoding and writing snapshots has not been measured.
+
+Tests: 208 Rust tests pass. New tests:
+- `a_restored_book_is_the_same_book`
+- `images_exist_only_at_commit_boundaries`
+- `malformed_images_are_refused_without_panicking`
+- `snapshots_start_the_log_after_them_and_come_back_first`
+- `checkpoints_travel_whole_and_damage_is_refused`
+
+The disk cluster test now covers snapshots and checkpoint transfer. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.

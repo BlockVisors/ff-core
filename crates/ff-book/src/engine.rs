@@ -8,6 +8,9 @@ pub const ASSETS: usize = 8;
 const NIL: u32 = u32::MAX;
 const BPS: u128 = 10_000;
 
+mod image;
+pub use image::ImageError;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarketCfg {
     pub base: u8,

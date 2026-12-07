@@ -63,7 +63,7 @@ fn request(trader: u32, nonce: u64, side: Side, px: u64) -> SignedRequest {
 }
 
 /// Every message a 4-replica run sends, with a silent leader so view changes happen too.
-fn corpus() -> Vec<Msg> {
+fn corpus() -> (Vec<Msg>, ff_replica::replica::Checkpoint) {
     let keys: Vec<SigningKey> = (0..4u8)
         .map(|i| SigningKey::from_slice(&[i + 1; 32]).unwrap())
         .collect();
@@ -112,7 +112,11 @@ fn corpus() -> Vec<Msg> {
         s.run_until((ms + 1) * MS, 100_000);
     }
     s.run_until(200 * MS, 100_000);
-    s.recorded.take().unwrap()
+    let c = s.replicas[0]
+        .stable_checkpoint
+        .clone()
+        .expect("a stable checkpoint");
+    (s.recorded.take().unwrap(), c)
 }
 
 fn full_body() -> BatchBody {
@@ -273,7 +277,7 @@ fn round_trips(m: &Msg) {
 
 #[test]
 fn every_message_of_a_replica_run_round_trips() {
-    let c = corpus();
+    let (c, _) = corpus();
     let kinds = |f: fn(&Msg) -> bool| c.iter().filter(|m| f(m)).count();
     assert!(kinds(|m| matches!(m, Msg::Propose { .. })) > 20);
     assert!(kinds(|m| matches!(m, Msg::Vote(_))) > 100);
@@ -332,5 +336,28 @@ fn long_sync_responses_go_out_in_ordered_frames() {
         got.extend(batches);
     }
     assert_eq!(got, batches);
+}
+
+#[test]
+fn checkpoints_travel_whole_and_damage_is_refused() {
+    use ff_node::codec::{decode_wire, encode_wire, Wire};
+    let (_, c) = corpus();
+    let b = encode_wire(&Wire::Checkpoint(Box::new(c.clone())));
+    let Ok(Wire::Checkpoint(d)) = decode_wire(&b) else {
+        panic!("not a checkpoint")
+    };
+    assert_eq!((d.batch_seq, d.state_root), (c.batch_seq, c.state_root));
+    assert_eq!(d.encode(), c.encode());
+    // A truncated or bit-flipped checkpoint never decodes into one that claims the same root
+    // with a different book (decode checks the book against the root).
+    let step = (b.len() / 500).max(1);
+    for i in (1..b.len()).step_by(step) {
+        assert!(decode_wire(&b[..i]).is_err());
+        let mut f = b.clone();
+        f[i] ^= 0x40;
+        if let Ok(Wire::Checkpoint(x)) = decode_wire(&f) {
+            assert_ne!(x.encode(), c.encode());
+        }
+    }
 }
 // ff:synthetic-end

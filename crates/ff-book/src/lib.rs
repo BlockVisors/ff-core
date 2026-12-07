@@ -22,7 +22,7 @@ pub mod journal;
 
 pub use engine::Verdict;
 pub use engine::{
-    registration_message, AccountLimits, BridgeState, Engine, FillInfo, MarketCfg, Outcome,
-    ProvisionRefusal, Provisioned, RegisterRefusal, RejectReason, Status, ASSETS,
+    registration_message, AccountLimits, BridgeState, Engine, FillInfo, ImageError, MarketCfg,
+    Outcome, ProvisionRefusal, Provisioned, RegisterRefusal, RejectReason, Status, ASSETS,
 };
 pub use journal::Journal;

@@ -13,8 +13,8 @@ use ff_replica::{BatchBody, BatchHeader, CheckpointVote, Msg, Phase, Qc, Vote};
 use ff_settle::chains::{Deposit, Registration};
 use ff_wire::{Request, SignedRequest, ENCODED_LEN};
 
-/// Largest frame a node sends or reads.
-pub const MAX_FRAME: usize = 32 << 20;
+/// Largest frame a node sends or reads (a checkpoint carries the whole book image).
+pub const MAX_FRAME: usize = 64 << 20;
 /// Longest fault reason carried.
 pub const MAX_REASON: usize = 1024;
 /// Longest signature carried in a vote (k256 compact signatures are 64 bytes).
@@ -528,4 +528,39 @@ pub fn decode(b: &[u8]) -> Result<Msg, CodecError> {
         return Err(CodecError::Trailing(b.len() - r.i));
     }
     Ok(m)
+}
+
+/// What travels on a peer link: a replica message, or a whole checkpoint for a peer too far
+/// behind to catch up from the log (tag 10, [`ff_replica::replica::Checkpoint::encode`]).
+// Replica messages are the hot path; only the rare checkpoint is boxed.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+pub enum Wire {
+    Msg(Msg),
+    Checkpoint(Box<ff_replica::replica::Checkpoint>),
+}
+
+const TAG_CHECKPOINT: u8 = 10;
+
+pub fn encode_wire(w: &Wire) -> Vec<u8> {
+    match w {
+        Wire::Msg(m) => encode(m),
+        Wire::Checkpoint(c) => {
+            let mut v = vec![TAG_CHECKPOINT];
+            v.extend(c.encode());
+            v
+        }
+    }
+}
+
+pub fn decode_wire(b: &[u8]) -> Result<Wire, CodecError> {
+    if b.first() == Some(&TAG_CHECKPOINT) {
+        if b.len() > MAX_FRAME {
+            return Err(CodecError::TooLong("frame"));
+        }
+        return ff_replica::replica::Checkpoint::decode(&b[1..])
+            .map(|c| Wire::Checkpoint(Box::new(c)))
+            .map_err(|_| CodecError::BadValue("checkpoint"));
+    }
+    decode(b).map(Wire::Msg)
 }

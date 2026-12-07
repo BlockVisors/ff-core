@@ -92,6 +92,123 @@ impl Unspent {
     }
 }
 
+/// Why checkpoint bytes were refused ([`Checkpoint::decode`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointImageError {
+    BadMagic,
+    Truncated,
+    BadValue(&'static str),
+    Book(ff_book::ImageError),
+    Trailing(usize),
+}
+
+const CHECKPOINT_MAGIC: &[u8] = b"ff-checkpoint/v1";
+
+impl Checkpoint {
+    /// The checkpoint as bytes (`ff-checkpoint/v1`): what a node writes to disk and ships to a
+    /// peer that is too far behind for the log. The book image is [`Engine::encode_image`].
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = CHECKPOINT_MAGIC.to_vec();
+        o.extend(self.batch_seq.to_be_bytes());
+        o.extend(self.state_root);
+        o.extend(self.chain);
+        o.extend(self.header_hash);
+        o.extend((self.votes.len() as u32).to_be_bytes());
+        for v in &self.votes {
+            o.extend(v.voter.to_be_bytes());
+            o.extend((v.sig.len() as u32).to_be_bytes());
+            o.extend(&v.sig);
+        }
+        o.extend((self.unspent.by_key.len() as u64).to_be_bytes());
+        for ((t, n, d), e) in &self.unspent.by_key {
+            o.extend(t.to_be_bytes());
+            o.extend(n.to_be_bytes());
+            o.extend(d);
+            o.extend(e.to_be_bytes());
+        }
+        let img = self
+            .snapshot
+            .encode_image()
+            .expect("checkpoint snapshots are taken at commit boundaries");
+        o.extend((img.len() as u64).to_be_bytes());
+        o.extend(img);
+        o
+    }
+
+    /// Inverse of [`Checkpoint::encode`]. Checks the bytes are well formed and that the book's
+    /// state root is the one the checkpoint names; the votes are checked by whoever installs it
+    /// ([`Replica::install_checkpoint`]).
+    pub fn decode(b: &[u8]) -> Result<Checkpoint, CheckpointImageError> {
+        use CheckpointImageError as E;
+        if !b.starts_with(CHECKPOINT_MAGIC) {
+            return Err(E::BadMagic);
+        }
+        let mut i = CHECKPOINT_MAGIC.len();
+        let mut take = |n: usize| -> Result<&[u8], E> {
+            if b.len() - i < n {
+                return Err(E::Truncated);
+            }
+            i += n;
+            Ok(&b[i - n..i])
+        };
+        let batch_seq = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+        let state_root: [u8; 32] = take(32)?.try_into().expect("32");
+        let chain: [u8; 32] = take(32)?.try_into().expect("32");
+        let header_hash: [u8; 32] = take(32)?.try_into().expect("32");
+        let nv = u32::from_be_bytes(take(4)?.try_into().expect("4")) as usize;
+        if nv > 1024 {
+            return Err(E::BadValue("votes"));
+        }
+        let mut votes = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            let voter = u32::from_be_bytes(take(4)?.try_into().expect("4"));
+            let n = u32::from_be_bytes(take(4)?.try_into().expect("4")) as usize;
+            if n > 128 {
+                return Err(E::BadValue("vote signature"));
+            }
+            votes.push(CheckpointVote {
+                batch_seq,
+                state_root,
+                voter,
+                sig: take(n)?.to_vec(),
+            });
+        }
+        let nu = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+        let mut unspent = Unspent::default();
+        for _ in 0..nu {
+            let e = take(52)?;
+            let t = u32::from_be_bytes(e[0..4].try_into().expect("4"));
+            let n = u64::from_be_bytes(e[4..12].try_into().expect("8"));
+            let d: [u8; 32] = e[12..44].try_into().expect("32");
+            let x = u64::from_be_bytes(e[44..52].try_into().expect("8"));
+            unspent.insert(t, n, d, x);
+        }
+        if unspent.len() as u64 != nu {
+            return Err(E::BadValue("unspent entry repeated"));
+        }
+        let ni = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+        let img = take(usize::try_from(ni).map_err(|_| E::Truncated)?)?;
+        let book = Engine::decode_image(img, 1).map_err(E::Book)?;
+        if i != b.len() {
+            return Err(E::Trailing(b.len() - i));
+        }
+        if book.state_root() != state_root {
+            return Err(E::BadValue("book does not match the state root"));
+        }
+        Ok(Checkpoint {
+            batch_seq,
+            state_root,
+            votes,
+            snapshot: book
+                .checkpoint_image()
+                .expect("restored at a commit boundary"),
+            chain,
+            header_hash,
+            unspent,
+        })
+    }
+}
+
 const EVICT_EVERY_NS: u64 = 100_000_000;
 
 /// What the replica did with a submitted request.

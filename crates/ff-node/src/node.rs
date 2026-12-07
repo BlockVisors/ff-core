@@ -57,6 +57,9 @@ pub struct StorageParams {
     pub retain_batches: u64,
     /// fsync after each write. Off only for tests.
     pub fsync: bool,
+    /// Write a snapshot when the stable checkpoint is this many batches past the last one
+    /// (and start the log after it).
+    pub snapshot_every: u64,
 }
 
 impl Default for StorageParams {
@@ -64,6 +67,7 @@ impl Default for StorageParams {
         Self {
             retain_batches: 1_000,
             fsync: true,
+            snapshot_every: 1_000,
         }
     }
 }
@@ -327,6 +331,14 @@ pub struct StorageStatus {
     pub served_from_disk: u64,
     /// A torn record was dropped from the end of the file at start.
     pub truncated_tail: bool,
+    /// Batch the newest snapshot on disk is at, and the batch the log on disk follows.
+    pub snapshot_seq: u64,
+    pub disk_log_base: u64,
+    /// Whether start installed a snapshot (and from which batch it replayed the log).
+    pub started_from_snapshot: u64,
+    /// Checkpoints shipped to peers too far behind for the log, and installed from peers.
+    pub checkpoints_sent: u64,
+    pub checkpoints_installed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -441,6 +453,13 @@ pub fn start_with(
             let s =
                 crate::store::Store::open(std::path::Path::new(dir), genesis_root, cfg.id, |rec| {
                     match rec {
+                        crate::store::Record::Snapshot(c) => {
+                            if !r.install_checkpoint(&c) {
+                                return Err(crate::store::StoreError::Snapshot {
+                                    seq: c.batch_seq,
+                                });
+                            }
+                        }
                         crate::store::Record::Batch(b) => {
                             let seq = b.0.batch_seq;
                             r.handle(
@@ -466,8 +485,10 @@ pub fn start_with(
                 .map_err(StartError::Store)?;
             let mut s = s;
             s.fsync = cfg.storage.fsync;
+            s.snapshot_every = cfg.storage.snapshot_every.max(1);
             storage.on_disk = true;
-            storage.replayed = s.stored_seq();
+            storage.started_from_snapshot = s.snapshot_seq;
+            storage.replayed = s.stored_seq() - s.snapshot_seq;
             storage.truncated_tail = s.truncated_tail;
             if s.truncated_tail {
                 eprintln!(
@@ -483,7 +504,7 @@ pub fn start_with(
     let me = cfg.id;
     let mut tasks = Vec::new();
 
-    let (in_tx, mut in_rx) = mpsc::channel::<(u32, Msg)>(net::SEND_QUEUE);
+    let (in_tx, mut in_rx) = mpsc::channel::<(u32, crate::codec::Wire)>(net::SEND_QUEUE);
     tasks.push(tokio::spawn(net::serve(
         peer_listener,
         me,
@@ -491,7 +512,7 @@ pub fn start_with(
         peers.clone(),
         in_tx,
     )));
-    let mut out_tx: Vec<Option<mpsc::Sender<Msg>>> = Vec::new();
+    let mut out_tx: Vec<Option<mpsc::Sender<crate::codec::Wire>>> = Vec::new();
     for (i, pc) in cfg.peers.iter().enumerate() {
         if i as u32 == me {
             out_tx.push(None);
@@ -521,12 +542,26 @@ pub fn start_with(
         let mut tick = tokio::time::interval(Duration::from_millis(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut feed = FeedStatus::default();
-        let mut warned_checkpoint = false;
         let mut peer_msgs_refused = 0u64;
+        // Checkpoint last shipped to each peer, so one request does not ship it again.
+        let mut shipped: std::collections::BTreeMap<u32, (u64, std::time::Instant)> =
+            Default::default();
         let mut out: Vec<(To, Msg)> = Vec::new();
         loop {
             tokio::select! {
-                Some((from, m)) = in_rx.recv() => {
+                Some((from, w)) = in_rx.recv() => {
+                    let m = match w {
+                        crate::codec::Wire::Msg(m) => m,
+                        crate::codec::Wire::Checkpoint(c) => {
+                            // Installed only with 2f+1 valid votes on a root the book matches,
+                            // and only ahead of what this replica has committed.
+                            if replica.install_checkpoint(&c) {
+                                storage.checkpoints_installed += 1;
+                            }
+                            continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me);
+                            continue;
+                        }
+                    };
                     // The link proved who sent this; a message naming another sender is refused.
                     let named = match &m {
                         Msg::ViewChange { from: f, .. }
@@ -539,7 +574,7 @@ pub fn start_with(
                     } else {
                         if let (Msg::SyncRequest { have_seq, .. }, Some(st)) = (&m, store.as_ref()) {
                             // Batches the replica no longer holds in memory come from disk.
-                            if *have_seq < replica.log_base() {
+                            if *have_seq < replica.log_base() && *have_seq >= st.log_base() {
                                 match st.read_batches(have_seq + 1, replica.log_base(), 64) {
                                     Ok(b) if !b.is_empty() => {
                                         storage.served_from_disk += b.len() as u64;
@@ -589,6 +624,8 @@ pub fn start_with(
                                 checkpoint_seq: store.as_ref().map_or(0, |s| s.checkpoint_seq),
                                 retained_batches: replica.retained()[0] as u64,
                                 log_base: replica.log_base(),
+                                snapshot_seq: store.as_ref().map_or(0, |s| s.snapshot_seq),
+                                disk_log_base: store.as_ref().map_or(0, |s| s.log_base()),
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
@@ -597,38 +634,30 @@ pub fn start_with(
                 },
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
             }
-            // Committed batches and new stable checkpoints go to disk before anything the
-            // replica sent leaves. A node that cannot write stops.
-            if let Some(st) = store.as_mut() {
-                if let Err(e) = persist(st, &replica) {
-                    eprintln!("ff-node {me}: cannot write its log, stopping: {e}");
-                    return;
-                }
+            if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me) {
+                return;
             }
-            for (to, m) in out.drain(..) {
-                let send = |p: usize, m: Msg| {
-                    if let Some(Some(tx)) = out_tx.get(p) {
-                        // A full queue drops the message; the protocol recovers.
-                        let _ = tx.try_send(m);
-                    }
+            // Peers too far behind for any log get the stable checkpoint itself, at most once
+            // a second per peer and checkpoint.
+            for (to, seq) in std::mem::take(&mut replica.pending_ckpt_for) {
+                let Some(c) = replica.stable_checkpoint.as_ref().filter(|c| c.batch_seq == seq)
+                else {
+                    continue;
                 };
-                match to {
-                    To::All => {
-                        for p in 0..out_tx.len() {
-                            send(p, m.clone());
-                        }
-                    }
-                    To::One(p) => send(p as usize, m),
+                let recent = shipped
+                    .get(&to)
+                    .is_some_and(|(s, t)| *s == seq && t.elapsed() < Duration::from_secs(1));
+                if recent {
+                    continue;
                 }
-            }
-            if !replica.pending_ckpt_for.is_empty() {
-                replica.pending_ckpt_for.clear();
-                if store.is_none() && !warned_checkpoint {
-                    warned_checkpoint = true;
-                    eprintln!(
-                        "ff-node {me}: a peer asked for a checkpoint; checkpoint transfer \
-                         between processes is not built, it catches up from the log instead"
-                    );
+                if let Some(Some(tx)) = out_tx.get(to as usize) {
+                    if tx
+                        .try_send(crate::codec::Wire::Checkpoint(Box::new(c.clone())))
+                        .is_ok()
+                    {
+                        shipped.insert(to, (seq, std::time::Instant::now()));
+                        storage.checkpoints_sent += 1;
+                    }
                 }
             }
         }
@@ -642,9 +671,54 @@ pub fn start_with(
     })
 }
 
-/// Appends what the replica committed since the last call, and the votes of a newer stable
-/// checkpoint, then syncs once.
+/// After each event: committed batches and new stable checkpoints go to disk before anything
+/// the replica sent leaves; then its messages go out. `false`: the node cannot write and stops.
+fn continue_after_event(
+    replica: &mut Replica,
+    store: &mut Option<crate::store::Store>,
+    out: &mut Vec<(To, Msg)>,
+    out_tx: &[Option<mpsc::Sender<crate::codec::Wire>>],
+    me: u32,
+) -> bool {
+    if let Some(st) = store.as_mut() {
+        if let Err(e) = persist(st, replica) {
+            eprintln!("ff-node {me}: cannot write its state, stopping: {e}");
+            return false;
+        }
+    }
+    for (to, m) in out.drain(..) {
+        let send = |p: usize, m: Msg| {
+            if let Some(Some(tx)) = out_tx.get(p) {
+                // A full queue drops the message; the protocol recovers.
+                let _ = tx.try_send(crate::codec::Wire::Msg(m));
+            }
+        };
+        match to {
+            To::All => {
+                for p in 0..out_tx.len() {
+                    send(p, m.clone());
+                }
+            }
+            To::One(p) => send(p as usize, m),
+        }
+    }
+    true
+}
+
+/// Appends what the replica committed since the last call and the votes of a newer stable
+/// checkpoint, syncs once, then writes a snapshot when one is due. A checkpoint installed from
+/// a peer (the replica's log now starts past the disk) becomes the snapshot at once.
 fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
+    if r.log_base() > st.stored_seq() {
+        match &r.stable_checkpoint {
+            Some(c) if c.batch_seq == r.log_base() => st.write_snapshot(c)?,
+            _ => {
+                return Err(std::io::Error::other(
+                    "batches left memory before they were stored",
+                ))
+            }
+        }
+    }
     let mut wrote = false;
     while st.stored_seq() < r.committed_seq() {
         let seq = st.stored_seq() + 1;
@@ -662,6 +736,11 @@ fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
     }
     if wrote {
         st.sync()?;
+    }
+    if let Some(c) = &r.stable_checkpoint {
+        if c.batch_seq >= st.snapshot_seq + st.snapshot_every && c.batch_seq <= st.stored_seq() {
+            st.write_snapshot(c)?;
+        }
     }
     Ok(())
 }
