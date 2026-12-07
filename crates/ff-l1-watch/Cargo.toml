@@ -1,0 +1,22 @@
+[package]
+name = "ff-l1-watch"
+description = "A replica's view of the L1 bridge from its own L1 node: deposits, registrations and forced-inclusion entries read over JSON-RPC, checked against the on-chain hash chains (Arch §6.9)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ff-replica = { workspace = true }
+ff-settle = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[lints]
+workspace = true

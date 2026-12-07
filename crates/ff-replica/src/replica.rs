@@ -630,7 +630,10 @@ impl Replica {
         let waiting = self.spec.is_some()
             || !self.mempool.is_empty()
             || self.locked.is_some()
-            || self.forced_overdue(now);
+            || self.forced_overdue(now)
+            // A deposit this replica's own L1 view confirms and no batch has taken: a leader
+            // that leaves it out (or a proposal refused for it) ends in a view change.
+            || self.deposits_waiting(now);
         if waiting && now.saturating_sub(self.last_progress_ns) > self.cfg.t_vc_ns * self.vc_backoff
         {
             self.start_view_change(self.epoch + 1, now, out);
@@ -645,18 +648,22 @@ impl Replica {
                     return;
                 }
             }
-            let deposits_waiting = self.l1.as_ref().is_some_and(|v| {
-                v.confirmed_deposit(self.engine.bridge().deposits_consumed + 1, now)
-                    .is_some()
-            });
             if !self.mempool.is_empty()
-                || deposits_waiting
+                || self.deposits_waiting(now)
                 || !self.ready_forced(now).is_empty()
                 || !self.ready_config(self.committed_seq() + 1).is_empty()
             {
                 self.propose(None, now, out);
             }
         }
+    }
+
+    /// Whether this replica's L1 view confirms the next deposit by `now`.
+    fn deposits_waiting(&self, now: u64) -> bool {
+        self.l1.as_ref().is_some_and(|v| {
+            v.confirmed_deposit(self.engine.bridge().deposits_consumed + 1, now)
+                .is_some()
+        })
     }
 
     fn start_view_change(&mut self, new_epoch: u64, now: u64, out: &mut Vec<(To, Msg)>) {

@@ -43,6 +43,38 @@ pub struct NodeConfig {
     pub data_dir: Option<String>,
     #[serde(default)]
     pub storage: StorageParams,
+    /// This node's own L1 node. Without it the node proposes no deposits and refuses batches
+    /// that carry deposits or forced entries.
+    #[serde(default)]
+    pub l1: Option<L1Settings>,
+}
+
+/// Where the node reads the L1 bridge. Local Hardhat only until the filing gate lifts.
+#[derive(Clone, Debug, Deserialize)]
+pub struct L1Settings {
+    pub rpc_url: String,
+    /// `Bridge` contract address, hex.
+    pub bridge: String,
+    /// `SettlementVerifier` address, hex; it holds the forced-inclusion queue.
+    #[serde(default)]
+    pub settlement: Option<String>,
+    /// Blocks an event must be under before the node takes it.
+    #[serde(default = "default_confirmations")]
+    pub confirmations: u64,
+    /// An entry counts for batches timed at least this long after its block.
+    #[serde(default)]
+    pub confirm_delay_ms: u64,
+    #[serde(default = "default_poll_ms")]
+    pub poll_ms: u64,
+    /// The bridge's deployment block; scanning starts there.
+    #[serde(default)]
+    pub from_block: u64,
+    #[serde(default)]
+    pub allow_http_loopback: bool,
+}
+
+fn default_confirmations() -> u64 {
+    12
 }
 
 /// Fewest batches a node with a data directory keeps in memory. More than one sync frame
@@ -284,6 +316,9 @@ impl NodeConfig {
                     .to_string(),
             ),
         };
+        if let Some(l) = &self.l1 {
+            l.watch_config()?;
+        }
         self.genesis.engine()?;
         Ok(Loaded {
             cfg: self,
@@ -292,6 +327,33 @@ impl NodeConfig {
             ops,
             feed_token,
         })
+    }
+}
+
+impl L1Settings {
+    pub fn watch_config(&self) -> Result<ff_l1_watch::L1Config, ConfigError> {
+        let addr = |h: &str, what: &str| -> Result<[u8; 20], ConfigError> {
+            hex_bytes(h, what)?
+                .try_into()
+                .map_err(|_| ConfigError(format!("l1.{what}: 20 bytes")))
+        };
+        let c = ff_l1_watch::L1Config {
+            rpc_url: self.rpc_url.clone(),
+            bridge: addr(&self.bridge, "bridge")?,
+            settlement: self
+                .settlement
+                .as_deref()
+                .map(|h| addr(h, "settlement"))
+                .transpose()?,
+            confirmations: self.confirmations,
+            confirm_delay_ns: self.confirm_delay_ms.saturating_mul(1_000_000),
+            from_block: self.from_block,
+            allow_http_loopback: self.allow_http_loopback,
+        };
+        // Checks the URL without keeping the client.
+        ff_l1_watch::Poller::new(c.clone())
+            .map_err(|_| ConfigError("l1.rpc_url: https, or loopback http when allowed".into()))?;
+        Ok(c)
     }
 }
 
@@ -313,6 +375,24 @@ pub struct Status {
     pub storage: StorageStatus,
     /// Peer messages dropped because the sender they name is not the peer that sent them.
     pub peer_msgs_refused: u64,
+    /// The L1 watcher, when the node has one.
+    pub l1: Option<L1Status>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L1Status {
+    /// Latest L1 block seen, and blocks read up to (at the configured depth).
+    pub head: u64,
+    pub scanned_to: u64,
+    /// Deposit-chain entries (deposits and registrations) and forced entries taken.
+    pub deposits: u64,
+    pub forced: u64,
+    /// Deposit-chain entries this node's book has consumed.
+    pub deposits_consumed: u64,
+    pub polls_ok: u64,
+    pub poll_errors: u64,
+    /// Why the watcher stopped taking events, if it did.
+    pub refused: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -549,6 +629,15 @@ pub fn start_with(
         )));
     }
 
+    let l1 = cfg.l1.as_ref().map(|l| {
+        let c = l.watch_config().expect("checked by load");
+        let poller = ff_l1_watch::Poller::new(c).expect("checked by load");
+        let watch = poller.watch.clone();
+        replica.set_l1_view(std::sync::Arc::new(watch.clone()));
+        tasks.push(tokio::spawn(l1_loop(poller, l.poll_ms, me)));
+        watch
+    });
+
     let (feed_tx, mut feed_rx) = mpsc::channel::<FeedEvent>(16);
     if let (Some(f), Some(token)) = (cfg.feed.clone(), feed_token) {
         tasks.push(tokio::spawn(feed_loop(f, token, ops, feed_tx, me)));
@@ -651,6 +740,19 @@ pub fn start_with(
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
+                            l1: l1.as_ref().map(|w| {
+                                let s = w.snapshot();
+                                L1Status {
+                                    head: s.head,
+                                    scanned_to: s.scanned_to,
+                                    deposits: s.deposits.len() as u64,
+                                    forced: s.forced.len() as u64,
+                                    deposits_consumed: replica.engine.bridge().deposits_consumed,
+                                    polls_ok: s.polls_ok,
+                                    poll_errors: s.poll_errors,
+                                    refused: s.refused,
+                                }
+                            }),
                         });
                     }
                 },
@@ -777,6 +879,25 @@ fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn l1_loop(mut p: ff_l1_watch::Poller, poll_ms: u64, me: u32) {
+    let mut reported = false;
+    loop {
+        match p.poll().await {
+            // A full range came back; read on without waiting.
+            Ok(n) if n >= ff_l1_watch::MAX_RANGE => continue,
+            Ok(_) => {}
+            Err(ff_l1_watch::L1Error::Refused(why)) => {
+                if !reported {
+                    eprintln!("ff-node {me}: L1 watcher stopped: {why}");
+                    reported = true;
+                }
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(poll_ms.max(50))).await;
+    }
 }
 
 async fn feed_loop(

@@ -7,8 +7,8 @@ use ed25519_dalek::{Signer, SigningKey as EdKey};
 use ff_book::governed::AccountProvision;
 use ff_book::AccountLimits;
 use ff_node::node::{
-    encode_signed_request, start_with, FeedSettings, GenesisConfig, Loaded, MarketSpec, NodeConfig,
-    NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status, StorageParams,
+    encode_signed_request, start_with, FeedSettings, GenesisConfig, L1Settings, Loaded, MarketSpec,
+    NodeConfig, NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status, StorageParams,
 };
 use ff_replica::config::SignedBookConfig;
 use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
@@ -108,6 +108,8 @@ struct Cluster {
     peer_addrs: Vec<SocketAddr>,
     api_addrs: Vec<SocketAddr>,
     feeds: Vec<SocketAddr>,
+    /// Each node's L1 settings, by id; empty: no L1.
+    l1: Vec<L1Settings>,
 }
 
 impl Cluster {
@@ -153,6 +155,7 @@ impl Cluster {
             peer_addrs,
             api_addrs,
             feeds,
+            l1: vec![],
         }
     }
 
@@ -188,6 +191,7 @@ impl Cluster {
                 poll_ms: 100,
             }),
             data_dir: self.on_disk.then(|| self.data_dir(i).display().to_string()),
+            l1: self.l1.get(i as usize).cloned(),
             storage: StorageParams {
                 retain_batches: 128,
                 fsync: false,
@@ -643,3 +647,180 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     let _ = std::fs::remove_dir_all(&c.dir);
 }
 // ff:synthetic-end
+
+// --- L1: each node reads deposits from its own (stub) L1 node. ---
+
+/// A stub L1 JSON-RPC node holding a deposit chain in blocks 1..=n (one per block). With
+/// `lie`, deposit 2 claims an amount its head does not commit to.
+async fn l1_server(lie: bool) -> SocketAddr {
+    use axum::{routing::post, Json, Router};
+    use ff_settle::chains::{deposit_next, Deposit};
+    use serde_json::{json, Value};
+    let w = |v: u128| {
+        let mut o = [0u8; 32];
+        o[16..].copy_from_slice(&v.to_be_bytes());
+        o
+    };
+    let wa = |a: &[u8; 20]| {
+        let mut o = [0u8; 32];
+        o[12..].copy_from_slice(a);
+        o
+    };
+    let mut head = [0u8; 32];
+    let mut logs = vec![];
+    for id in 1..=3u64 {
+        let d = Deposit {
+            id,
+            account: [0x40 + id as u8; 20],
+            token: [0xee; 20],
+            domain: 1,
+            amount: 1_000 * u128::from(id),
+            register: None,
+        };
+        head = deposit_next(&head, &d);
+        let amount = if lie && id == 2 {
+            d.amount + 1
+        } else {
+            d.amount
+        };
+        logs.push(json!({
+            "blockNumber": format!("0x{id:x}"),
+            "logIndex": "0x0",
+            "address": format!("0x{}", hex(&[0xb1; 20])),
+            "topics": [
+                format!("0x{}", hex(&ff_l1_watch::deposited_topic())),
+                format!("0x{}", hex(&w(u128::from(id)))),
+                format!("0x{}", hex(&wa(&d.account))),
+            ],
+            "data": format!("0x{}", hex(&[wa(&d.token), w(1), w(amount), head].concat())),
+        }));
+    }
+    // Blocks are an hour old, so every batch time is past them.
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 3_600;
+    let logs = Arc::new(logs);
+    let app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let logs = logs.clone();
+            async move {
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "eth_blockNumber" => json!("0x6"),
+                    "eth_getBlockByNumber" => json!({"timestamp": format!("0x{t0:x}")}),
+                    "eth_getLogs" => json!(*logs),
+                    _ => json!(null),
+                };
+                Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+            }
+        }),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    a
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_take_deposits_from_their_own_l1_and_one_lying_l1_is_refused() {
+    let mut c = Cluster::new("l1").await;
+    for i in 0..4 {
+        let a = l1_server(i == 3).await;
+        c.l1.push(L1Settings {
+            rpc_url: format!("http://{a}/"),
+            bridge: hex(&[0xb1; 20]),
+            settlement: None,
+            confirmations: 2,
+            confirm_delay_ms: 0,
+            poll_ms: 50,
+            from_block: 1,
+            allow_http_loopback: true,
+        });
+    }
+    let mut nodes = vec![];
+    for i in 0..4 {
+        nodes.push(c.start(i).await);
+    }
+    let http = reqwest::Client::new();
+    // Head 6 at depth 2: blocks 1..=4 are read, so all three deposits.
+    let st = wait_for(
+        &http,
+        &c.api_addrs[..3],
+        "honest nodes consume 3 deposits",
+        |s| {
+            s.iter()
+                .all(|s| s.l1.as_ref().is_some_and(|l| l.deposits_consumed == 3))
+        },
+    )
+    .await;
+    for s in &st {
+        let l = s.l1.as_ref().unwrap();
+        assert_eq!((l.head, l.scanned_to, l.deposits), (6, 4, 3));
+        assert!(l.refused.is_none());
+    }
+    let liar = wait_for(&http, &c.api_addrs[3..], "the lying L1 is refused", |s| {
+        s[0].l1.as_ref().is_some_and(|l| l.refused.is_some())
+    })
+    .await;
+    // It took deposit 1 and nothing after the lie.
+    assert_eq!(liar[0].l1.as_ref().unwrap().deposits, 1);
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Four nodes on one local Hardhat node, set up by `contracts/scripts/l1-watch-smoke.js`.
+/// `FF_L1_SMOKE=/tmp/l1.json cargo test -p ff-node --test cluster hardhat -- --ignored`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node and the smoke script"]
+async fn four_nodes_take_deposits_from_local_hardhat() {
+    let want: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(std::env::var("FF_L1_SMOKE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let n = want["deposit_count"].as_u64().unwrap();
+    let mut c = Cluster::new("l1-hardhat").await;
+    for _ in 0..4 {
+        c.l1.push(L1Settings {
+            rpc_url: std::env::var("FF_L1_RPC").unwrap_or("http://127.0.0.1:8545".into()),
+            bridge: want["bridge"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+                .into(),
+            settlement: None,
+            confirmations: 2,
+            confirm_delay_ms: 0,
+            poll_ms: 100,
+            from_block: want["from_block"].as_u64().unwrap(),
+            allow_http_loopback: true,
+        });
+    }
+    let mut nodes = vec![];
+    for i in 0..4 {
+        nodes.push(c.start(i).await);
+    }
+    let http = reqwest::Client::new();
+    let st = wait_for(
+        &http,
+        &c.api_addrs,
+        "all nodes consume the deposit chain",
+        |s| {
+            s.iter()
+                .all(|s| s.l1.as_ref().is_some_and(|l| l.deposits_consumed == n))
+        },
+    )
+    .await;
+    assert!(st.iter().all(|s| s.committed_root == st[0].committed_root));
+    eprintln!(
+        "4 nodes consumed {n} entries at batch {}; root {}",
+        st[0].committed_seq, st[0].committed_root
+    );
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}

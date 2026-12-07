@@ -13,6 +13,7 @@ ff-replica = { workspace = true }
 ff-settle = { workspace = true }
 ff-wire = { workspace = true }
 ff-config-feed = { workspace = true, features = ["fetch"] }
+ff-l1-watch = { workspace = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
