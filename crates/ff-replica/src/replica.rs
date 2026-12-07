@@ -92,6 +92,16 @@ impl Unspent {
     }
 }
 
+/// What a replica must keep across a crash ([`Replica::safety_state`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafetyState {
+    pub epoch: u64,
+    /// (phase, epoch, batch, header hash) of every vote it signed for a batch not yet
+    /// committed.
+    pub signed: Vec<(u8, u64, u64, [u8; 32])>,
+    pub locked: Option<(Qc, BatchHeader, BatchBody)>,
+}
+
 /// Why checkpoint bytes were refused ([`Checkpoint::decode`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointImageError {
@@ -267,6 +277,13 @@ pub struct Replica {
     pub(crate) chain: [u8; 32],
     spec: Option<Spec>,
     locked: Option<(Qc, BatchHeader, BatchBody)>,
+    /// Header hash this replica signed for each (phase, epoch, batch) not yet committed: it
+    /// never signs a different header for the same slot, also across a restart (see
+    /// [`SafetyState`]).
+    signed: BTreeMap<(u8, u64, u64), [u8; 32]>,
+    /// Bumped whenever what [`Replica::safety_state`] returns changes, so a node knows to
+    /// write it before anything leaves.
+    safety_gen: u64,
     votes: BTreeMap<(u8, u64, [u8; 32]), BTreeMap<u32, Vote>>,
     view_changes: BTreeMap<u64, BTreeMap<u32, (Option<(Qc, BatchHeader, BatchBody)>, u64)>>,
     ckpt_votes: BTreeMap<(u64, [u8; 32]), BTreeMap<u32, CheckpointVote>>,
@@ -386,6 +403,8 @@ impl Replica {
             chain: [0; 32],
             spec: None,
             locked: None,
+            signed: BTreeMap::new(),
+            safety_gen: 0,
             votes: BTreeMap::new(),
             view_changes: BTreeMap::new(),
             ckpt_votes: BTreeMap::new(),
@@ -793,8 +812,75 @@ impl Replica {
                 },
             ));
         }
-        let v = Vote::sign(Phase::Prepare, &header, self.id, &self.key);
-        self.collect_vote(v, out);
+        if let Some(v) = self.sign_vote(Phase::Prepare, &header) {
+            self.collect_vote(v, out);
+        }
+    }
+
+    /// Signs this replica's vote for `header` in `phase`, unless it already signed a different
+    /// header for the same (phase, epoch, batch): an honest replica never equivocates, and the
+    /// record of what it signed survives restarts through [`Replica::safety_state`].
+    fn sign_vote(&mut self, phase: Phase, header: &BatchHeader) -> Option<Vote> {
+        let key = (phase as u8, header.epoch, header.batch_seq);
+        let hh = header.hash();
+        match self.signed.get(&key) {
+            Some(prev) if *prev != hh => {
+                self.faults_seen
+                    .push(ReplicaFault::BadProposal("already signed another header"));
+                return None;
+            }
+            Some(_) => {}
+            None => {
+                self.signed.insert(key, hh);
+                self.safety_gen += 1;
+            }
+        }
+        Some(Vote::sign(phase, header, self.id, &self.key))
+    }
+
+    /// What this replica must remember across a crash so that it never contradicts itself:
+    /// its view, the header it signed per slot not yet committed, and its locked batch.
+    pub fn safety_state(&self) -> SafetyState {
+        let c = self.committed_seq();
+        SafetyState {
+            epoch: self.epoch,
+            signed: self
+                .signed
+                .iter()
+                .filter(|((_, _, s), _)| *s > c)
+                .map(|(k, h)| (k.0, k.1, k.2, *h))
+                .collect(),
+            locked: self.locked.clone().filter(|l| l.0.batch_seq > c),
+        }
+    }
+
+    /// Changes whenever [`Replica::safety_state`] may have changed (epoch changes are seen
+    /// through the epoch itself).
+    pub fn safety_gen(&self) -> (u64, u64) {
+        (self.epoch, self.safety_gen)
+    }
+
+    /// Restores what [`Replica::safety_state`] returned before a restart, after the replica
+    /// has replayed its committed batches. The view never goes back; the lock is kept only if
+    /// its certificate checks out and it is still the next batch.
+    pub fn restore_safety(&mut self, s: SafetyState) {
+        self.epoch = self.epoch.max(s.epoch);
+        let c = self.committed_seq();
+        for (p, e, q, h) in s.signed {
+            if q > c {
+                self.signed.insert((p, e, q), h);
+            }
+        }
+        if let Some(l) = s.locked {
+            if l.0.batch_seq == c + 1
+                && l.0.header_hash == l.1.hash()
+                && l.0
+                    .verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
+            {
+                self.locked = Some(l);
+            }
+        }
+        self.safety_gen += 1;
     }
 
     fn collect_vote(&mut self, v: Vote, out: &mut Vec<(To, Msg)>) {
@@ -1044,7 +1130,10 @@ impl Replica {
             self.start_view_change(self.epoch + 1, now, out);
             return;
         }
-        let v = Vote::sign(Phase::Prepare, &header, self.id, &self.key);
+        let Some(v) = self.sign_vote(Phase::Prepare, &header) else {
+            self.engine.revert_to(mark);
+            return;
+        };
         self.spec = Some(Spec {
             header,
             body,
@@ -1109,8 +1198,12 @@ impl Replica {
             }
         }
         let s = self.spec.as_ref().expect("spec");
-        self.locked = Some((qc.clone(), s.header.clone(), s.body.clone()));
-        let v = Vote::sign(Phase::Commit, &s.header, self.id, &self.key);
+        let header = s.header.clone();
+        self.locked = Some((qc.clone(), header.clone(), s.body.clone()));
+        self.safety_gen += 1;
+        let Some(v) = self.sign_vote(Phase::Commit, &header) else {
+            return;
+        };
         let leader = self.leader_of(qc.epoch);
         if leader == self.id {
             self.collect_vote(v, out);
@@ -1202,6 +1295,7 @@ impl Replica {
         let seq = header.batch_seq;
         self.log.push((header, body, qc));
         self.votes.retain(|(_, s, _), _| *s > seq);
+        self.signed.retain(|(_, _, s), _| *s > seq);
         self.locked = None;
         self.pending_alt = None;
         self.vc_backoff = 1;
@@ -1326,6 +1420,7 @@ impl Replica {
                         .verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
                 {
                     self.locked = Some(b);
+                    self.safety_gen += 1;
                 }
             }
             out.push((
@@ -1454,6 +1549,7 @@ impl Replica {
         self.roots.clear();
         self.roots.push((c.batch_seq, c.state_root));
         self.stable_checkpoint = Some(c.clone());
+        self.signed.retain(|(_, _, s), _| *s > c.batch_seq);
         self.locked = None;
         self.pending_alt = None;
         self.awaiting_body = None;

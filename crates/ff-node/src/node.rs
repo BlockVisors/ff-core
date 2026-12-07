@@ -306,7 +306,8 @@ pub struct Status {
     pub genesis_root: String,
     pub mempool: usize,
     pub config_held: usize,
-    /// Governed records this node's book has consumed, by proposal id (applied or refused).
+    /// Governed records this node's book has consumed, by proposal id (applied or refused),
+    /// including in a batch it has executed and not yet committed.
     pub records_consumed: Vec<u64>,
     pub feed: FeedStatus,
     pub storage: StorageStatus,
@@ -339,6 +340,11 @@ pub struct StorageStatus {
     /// Checkpoints shipped to peers too far behind for the log, and installed from peers.
     pub checkpoints_sent: u64,
     pub checkpoints_installed: u64,
+    /// The view, and the votes on uncommitted batches, restored from `safety.bin` at start.
+    pub restored_epoch: u64,
+    pub restored_votes: u64,
+    /// Times the safety state was written (before the votes it records left).
+    pub safety_writes: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,10 +378,14 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
-    /// Stops every task of the node; its listeners close.
-    pub fn stop(self) {
-        for t in self.tasks {
+    /// Stops every task of the node and waits until they have ended, so nothing it does
+    /// (a write to its data directory included) happens after this returns.
+    pub async fn stop(self) {
+        for t in &self.tasks {
             t.abort();
+        }
+        for t in self.tasks {
+            let _ = t.await;
         }
     }
 }
@@ -486,6 +496,15 @@ pub fn start_with(
             let mut s = s;
             s.fsync = cfg.storage.fsync;
             s.snapshot_every = cfg.storage.snapshot_every.max(1);
+            // Then what the replica signed before it stopped: it never contradicts it.
+            if let Some(b) = s.read_safety().map_err(StartError::Store)? {
+                let st = crate::codec::decode_safety(&b).map_err(|_| {
+                    StartError::Store(crate::store::StoreError::Corrupt { offset: 0 })
+                })?;
+                storage.restored_epoch = st.epoch;
+                storage.restored_votes = st.signed.len() as u64;
+                replica.restore_safety(st);
+            }
             storage.on_disk = true;
             storage.started_from_snapshot = s.snapshot_seq;
             storage.replayed = s.stored_seq() - s.snapshot_seq;
@@ -543,6 +562,8 @@ pub fn start_with(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut feed = FeedStatus::default();
         let mut peer_msgs_refused = 0u64;
+        // Safety state generation last written, and writes so far.
+        let mut safety = (replica.safety_gen(), 0u64);
         // Checkpoint last shipped to each peer, so one request does not ship it again.
         let mut shipped: std::collections::BTreeMap<u32, (u64, std::time::Instant)> =
             Default::default();
@@ -558,7 +579,7 @@ pub fn start_with(
                             if replica.install_checkpoint(&c) {
                                 storage.checkpoints_installed += 1;
                             }
-                            continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me);
+                            continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety);
                             continue;
                         }
                     };
@@ -626,6 +647,7 @@ pub fn start_with(
                                 log_base: replica.log_base(),
                                 snapshot_seq: store.as_ref().map_or(0, |s| s.snapshot_seq),
                                 disk_log_base: store.as_ref().map_or(0, |s| s.log_base()),
+                                safety_writes: safety.1,
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
@@ -634,7 +656,7 @@ pub fn start_with(
                 },
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
             }
-            if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me) {
+            if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety) {
                 return;
             }
             // Peers too far behind for any log get the stable checkpoint itself, at most once
@@ -679,11 +701,23 @@ fn continue_after_event(
     out: &mut Vec<(To, Msg)>,
     out_tx: &[Option<mpsc::Sender<crate::codec::Wire>>],
     me: u32,
+    safety: &mut ((u64, u64), u64),
 ) -> bool {
     if let Some(st) = store.as_mut() {
         if let Err(e) = persist(st, replica) {
             eprintln!("ff-node {me}: cannot write its state, stopping: {e}");
             return false;
+        }
+        // The view, votes and lock go to disk before any vote they record leaves.
+        let g = replica.safety_gen();
+        if g != safety.0 {
+            let b = crate::codec::encode_safety(&replica.safety_state());
+            if let Err(e) = st.write_safety(&b) {
+                eprintln!("ff-node {me}: cannot write its safety state, stopping: {e}");
+                return false;
+            }
+            safety.0 = g;
+            safety.1 += 1;
         }
     }
     for (to, m) in out.drain(..) {

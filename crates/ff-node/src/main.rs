@@ -37,5 +37,5 @@ async fn main() {
         h.peer_addr, h.api_addr
     );
     let _ = tokio::signal::ctrl_c().await;
-    h.stop();
+    h.stop().await;
 }

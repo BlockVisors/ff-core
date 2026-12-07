@@ -1270,3 +1270,77 @@ fn followers_refuse_bad_or_withheld_config_records() {
     assert!(!config_valid(&e2, Some(&ops), &held, &[ok.clone()], 30));
     assert!(config_valid(&e2, Some(&ops), &held, &[], 30));
 }
+
+// ---------- a replica never signs two headers for one slot, also across a restart ----------
+
+use ff_replica::replica::To;
+use ff_replica::Msg;
+
+fn standalone(i: u32) -> Replica {
+    let keys: Vec<SigningKey> = (0..4u8)
+        .map(|i| SigningKey::from_slice(&[i + 1; 32]).unwrap())
+        .collect();
+    let peers = keys.iter().map(|k| *k.verifying_key()).collect::<Vec<_>>();
+    Replica::new(
+        i,
+        Config {
+            n: 4,
+            batch_max: 64,
+            t_vc_ns: 20 * MS,
+            max_skew_ns: 50 * MS,
+            checkpoint_every: 25,
+            retain_batches: u64::MAX,
+        },
+        keys[i as usize].clone(),
+        peers,
+        engine(),
+    )
+}
+
+/// The leader's proposal for batch 1 of epoch 0 over `reqs`.
+fn proposal(reqs: &[SignedRequest]) -> Msg {
+    let mut leader = standalone(0);
+    for r in reqs {
+        leader.submit(*r);
+    }
+    let mut out = Vec::new();
+    leader.tick(MS, &mut out);
+    out.into_iter()
+        .find_map(|(to, m)| match (to, m) {
+            (To::All, m @ Msg::Propose { .. }) => Some(m),
+            _ => None,
+        })
+        .expect("a proposal")
+}
+
+fn prepare_votes(r: &mut Replica, m: Msg) -> usize {
+    let mut out = Vec::new();
+    r.handle(MS, 0, m, &mut out);
+    out.iter()
+        .filter(|(_, m)| matches!(m, Msg::Vote(v) if v.phase == ff_replica::Phase::Prepare))
+        .count()
+}
+
+#[test]
+fn a_restarted_replica_does_not_sign_a_second_header_for_the_same_slot() {
+    let w = workload(40, 3);
+    let (a, b) = (proposal(&w[..10]), proposal(&w[10..20]));
+    let mut r = standalone(1);
+    assert_eq!(prepare_votes(&mut r, a), 1);
+    let saved = r.safety_state();
+    assert_eq!(saved.signed.len(), 1);
+    // Crash: the replica comes back from genesis (nothing committed yet) with only what it
+    // saved. A conflicting proposal for the same slot gets no vote.
+    let mut back = standalone(1);
+    back.restore_safety(saved.clone());
+    assert_eq!(prepare_votes(&mut back, b.clone()), 0);
+    // Without the saved state it would have signed both: that is the equivocation saving it
+    // prevents.
+    let mut forgetful = standalone(1);
+    assert_eq!(prepare_votes(&mut forgetful, b), 1);
+    // The view never goes back.
+    let mut later = standalone(1);
+    later.restore_safety(ff_replica::replica::SafetyState { epoch: 7, ..saved });
+    assert_eq!(later.epoch, 7);
+    assert_eq!(prepare_votes(&mut later, proposal(&w[20..30])), 0);
+}

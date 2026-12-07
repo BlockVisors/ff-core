@@ -291,4 +291,38 @@ fn snapshots_start_the_log_after_them_and_come_back_first() {
     assert!(matches!(read(&d, root, 0), Err(StoreError::Gap { .. })));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn safety_state_survives_and_damage_is_refused() {
+    use ff_node::codec::{decode_safety, encode_safety};
+    use ff_replica::replica::SafetyState;
+    let d = dir("safety");
+    let (mut s, _) = read(&d, [5; 32], 0).unwrap();
+    assert!(s.read_safety().unwrap().is_none());
+    let (h, b, q) = batch(7);
+    let st = SafetyState {
+        epoch: 3,
+        signed: vec![(0, 3, 7, h.hash()), (1, 3, 7, h.hash())],
+        locked: Some((q, h, b)),
+    };
+    s.write_safety(&encode_safety(&st)).unwrap();
+    let back = decode_safety(&s.read_safety().unwrap().unwrap()).unwrap();
+    assert_eq!(back, st);
+    // Rewritten whole each time.
+    let st2 = SafetyState {
+        epoch: 4,
+        ..Default::default()
+    };
+    s.write_safety(&encode_safety(&st2)).unwrap();
+    assert_eq!(
+        decode_safety(&s.read_safety().unwrap().unwrap()).unwrap(),
+        st2
+    );
+    let f = d.join("safety.bin");
+    let mut bytes = std::fs::read(&f).unwrap();
+    bytes[3] ^= 1;
+    std::fs::write(&f, &bytes).unwrap();
+    assert!(matches!(s.read_safety(), Err(StoreError::Corrupt { .. })));
+    let _ = std::fs::remove_dir_all(&d);
+}
 // ff:synthetic-end

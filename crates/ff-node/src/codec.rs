@@ -564,3 +564,54 @@ pub fn decode_wire(b: &[u8]) -> Result<Wire, CodecError> {
     }
     decode(b).map(Wire::Msg)
 }
+
+/// A replica's safety state ([`ff_replica::replica::SafetyState`]) as bytes, for the node's
+/// `safety.bin`.
+pub fn encode_safety(s: &ff_replica::replica::SafetyState) -> Vec<u8> {
+    let mut w = W(b"ff-safety/v1".to_vec());
+    w.u64(s.epoch);
+    w.len(s.signed.len());
+    for (p, e, q, h) in &s.signed {
+        w.u8(*p);
+        w.u64(*e);
+        w.u64(*q);
+        w.raw(h);
+    }
+    match &s.locked {
+        None => w.u8(0),
+        Some(l) => {
+            w.u8(1);
+            w.qc(&l.0);
+            w.header(&l.1);
+            w.body(&l.2);
+        }
+    }
+    w.0
+}
+
+pub fn decode_safety(b: &[u8]) -> Result<ff_replica::replica::SafetyState, CodecError> {
+    let magic = b"ff-safety/v1";
+    if !b.starts_with(magic) {
+        return Err(CodecError::BadValue("safety magic"));
+    }
+    let mut r = R { b, i: magic.len() };
+    let epoch = r.u64()?;
+    let n = r.count(49, "signed")?;
+    let mut signed = Vec::with_capacity(n);
+    for _ in 0..n {
+        signed.push((r.u8()?, r.u64()?, r.u64()?, r.arr()?));
+    }
+    let locked = if r.flag("locked")? {
+        Some((r.qc()?, r.header()?, r.body()?))
+    } else {
+        None
+    };
+    if r.i != b.len() {
+        return Err(CodecError::Trailing(b.len() - r.i));
+    }
+    Ok(ff_replica::replica::SafetyState {
+        epoch,
+        signed,
+        locked,
+    })
+}
