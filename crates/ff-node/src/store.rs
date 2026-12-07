@@ -3,6 +3,8 @@
 //! - `snapshot-<seq>.bin`: a stable checkpoint (the book image and the replica state the
 //!   checkpoint carries, with its 2f+1 votes), written whole to a temporary file, synced, then
 //!   renamed. The two newest are kept.
+//! - `safety.bin`: what the replica must not forget across a crash (its view, the header it
+//!   signed per uncommitted slot, its locked batch), rewritten whole before any vote leaves.
 //! - `node.log`: the committed batches after the newest snapshot, and the votes of stable
 //!   checkpoints since, appended as they happen. Each time a snapshot is written the log is
 //!   rewritten to start after it, so the log stays short.
@@ -417,6 +419,45 @@ impl Store {
         self.index = index;
 
         Ok(())
+    }
+
+    /// Writes the replica's safety state (`safety.bin`: bytes, then their sha256) to a
+    /// temporary file, syncs it, and renames it into place. Called before any vote the state
+    /// records leaves the node.
+    pub fn write_safety(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let tmp = self.dir.join("safety.bin.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.write_all(&Sha256::digest(bytes))?;
+            if self.fsync {
+                f.sync_all()?;
+            }
+        }
+        std::fs::rename(&tmp, self.dir.join("safety.bin"))?;
+        if self.fsync {
+            sync_dir(&self.dir);
+        }
+        Ok(())
+    }
+
+    /// The safety state last written, if any. A file that does not match its hash is refused:
+    /// renames are atomic, so that is damage, not a crash.
+    pub fn read_safety(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let p = self.dir.join("safety.bin");
+        let b = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if b.len() < 32 {
+            return Err(StoreError::Corrupt { offset: 0 });
+        }
+        let (body, sum) = b.split_at(b.len() - 32);
+        if Sha256::digest(body).as_slice() != sum {
+            return Err(StoreError::Corrupt { offset: 0 });
+        }
+        Ok(Some(body.to_vec()))
     }
 
     /// Stored batches `from..=to` still in the log (at most `max`), read back from the file.

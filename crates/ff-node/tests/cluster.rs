@@ -331,8 +331,10 @@ async fn four_nodes_fetch_records_commit_and_recover_a_restarted_node() {
     let all = c.api_addrs.clone();
 
     // 1. The records reach every node through its feed, and batch 1 applies all three.
+    // Consumed records show as soon as a replica executes the batch, before it commits, so
+    // also wait for the commit.
     let v = wait_for(&http, &all, "records consumed everywhere", |v| {
-        agree(v) && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+        agree(v) && v[0].committed_seq >= 1 && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
     })
     .await;
     assert!(v[0].committed_seq >= 1);
@@ -362,7 +364,7 @@ async fn four_nodes_fetch_records_commit_and_recover_a_restarted_node() {
     // 3. The current leader stops. The other three change view and keep committing (quorum 3
     // of 4).
     let leader = (epoch % 4) as usize;
-    nodes[leader].take().unwrap().stop();
+    nodes[leader].take().unwrap().stop().await;
     let up: Vec<_> = (0..4).filter(|&i| i != leader).map(|i| all[i]).collect();
     for _ in 0..40 {
         submit(&http, &up, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
@@ -389,7 +391,7 @@ async fn four_nodes_fetch_records_commit_and_recover_a_restarted_node() {
     assert_eq!(v[leader].records_consumed, vec![1, 2, 3]);
 
     for n in nodes.into_iter().flatten() {
-        n.stop();
+        n.stop().await;
     }
     let _ = std::fs::remove_dir_all(&c.dir);
 }
@@ -465,7 +467,7 @@ async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
         .unwrap();
     assert_eq!(resp.status(), 400);
 
-    node.stop();
+    node.stop().await;
     let _ = std::fs::remove_dir_all(&c.dir);
 }
 
@@ -541,7 +543,7 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     let leader = (v[0].epoch % 4) as usize;
     let a = (leader + 1) % 4;
     let stopped_at = v[a].clone();
-    nodes[a].take().unwrap().stop();
+    nodes[a].take().unwrap().stop().await;
     let up: Vec<_> = (0..4).filter(|&i| i != a).map(|i| all[i]).collect();
     for _ in 0..50 {
         submit(&http, &up, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
@@ -559,6 +561,10 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
         stopped_at.committed_seq - stopped_at.storage.snapshot_seq
     );
     assert!(s.storage.replayed < 100);
+    // Its view came back from its safety file: it does not drop to an older view.
+    assert_eq!(s.storage.restored_epoch, stopped_at.epoch);
+    assert!(s.epoch >= stopped_at.epoch);
+    assert!(stopped_at.storage.safety_writes > 0);
     assert!(s.committed_seq >= stopped_at.committed_seq);
     if s.committed_seq == stopped_at.committed_seq {
         assert_eq!(s.committed_root, stopped_at.committed_root);
@@ -576,7 +582,7 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     let v = wait_for(&http, &all, "quiet", agree).await;
     let leader = (v[0].epoch % 4) as usize;
     let b = (0..4).find(|&i| i != leader && i != a).unwrap();
-    nodes[b].take().unwrap().stop();
+    nodes[b].take().unwrap().stop().await;
     std::fs::remove_dir_all(c.data_dir(b as u32)).unwrap();
     nodes[b] = Some(c.start(b as u32).await);
     let v = drive_until(&http, &all, &mut nonce, "emptied node caught up", |v| {
@@ -594,7 +600,7 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     // file itself looks sound, is caught by replay: the node refuses to start.
     let x = (0..4).find(|&i| i != b && nodes[i].is_some()).unwrap();
     let root = nodes[x].as_ref().unwrap().genesis_root;
-    nodes[x].take().unwrap().stop();
+    nodes[x].take().unwrap().stop().await;
     let src = c.data_dir(x as u32);
     let forged = c.dir.join("forged");
     let mut records = vec![];
@@ -632,7 +638,7 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
     }
 
     for n in nodes.into_iter().flatten() {
-        n.stop();
+        n.stop().await;
     }
     let _ = std::fs::remove_dir_all(&c.dir);
 }

@@ -591,3 +591,29 @@ Tests: 208 Rust tests pass. New tests:
 - `checkpoints_travel_whole_and_damage_is_refused`
 
 The disk cluster test now covers snapshots and checkpoint transfer. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: votes and locks survive a restart (2026-12-07)
+
+**What changed.** A replica that crashes and restarts no longer forgets what it signed. It never contradicts itself, so a restart no longer counts against f.
+
+- **The replica keeps a record of its own votes.** For every (phase, epoch, batch) not yet committed, it keeps the header hash it signed. It refuses to sign a different header for the same slot, and records a fault if asked to. Entries leave when the batch commits or a checkpoint is installed. A deliberately equivocating leader in the simulator still bypasses this, so the existing Byzantine tests keep their meaning.
+- **`Replica::safety_state` and `restore_safety`.** The state is the view, those signed headers, and the locked batch (its commit certificate, header and body). On restore the view never goes back, and the lock is kept only if its certificate checks out and it is still the next batch. `safety_gen` changes whenever the state may have changed.
+- **The node writes it first.** When the state changes, the node rewrites `safety.bin` whole: the bytes and their sha256, to a temporary file, synced, renamed, then the directory synced. This happens before any message from that step leaves the node, so no vote is ever sent that the disk does not record. At start, after the snapshot and log, the node restores it. A damaged file stops the start, because renames are atomic, so damage is not a crash.
+- **Clean stops.** Stopping a node now waits until its tasks have ended. A test that deleted a stopped node's data directory sometimes raced the node's last write; it no longer can.
+
+**How it was checked.**
+- A replica signs a prepare vote for one proposal. Restarted with only its saved state, it refuses to vote for a different proposal for the same slot; without the saved state it would have signed both. Restored with a later view, it ignores proposals from the older one.
+- `safety.bin` round-trips with a locked batch and two votes, is replaced whole on rewrite, and a flipped byte is refused.
+- In the 4-node disk cluster the restarted follower came back at the view it stopped in, and every node had written its safety state.
+- The 4-node cluster tests ran 30 times in a row without a failure. One race was found and fixed along the way: a node's status shows consumed records as soon as it executes a batch, before it commits, and the test now also waits for the commit. Status says so.
+- The simulator and soak suites, including the L1-trace golden, are unchanged: honest replicas never hit the new refusal.
+
+**Open items.**
+- **fsync cost.** There is now one fsync per vote step, as well as per commit. It has not been measured.
+- **Snapshot internals** are still not covered by the state root (see the previous section).
+
+Tests: 210 Rust tests pass. New tests:
+- `a_restarted_replica_does_not_sign_a_second_header_for_the_same_slot`
+- `safety_state_survives_and_damage_is_refused`
+
+The disk cluster test now checks the restored view. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
