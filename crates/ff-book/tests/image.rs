@@ -193,3 +193,195 @@ fn malformed_images_are_refused_without_panicking() {
     assert!(Engine::decode_image(&img, 0).is_err());
 }
 // ff:synthetic-end
+
+// --- Internals the state root does not hash directly must match what it does. ---
+
+fn be64(b: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// Offsets in an image (`ff-book-image/v1` layout): market 0's buy-side levels and bitmap,
+/// the free-list head, and the id map's first entry and entry count.
+struct Offsets {
+    levels: usize,
+    bits: usize,
+    free_head: usize,
+    ids: usize,
+    ids_n: usize,
+}
+
+fn offsets(img: &[u8]) -> Offsets {
+    let mut i = 16 + 8 + 4;
+    let markets = be64(img, i) as usize;
+    i += 8;
+    let m0 = i;
+    let window = u32::from_be_bytes(img[m0 + 10..m0 + 14].try_into().unwrap()) as usize;
+    let side = window * 16 + window / 8;
+    i += markets * (31 + 8 + 2 * side);
+    let accounts = be64(img, i) as usize;
+    i += 8 + accounts * (2 + 8 + 4 + 20 + 16 * 8);
+    let slab = be64(img, i) as usize;
+    i += 8 + slab * 42;
+    let free_head = i;
+    i += 4;
+    let ids_n = be64(img, i) as usize;
+    Offsets {
+        levels: m0 + 31 + 8,
+        bits: m0 + 31 + 8 + window * 16,
+        free_head,
+        ids: i + 8,
+        ids_n,
+    }
+}
+
+fn busy_image() -> (Engine, Vec<u8>) {
+    let mut e = busy_book();
+    let mut r = Lcg(23);
+    let mut nonces = [0u64; 9];
+    run(&mut e, &mut r, &mut nonces, 2_000);
+    let img = e.encode_image().unwrap();
+    (e, img)
+}
+
+#[test]
+fn images_whose_internals_disagree_with_their_orders_are_refused() {
+    let (_, img) = busy_image();
+    let o = offsets(&img);
+    assert!(Engine::decode_image(&img, 1 << 20).is_ok());
+    let refused = |b: &[u8], why: &str| {
+        assert_eq!(
+            Engine::decode_image(b, 1 << 20).err(),
+            Some(ImageError::BadValue(match why {
+                "bitmap" => "price level bitmap",
+                "empty" => "empty price level",
+                "free" => "free list",
+                "ids" => "id map",
+                "chain" => "price level chain",
+                _ => unreachable!(),
+            })),
+            "{why}"
+        );
+    };
+    let level_qty = |li: usize| be64(&img, o.levels + li * 16 + 8);
+    let empty = (0..256).find(|li| level_qty(*li) == 0).unwrap();
+    let full = (0..256)
+        .find(|li| level_qty(*li) > 0)
+        .expect("a resting buy");
+
+    // A bitmap bit for an empty level, or a cleared bit for a full one.
+    let mut b = img.clone();
+    b[o.bits + empty / 64 * 8 + 7 - (empty % 64) / 8] ^= 1 << (empty % 8);
+    refused(&b, "bitmap");
+    let mut b = img.clone();
+    b[o.bits + full / 64 * 8 + 7 - (full % 64) / 8] ^= 1 << (full % 8);
+    refused(&b, "bitmap");
+
+    // An empty level that still points at a slot: the next order resting there would link to it.
+    let mut b = img.clone();
+    b[o.levels + empty * 16 + 4..o.levels + empty * 16 + 8].copy_from_slice(&0u32.to_be_bytes());
+    refused(&b, "empty");
+
+    // A level whose quantity is not the sum of its orders.
+    let mut b = img.clone();
+    let q = level_qty(full) + 1;
+    b[o.levels + full * 16 + 8..o.levels + full * 16 + 16].copy_from_slice(&q.to_be_bytes());
+    refused(&b, "chain");
+
+    // A free list that skips a dead slot (its head moved one link on).
+    let mut b = img.clone();
+    let nil = u32::MAX.to_be_bytes();
+    b[o.free_head..o.free_head + 4].copy_from_slice(&nil);
+    refused(&b, "free");
+
+    // An id map entry moved where lookups cannot reach it.
+    let entry = |k: usize| o.ids + k * 17;
+    let full_e = (0..o.ids_n).find(|k| img[entry(*k)] == 1).unwrap();
+    let mut b = img.clone();
+    let moved: Vec<u8> = img[entry(full_e)..entry(full_e) + 17].to_vec();
+    let to = (full_e + o.ids_n / 2..)
+        .map(|k| k % o.ids_n)
+        .find(|k| img[entry(*k)] == 0)
+        .unwrap();
+    b[entry(to)..entry(to) + 17].copy_from_slice(&moved);
+    b[entry(full_e)..entry(full_e) + 17].fill(0);
+    refused(&b, "ids");
+    // Or dropped.
+    let mut b = img.clone();
+    b[entry(full_e)] = 2;
+    refused(&b, "ids");
+}
+
+#[test]
+fn the_root_covers_free_list_order_and_configuration() {
+    // Two books with the same orders and balances, whose free lists differ in order: the next
+    // resting order lands in a different slot, so their roots must differ.
+    let place = |e: &mut Engine, nonce: u64, client_ref: u64| {
+        e.apply(
+            &Request {
+                trader_handle: 1,
+                nonce,
+                market_id: 0,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                kind: Kind::New,
+                price_ticks: 1_050,
+                qty: 1,
+                client_ref,
+                expires_at_ns: u64::MAX,
+            },
+            Verdict::Valid,
+        )
+    };
+    let cancel = |e: &mut Engine, nonce: u64, client_ref: u64| {
+        e.apply(
+            &Request {
+                trader_handle: 1,
+                nonce,
+                market_id: 0,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                kind: Kind::Cancel,
+                price_ticks: 1_050,
+                qty: 1,
+                client_ref,
+                expires_at_ns: u64::MAX,
+            },
+            Verdict::Valid,
+        )
+    };
+    let mut a = busy_book();
+    let mut b = busy_book();
+    for e in [&mut a, &mut b] {
+        place(e, 0, 1);
+        place(e, 1, 2);
+    }
+    for (n, r) in [(2, 1), (3, 2)] {
+        assert_eq!(cancel(&mut a, n, r).status, ff_book::Status::Cancelled);
+    }
+    for (n, r) in [(2, 2), (3, 1)] {
+        assert_eq!(cancel(&mut b, n, r).status, ff_book::Status::Cancelled);
+    }
+    assert_ne!(a.state_root(), b.state_root(), "free-list order");
+    // Same requests from here, different slots: the order slot is in the root anyway.
+    place(&mut a, 4, 3);
+    place(&mut b, 4, 3);
+    assert_ne!(a.state_root(), b.state_root());
+
+    // Configuration: a different fee, limit or bridge binding is a different book.
+    let base = busy_book().state_root();
+    let mut c = busy_book();
+    c.config_set_market_open(1, false);
+    assert_ne!(c.state_root(), base, "market config");
+    let mut c = busy_book();
+    c.config_account(
+        5,
+        AccountLimits {
+            max_open_orders: 1,
+            ..LIMITS
+        },
+    );
+    assert_ne!(c.state_root(), base, "account limits");
+    let mut c = busy_book();
+    c.config_bridged_asset(2, [0x72; 20], 3);
+    assert_ne!(c.state_root(), base, "bridged asset");
+}
