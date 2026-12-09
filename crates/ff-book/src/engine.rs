@@ -9,6 +9,7 @@ const NIL: u32 = u32::MAX;
 const BPS: u128 = 10_000;
 
 mod image;
+mod root;
 pub use image::ImageError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +233,8 @@ pub struct Engine {
     /// Governed provisioning records consumed, in order (applied or refused). Part of the state
     /// root.
     provisioned: Vec<Provisioned>,
+    /// The state root's Merkle trees, updated from the writes since the last root.
+    roots: root::RootCell,
 }
 
 /// An account provisioned by an approved config record ([`Engine::provision`]).
@@ -323,6 +326,7 @@ impl Engine {
             invites: Default::default(),
             registered: Vec::new(),
             provisioned: Vec::new(),
+            roots: Default::default(),
         };
         e.accounts[fee_account as usize].exists = true;
         e
@@ -331,6 +335,7 @@ impl Engine {
     // ---------- governed configuration (applied at batch boundaries via ConfigRecord) ----------
 
     pub fn config_add_market(&mut self, cfg: MarketCfg) -> u32 {
+        self.mark_all();
         assert!(cfg.window.is_power_of_two() && (64..=1024).contains(&cfg.window));
         assert!(cfg.maker_bps <= 10_000 && cfg.taker_bps <= 10_000);
         assert!(
@@ -363,19 +368,23 @@ impl Engine {
         self.markets.len() as u32 - 1
     }
     pub fn config_set_market_open(&mut self, m: u32, open: bool) {
+        self.mark_all();
         self.markets[m as usize].cfg.open = open;
     }
     pub fn config_account(&mut self, a: u32, limits: AccountLimits) {
+        self.mark_all();
         let x = &mut self.accounts[a as usize];
         x.exists = true;
         x.limits = limits;
     }
     pub fn config_kill(&mut self, a: u32, killed: bool) {
+        self.mark_all();
         self.accounts[a as usize].killed = killed;
     }
     /// Binds account `a` to its settlement address on L1: deposits from that address credit `a`,
     /// and `a`'s withdrawals pay out to it. One address per account and one account per address.
     pub fn config_settlement_address(&mut self, a: u32, address: [u8; 20]) {
+        self.mark_all();
         assert!(
             self.accounts[a as usize].exists,
             "configure the account first"
@@ -393,6 +402,7 @@ impl Engine {
     /// [`Engine::provision`]): an L1 registration signed by the key's owner over
     /// [`registration_message`] binds the registering address to it.
     pub fn config_invite(&mut self, a: u32, invite_key: [u8; 32]) {
+        self.mark_all();
         assert!(
             self.accounts[a as usize].exists,
             "configure the account first"
@@ -512,6 +522,7 @@ impl Engine {
     }
     /// Binds `asset` to its L1 token and bridge domain.
     pub fn config_bridged_asset(&mut self, asset: u8, token: [u8; 20], domain: u32) {
+        self.mark_all();
         self.l1_assets[asset as usize] = Some((token, domain));
     }
     pub fn account_of_address(&self, address: &[u8; 20]) -> Option<u32> {
@@ -533,11 +544,13 @@ impl Engine {
     /// Sets the bridge registers at genesis (not journaled): a book whose genesis balances came
     /// from L1 deposits records them as consumed.
     pub fn config_bridge(&mut self, b: BridgeState) {
+        self.mark_all();
         self.bridge = b;
     }
 
     /// Deposit credited from a finalized L1 event (via a sequenced record in production).
     pub fn config_credit(&mut self, a: u32, asset: u8, amount: u64) {
+        self.mark_all();
         let b = &mut self.accounts[a as usize].bal[asset as usize];
         b.0 = b.0.checked_add(amount).expect("credit overflow");
     }
@@ -682,6 +695,7 @@ impl Engine {
             invites: self.invites.clone(),
             registered: self.registered.clone(),
             provisioned: self.provisioned.clone(),
+            roots: self.roots.clone(),
         })
     }
 
@@ -690,150 +704,6 @@ impl Engine {
         let mut e = image.clone();
         e.journal = image.journal.reattached(journal_cap);
         e
-    }
-
-    /// Canonical state root (for checkpoints and divergence checks). Iterates arrays in index order.
-    pub fn state_root(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"ff-book-state/v2");
-        for (i, a) in self.accounts.iter().enumerate() {
-            if !a.exists {
-                continue;
-            }
-            h.update((i as u32).to_be_bytes());
-            h.update([a.killed as u8]);
-            h.update(a.nonce.to_be_bytes());
-            h.update(a.open_orders.to_be_bytes());
-            for (av, lk) in a.bal {
-                h.update(av.to_be_bytes());
-                h.update(lk.to_be_bytes());
-            }
-        }
-        for (i, o) in self.slab.iter().enumerate() {
-            if !o.live {
-                continue;
-            }
-            h.update((i as u32).to_be_bytes());
-            h.update([o.side]);
-            h.update(o.account.to_be_bytes());
-            h.update(o.market.to_be_bytes());
-            h.update(o.price.to_be_bytes());
-            h.update(o.remaining.to_be_bytes());
-            h.update(o.client_ref.to_be_bytes());
-            h.update(o.prev.to_be_bytes());
-            h.update(o.next.to_be_bytes());
-        }
-        for m in &self.markets {
-            h.update(m.ref_price.to_be_bytes());
-            for s in 0..2 {
-                for l in &m.levels[s] {
-                    if l.qty > 0 {
-                        h.update(l.head.to_be_bytes());
-                        h.update(l.tail.to_be_bytes());
-                        h.update(l.qty.to_be_bytes());
-                    }
-                }
-            }
-        }
-        h.update(self.free_head.to_be_bytes());
-        // Bridge registers: hashed only once a bridge flow has happened, so books that never
-        // moved funds across the bridge keep the roots they had before bridge flows existed.
-        if self.bridge != BridgeState::default() {
-            h.update(b"ff-book-bridge/v1");
-            for w in self.bridge.words() {
-                h.update(w.to_be_bytes());
-            }
-        }
-        if !self.unclaimed.is_empty() {
-            h.update(b"ff-book-unclaimed/v1");
-            for (addr, asset, amount) in &self.unclaimed {
-                h.update(addr);
-                h.update([*asset]);
-                h.update(amount.to_be_bytes());
-            }
-        }
-        if !self.provisioned.is_empty() {
-            h.update(b"ff-book-provisioned/v1");
-            for p in &self.provisioned {
-                h.update(p.proposal_id.to_be_bytes());
-                h.update(p.account.to_be_bytes());
-                h.update(p.limits.max_order_qty.to_be_bytes());
-                h.update(p.limits.max_notional.to_be_bytes());
-                h.update(p.limits.max_open_orders.to_be_bytes());
-                h.update(p.invite_key);
-                h.update([p.refused.map_or(0, |w| w as u8 + 1)]);
-            }
-        }
-        if !self.registered.is_empty() {
-            h.update(b"ff-book-registered/v1");
-            for (a, addr) in &self.registered {
-                h.update(a.to_be_bytes());
-                h.update(addr);
-            }
-        }
-        self.hash_internals(&mut h);
-        h.finalize().into()
-    }
-
-    /// What the rest of the root leaves out and cannot be rebuilt from it: the order of the
-    /// free list (which slot the next resting order takes) and the configuration (fees, market
-    /// windows, account limits, bridge bindings, invite keys). The id map and the price-level
-    /// bitmaps are functions of the live orders, which the root covers; a book image is
-    /// installed only if they match ([`Engine::decode_image`]).
-    fn hash_internals(&self, h: &mut Sha256) {
-        h.update(b"ff-book-internals/v1");
-        // The free chain, slot by slot. At most one step per slot, so a cycle cannot loop.
-        let mut i = self.free_head;
-        let mut steps = 0usize;
-        while i != NIL && steps <= self.slab.len() {
-            h.update(i.to_be_bytes());
-            i = self.slab.get(i as usize).map_or(NIL, |o| o.next);
-            steps += 1;
-        }
-        h.update(NIL.to_be_bytes());
-        h.update(self.fee_account.to_be_bytes());
-        for m in &self.markets {
-            let c = &m.cfg;
-            h.update([c.base, c.quote, u8::from(c.open)]);
-            h.update(c.window_lo.to_be_bytes());
-            h.update(c.window.to_be_bytes());
-            h.update(c.band_ticks.to_be_bytes());
-            h.update(c.maker_bps.to_be_bytes());
-            h.update(c.taker_bps.to_be_bytes());
-        }
-        for (i, a) in self.accounts.iter().enumerate() {
-            if a.exists {
-                h.update((i as u32).to_be_bytes());
-                h.update(a.limits.max_order_qty.to_be_bytes());
-                h.update(a.limits.max_notional.to_be_bytes());
-                h.update(a.limits.max_open_orders.to_be_bytes());
-            }
-        }
-        h.update((self.l1_accounts.len() as u64).to_be_bytes());
-        for (addr, a) in &self.l1_accounts {
-            h.update(addr);
-            h.update(a.to_be_bytes());
-        }
-        h.update((self.l1_address.len() as u64).to_be_bytes());
-        for (a, addr) in &self.l1_address {
-            h.update(a.to_be_bytes());
-            h.update(addr);
-        }
-        for x in &self.l1_assets {
-            match x {
-                None => h.update([0]),
-                Some((token, domain)) => {
-                    h.update([1]);
-                    h.update(token);
-                    h.update(domain.to_be_bytes());
-                }
-            }
-        }
-        h.update((self.invites.len() as u64).to_be_bytes());
-        for (a, k) in &self.invites {
-            h.update(a.to_be_bytes());
-            h.update(k);
-        }
     }
 
     /// Byte-oriented result commitment over the result records in journal positions [from, to) (D9).
@@ -851,6 +721,7 @@ impl Engine {
     // ---------- journaled writes ----------
 
     fn log(&mut self, r: DeltaRecord) {
+        self.mark_record(&r);
         self.journal
             .push(r)
             .expect("journal full: the replica must commit before proposing more");
@@ -953,6 +824,7 @@ impl Engine {
     pub fn revert_to(&mut self, pos: u64) {
         while self.journal.producer_idx() > pos {
             let r = self.journal.pop().expect("above commit_idx");
+            self.mark_record(&r);
             match r.kind {
                 kind::B_BALANCE => {
                     self.accounts[r.target_slot as usize].bal[r.prev_neighbor as usize] =

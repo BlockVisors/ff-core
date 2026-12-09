@@ -153,10 +153,70 @@ async fn main() {
     for (slots, resting) in [(4_096u32, 4_000u32), (65_536, 64_000)] {
         let e = book(slots, resting);
         println!("book: {slots} order slots, {} live orders", resting / 2);
-        time(200, || {
+        let mut e = e;
+        e.state_root();
+        // A batch of 64 requests (32 new orders and their cancels, so the book keeps its
+        // size), then the root: only the root is timed.
+        let mut nonce = e.nonce(1);
+        let mut roots = Vec::new();
+        let mut placed = 0;
+        for b in 0..200u64 {
+            for k in 0..64u64 {
+                let r = Request {
+                    trader_handle: 1,
+                    nonce,
+                    market_id: 0,
+                    side: Side::Buy,
+                    order_type: OrderType::Limit,
+                    kind: if k % 2 < 1 { Kind::New } else { Kind::Cancel },
+                    price_ticks: 10_000 + (b * 7 + k / 2) % 500,
+                    qty: 1,
+                    client_ref: 10_000_000 + b * 64 + k / 2,
+                    expires_at_ns: u64::MAX,
+                };
+                nonce += 1;
+                let o = e.apply(&r, Verdict::Valid);
+                placed += usize::from(o.status == ff_book::Status::Accepted);
+            }
+            let p = e.journal.producer_idx();
+            e.journal.commit_to(p);
+            let t = Instant::now();
             std::hint::black_box(e.state_root());
+            roots.push(t.elapsed());
+        }
+        assert_eq!(placed, 200 * 32, "every new order rests");
+        Stats(roots).line("  state root after a 64-request batch");
+        // Spread out: 64 orders from 64 accounts at 64 prices, then their cancels in the next
+        // batch, so every batch touches about 64 accounts, 64 slots and 64 levels.
+        let mut roots = Vec::new();
+        for b in 0..200u64 {
+            for k in 0..64u64 {
+                let a = 2 + k as u32;
+                let r = Request {
+                    trader_handle: a,
+                    nonce: e.nonce(a),
+                    market_id: 0,
+                    side: Side::Buy,
+                    order_type: OrderType::Limit,
+                    kind: if b % 2 < 1 { Kind::New } else { Kind::Cancel },
+                    price_ticks: 10_000 + (k * 7) % 500,
+                    qty: 1,
+                    client_ref: 20_000_000 + (b / 2) * 64 + k,
+                    expires_at_ns: u64::MAX,
+                };
+                e.apply(&r, Verdict::Valid);
+            }
+            let p = e.journal.producer_idx();
+            e.journal.commit_to(p);
+            let t = Instant::now();
+            std::hint::black_box(e.state_root());
+            roots.push(t.elapsed());
+        }
+        Stats(roots).line("  state root after a spread-out 64-request batch");
+        time(10, || {
+            std::hint::black_box(e.state_root_full());
         })
-        .line("  state root (per batch)");
+        .line("  state root rebuilt from nothing");
         let img = e.encode_image().unwrap();
         time(20, || {
             std::hint::black_box(e.encode_image().unwrap());

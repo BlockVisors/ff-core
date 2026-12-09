@@ -6,14 +6,15 @@
 //! the same bytes. Decoding is strict: every count must fit the remaining bytes, every index
 //! must point inside its table, enum bytes must be known, and nothing may follow.
 //!
-//! Nothing in an image escapes the state root. The root covers the free-list order and the
-//! configuration directly ([`Engine::state_root`]). Everything else an image carries is a
+//! Nothing in an image escapes the state root. The root covers the free-list order (each dead
+//! slot's link) and the configuration directly ([`Engine::state_root`]). Everything else an image carries is a
 //! function of what the root covers, and decoding refuses an image where it is not:
 //! - dead slots are blank apart from their free-list link, and the free list holds exactly them;
 //! - each price level's chain holds exactly its live orders, in a consistent doubly linked
 //!   list, with the level's quantity; an empty level points nowhere;
 //! - the bitmaps mark exactly the non-empty levels;
-//! - the id map finds exactly the live orders, each at its slot.
+//! - the id map finds exactly the live orders, each at its slot;
+//! - the address → account map is the exact inverse of the accounts' settlement addresses.
 //!
 //! So an image with 2f+1 checkpoint votes on its root is the book the voters had, up to the id
 //! map's table layout, which lookups cannot observe.
@@ -447,6 +448,15 @@ impl Engine {
             return Err(ImageError::Trailing(b.len() - r.i));
         }
         check_derived(&markets, &slab, free_head, &ids).map_err(ImageError::BadValue)?;
+        // The root holds each account's settlement address; the reverse map must be its exact
+        // inverse.
+        if l1_accounts.len() != l1_address.len()
+            || l1_address
+                .iter()
+                .any(|(a, addr)| l1_accounts.get(addr) != Some(a) || *a as usize >= accounts.len())
+        {
+            return Err(ImageError::BadValue("settlement addresses"));
+        }
         let img = Engine {
             markets,
             accounts,
@@ -464,6 +474,7 @@ impl Engine {
             invites,
             registered,
             provisioned,
+            roots: Default::default(),
         };
         Ok(Engine::from_image(&img, journal_cap))
     }
