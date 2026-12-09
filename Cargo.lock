@@ -789,6 +789,18 @@ name = "ff-judgment-api"
 version = "0.1.0"
 
 [[package]]
+name = "ff-l1-watch"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ff-replica",
+ "ff-settle",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ff-node"
 version = "0.1.0"
 dependencies = [
@@ -796,6 +808,7 @@ dependencies = [
  "ed25519-dalek",
  "ff-book",
  "ff-config-feed",
+ "ff-l1-watch",
  "ff-replica",
  "ff-settle",
  "ff-wire",

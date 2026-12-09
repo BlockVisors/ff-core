@@ -617,3 +617,36 @@ Tests: 210 Rust tests pass. New tests:
 - `safety_state_survives_and_damage_is_refused`
 
 The disk cluster test now checks the restored view. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: nodes watch L1 (2026-12-07)
+
+**What changed.** Each node now reads the bridge from its own L1 node. Leaders propose deposits from it, and followers check them against it. Local Hardhat only: nothing was deployed to a public network.
+
+- **New crate `ff-l1-watch`.** It polls an L1 node over JSON-RPC (`eth_blockNumber`, `eth_getLogs`, `eth_getBlockByNumber`). It reads only blocks at least `confirmations` deep, so it never has to undo what it took. From those blocks it reads `Bridge.Deposited`, `Bridge.Registered` and `SettlementVerifier.ForcedInclusionQueued`, in (block, log index) order, and only from the configured addresses.
+- **It checks the chain itself.** Deposit ids must run 1, 2, 3 with no gaps. Each event's `head` must equal the deposit chain the watcher recomputes. Values wider than their field (for example an amount above u128) are refused, not truncated. On any mismatch the watcher stops taking events and reports why in status. It stops rather than skipping, because a node that has silently missed a deposit would refuse every later batch anyway.
+- **Confirmation rule.** An entry counts for a batch once its block timestamp plus `confirm_delay_ms` is at or before the batch time. Batch time is in the header, so honest nodes whose L1 nodes have caught up decide the same way.
+- **Whole blocks only.** A block is marked read as it is taken, so an error part-way through a poll never takes a block twice.
+- **Node wiring.** The config has a new optional `l1` section: rpc_url, bridge, settlement, confirmations (default 12), confirm_delay_ms, poll_ms, from_block, allow_http_loopback. The URL must be https, or plain http to a loopback address when allowed. `GET /v1/status` has a new `l1` block: head, scanned_to, deposits, forced, deposits_consumed, polls_ok, poll_errors and refused.
+- **Replica change: liveness for deposits.** A replica now arms its view-change timer when its own L1 view confirms a deposit that no batch has taken, just as it already did for overdue forced entries. Without this, a proposal refused by a follower whose L1 node was a moment behind could stall: nothing else was waiting, so no timer ran. The 4-node test found this.
+
+**How it was checked.**
+- Stub JSON-RPC tests (5):
+  - Events are taken in order only once deep enough.
+  - Look-alike logs from other addresses are ignored.
+  - The confirmation time boundary is exact.
+  - A lying head stops the watcher, and nothing after the lie is taken.
+  - A gap in ids is refused.
+  - The URL rule holds, including a `127.0.0.1.<host>` look-alike.
+  - Registrations decode, and over-wide amounts are refused.
+- 4-node cluster with one stub L1 node per replica, and replica 3's L1 node lying about deposit 2. The three honest nodes consumed all 3 deposits and agree. Replica 3's watcher stopped at the lie and reported it.
+- **Local Hardhat (chain 31337).** `contracts/scripts/l1-watch-smoke.js` deploys a Bridge and a test token, then makes a deposit, a registration and another deposit. Two checks ran against it, and both are kept as ignored tests:
+  - The watcher's recomputed head equals `Bridge.depositHead`, and each entry matches.
+  - 4 nodes pointed at the same Hardhat node consumed all 3 entries and committed the same root.
+- The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **Forced entries on real Hardhat.** The forced queue is read and tested against the stub only. A Hardhat run needs a full SettlementVerifier deployment.
+- **Reorgs deeper than `confirmations`** are out of the model. The default of 12 is a placeholder until it is chosen per chain.
+- **A lagging L1 node costs a view change.** If a leader's or a follower's L1 node lags, it can cause view changes until it catches up. `confirm_delay_ms` gives slack. The right value is a target until measured.
+
+Tests: 216 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. One added contracts script; no contract code changed.
