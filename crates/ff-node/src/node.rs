@@ -608,6 +608,7 @@ pub fn start_with(
         peer_listener,
         me,
         genesis_root,
+        key.clone(),
         peers.clone(),
         in_tx,
     )));
@@ -625,6 +626,7 @@ pub fn start_with(
             pc.addr.clone(),
             genesis_root,
             key.clone(),
+            peers[i],
             rx,
         )));
     }

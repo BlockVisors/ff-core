@@ -678,3 +678,23 @@ Tests: 216 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clip
 - **L1 commitment.** Roots posted before this change are not comparable with new ones. Nothing has been posted outside local Hardhat.
 
 Tests: 218 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
+
+## Follow-up: encrypted peer links (2026-12-09)
+
+**What changed.** Links between replicas are now encrypted and checked in both directions (`ff-peer/v2`). Before, a dialer proved who it was, but the traffic went in the clear, and the dialer never checked who it had reached.
+
+- **Handshake.** Both sides send a fresh X25519 key. Each side signs a transcript with its replica key: the network (genesis root), both replica ids and both fresh keys. The dialer now checks the acceptor's signature against the key the configuration lists for that replica. An impostor at a peer's address, or a node built from another genesis book, is refused by the dialer as well as by the acceptor.
+- **Link key.** HKDF-SHA256 over the X25519 shared secret, salted with the transcript hash. A key exchange that contributes nothing (a low-order point) is refused. The fresh keys are dropped after the handshake, so a vote key leaked later does not open recorded traffic.
+- **Frames.** Each frame is a ChaCha20-Poly1305 ciphertext. Its nonce is the frame's position in the link, and its length is the associated data. A frame that is altered, dropped, replayed or reordered does not open, and the link closes. The protocol already tolerates lost links: view changes and sync requests recover.
+- **Dependencies.** New: `x25519-dalek` 2 and `hkdf` 0.12. `chacha20poly1305` 0.10 was already in the build.
+
+**How it was checked.**
+- **Unit test.** Frames open in order and are encrypted. A replayed, reordered, altered-body, altered-length or other-key frame is refused.
+- **Handshake test against a running node.** It refuses: a dialer signing with another replica's key; a dialer from another genesis book (refused by the dialer); a dialer claiming to be the node itself; a dialer naming another acceptor. The dialer refuses a node whose key is not the one it expects, and an impostor listener signing with another replica's key. A plaintext frame after the handshake closes the link. The existing check still holds: an authenticated peer cannot name another replica as the sender.
+- **Cluster.** The 4-node cluster tests ran 30 times in a row over encrypted links.
+
+**Open items.**
+- **Keys.** The vote key now also authenticates links. A separate link key per node would let links be rotated without touching consensus keys.
+- **Cost.** The cost of encryption per frame has not been measured.
+
+Tests: 219 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.

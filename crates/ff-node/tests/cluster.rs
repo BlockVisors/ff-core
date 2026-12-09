@@ -402,47 +402,104 @@ async fn four_nodes_fetch_records_commit_and_recover_a_restarted_node() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
-    use ff_node::net::{dial_hello, read_frame};
+    use ff_node::net::{accept_hello, dial_hello, LinkError};
+    use tokio::io::AsyncReadExt;
     let c = Cluster::new("handshake").await;
     let node = c.start(0).await;
     let me = node.genesis_root;
+    let node0 = vote_key(0).verifying_key().to_owned();
+    let connect = || tokio::net::TcpStream::connect(c.peer_addrs[0]);
 
-    // Claims to be replica 1 but signs with replica 2's key.
-    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+    // Claims to be replica 1 but signs with replica 2's key: the node closes the link.
+    let mut s = connect().await.unwrap();
+    dial_hello(&mut s, 1, 0, &me, &vote_key(2), &node0)
         .await
         .unwrap();
-    dial_hello(&mut s, 1, 0, &me, &vote_key(2)).await.unwrap();
-    // The node closes the link: nothing more can be read.
-    assert!(read_frame(&mut s).await.is_err());
+    assert!(s.read_u8().await.is_err());
 
-    // Right key, other genesis book.
-    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
-        .await
-        .unwrap();
-    dial_hello(&mut s, 1, 0, &[7; 32], &vote_key(1))
-        .await
-        .unwrap();
-    assert!(read_frame(&mut s).await.is_err());
+    // Right key, other genesis book: the node's signature does not verify for the dialer.
+    let mut s = connect().await.unwrap();
+    assert!(matches!(
+        dial_hello(&mut s, 1, 0, &[7; 32], &vote_key(1), &node0).await,
+        Err(LinkError::BadSignature(0))
+    ));
 
-    // Claims to be the node itself.
-    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+    // Claims to be the node itself: refused before the node answers.
+    let mut s = connect().await.unwrap();
+    assert!(dial_hello(&mut s, 0, 0, &me, &vote_key(0), &node0)
+        .await
+        .is_err());
+
+    // Expects another replica at the node's address: the node is not replica 2, and says so
+    // by refusing; a dialer that names it as 0 but expects replica 2's key refuses it.
+    let mut s = connect().await.unwrap();
+    assert!(dial_hello(&mut s, 1, 2, &me, &vote_key(1), &node0)
+        .await
+        .is_err());
+    let mut s = connect().await.unwrap();
+    assert!(matches!(
+        dial_hello(
+            &mut s,
+            1,
+            0,
+            &me,
+            &vote_key(1),
+            &vote_key(2).verifying_key().to_owned()
+        )
+        .await,
+        Err(LinkError::BadSignature(0))
+    ));
+
+    // An impostor acceptor (replica 2's key at replica 0's address) is refused by the dialer.
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake.local_addr().unwrap();
+    let peers: Vec<_> = (0..4)
+        .map(|i| vote_key(i).verifying_key().to_owned())
+        .collect();
+    tokio::spawn(async move {
+        let (mut s, _) = fake.accept().await.unwrap();
+        let _ = accept_hello(&mut s, 0, &me, &vote_key(2), &peers).await;
+    });
+    let mut s = tokio::net::TcpStream::connect(fake_addr).await.unwrap();
+    assert!(matches!(
+        dial_hello(&mut s, 1, 0, &me, &vote_key(1), &node0).await,
+        Err(LinkError::BadSignature(0))
+    ));
+
+    // A frame that is not sealed with the link key closes the link.
+    let mut s = connect().await.unwrap();
+    dial_hello(&mut s, 1, 0, &me, &vote_key(1), &node0)
         .await
         .unwrap();
-    dial_hello(&mut s, 0, 0, &me, &vote_key(0)).await.unwrap();
-    assert!(read_frame(&mut s).await.is_err());
+    let plain = ff_node::codec::encode(&ff_replica::Msg::ViewChange {
+        from: 1,
+        new_epoch: 1,
+        locked: None,
+        committed_seq: 0,
+    });
+    tokio::io::AsyncWriteExt::write_all(&mut s, &((plain.len() + 16) as u32).to_be_bytes())
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, &plain)
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, &[0u8; 16])
+        .await
+        .unwrap();
+    assert!(s.read_u8().await.is_err());
 
     // An authenticated peer that names another replica as the sender is refused.
-    let mut s = tokio::net::TcpStream::connect(c.peer_addrs[0])
+    let mut s = connect().await.unwrap();
+    let mut link = dial_hello(&mut s, 1, 0, &me, &vote_key(1), &node0)
         .await
         .unwrap();
-    dial_hello(&mut s, 1, 0, &me, &vote_key(1)).await.unwrap();
     let forged = ff_replica::Msg::ViewChange {
         from: 2,
         new_epoch: 1,
         locked: None,
         committed_seq: 0,
     };
-    ff_node::net::write_frame(&mut s, &ff_node::codec::encode(&forged))
+    link.write(&mut s, &ff_node::codec::encode(&forged))
         .await
         .unwrap();
     let http = reqwest::Client::new();
