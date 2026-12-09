@@ -698,3 +698,32 @@ Tests: 218 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clip
 - **Cost.** The cost of encryption per frame has not been measured.
 
 Tests: 219 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: node costs measured on the dev VM (2026-12-09)
+
+**What this is.** These are measurements on the cloud dev VM: 4 vCPU Xeon at 2.10 GHz, 15 GiB of memory, ext4 on a virtual disk. They are not reference-hardware figures, and every latency and gas number in the plan stays a target until the reference rig runs. Reproduce with `cargo run --release -p ff-node --example costs [-- <dir>]`. The new example only measures; no node code changed.
+
+| Work | When it runs | Small book (4,096 slots, 2,000 live) | Large book (65,536 slots, 32,000 live) |
+|---|---|---|---|
+| State root | every commit | p50 108 µs, p99 137 µs | p50 1.6 ms, p99 1.9 ms |
+| Image encode | every checkpoint | p50 62 µs (377 KiB) | p50 3.7 ms (4.9 MiB) |
+| Image decode, with derivation checks | snapshot install, restart | p50 0.4 ms | p50 9.4 ms |
+| Snapshot file write, fsync, rename | every `snapshot_every` batches | p50 1.1 ms | p50 6.8 ms, worst of 10: 206 ms |
+
+| Work | When it runs | p50 | p99 |
+|---|---|---|---|
+| `safety.bin` write (2 KiB; file and directory fsync) | each vote step that changes the safety state | 526 µs | 1.3 ms |
+| Log append of 64 requests, then fdatasync | each commit | 221 µs | 583 µs |
+| Peer handshake, both sides, loopback | each link (re)connect | 0.97 ms | 1.5 ms |
+| Seal / open a 148-byte frame | each message | 2.3 / 2.9 µs | 80 / 5 µs |
+| Seal / open a 64 KiB frame | sync batches | 139 / 112 µs | 281 / 193 µs |
+| Seal / open a 1 MiB frame | large sync or checkpoint | 2.3 / 1.5 ms | 3.2 / 6.8 ms |
+
+**What it shows.**
+- **The state root dominates at size.** It is recomputed from scratch at every commit, and its cost is linear in the book: about 0.1 ms at 4k slots, but 1.6 ms at 64k slots. That is more than the simulated commit latency (p50 about 0.3 ms, measured with small books). The part added by root v2 (free-list order and configuration) is within the noise: 1.4 ms with it, 1.5 ms without, measured by switching it off locally. So the cost comes from rehashing the whole book, not from the new coverage. **An incremental root** (one updated from the journal's deltas) is the fix if large books are in scope.
+- **The fsyncs are next.** A vote step that changes the safety state costs about 0.5 ms, and a commit about 0.2 ms, on this disk. Together they are of the same order as the simulated commit latency. Batching several vote steps per fsync is possible, but would need care: no vote may leave before it is durable.
+- **Encryption is small for consensus traffic:** a few µs per message. It costs about 2 ms per MiB for bulk sync. That is fine for catch-up, but it is single-threaded per link.
+- **Snapshots of a large book cost about 10 ms** to encode and write, with one 206 ms write outlier on this virtual disk. They run off the batch path every `snapshot_every` batches, but at present they run on the event loop. Moving the write to a blocking task is a small, safe follow-up.
+- **Not measured:** L1 polling. It runs off the hot path, one RPC round every `poll_ms`.
+
+Tests: nothing changed outside the new example, which builds with the workspace. fmt, clippy (no new warnings) and the guardrail lint are clean.
