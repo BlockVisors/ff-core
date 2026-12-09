@@ -6,10 +6,17 @@
 //! the same bytes. Decoding is strict: every count must fit the remaining bytes, every index
 //! must point inside its table, enum bytes must be known, and nothing may follow.
 //!
-//! The state root does not cover every internal structure (the free list, the id map, the
-//! price-level bitmaps). An image from a peer is installed only with 2f+1 checkpoint votes on
-//! its state root; a peer that alters internals the root does not cover makes the receiving
-//! replica diverge at its next batch, which its own result commitments expose.
+//! Nothing in an image escapes the state root. The root covers the free-list order and the
+//! configuration directly ([`Engine::state_root`]). Everything else an image carries is a
+//! function of what the root covers, and decoding refuses an image where it is not:
+//! - dead slots are blank apart from their free-list link, and the free list holds exactly them;
+//! - each price level's chain holds exactly its live orders, in a consistent doubly linked
+//!   list, with the level's quantity; an empty level points nowhere;
+//! - the bitmaps mark exactly the non-empty levels;
+//! - the id map finds exactly the live orders, each at its slot.
+//!
+//! So an image with 2f+1 checkpoint votes on its root is the book the voters had, up to the id
+//! map's table layout, which lookups cannot observe.
 
 use super::*;
 
@@ -439,6 +446,7 @@ impl Engine {
         if r.i != b.len() {
             return Err(ImageError::Trailing(b.len() - r.i));
         }
+        check_derived(&markets, &slab, free_head, &ids).map_err(ImageError::BadValue)?;
         let img = Engine {
             markets,
             accounts,
@@ -459,4 +467,88 @@ impl Engine {
         };
         Ok(Engine::from_image(&img, journal_cap))
     }
+}
+
+/// The checks that make an image's uncovered internals a function of what the root covers.
+fn check_derived(
+    markets: &[Market],
+    slab: &[OrderSlot],
+    free_head: u32,
+    ids: &IdMap,
+) -> Result<(), &'static str> {
+    let mut seen = vec![false; slab.len()];
+    // Free list: exactly the dead slots, each blank apart from its link.
+    let mut i = free_head;
+    while i != NIL {
+        let o = slab.get(i as usize).ok_or("free list")?;
+        if o.live
+            || seen[i as usize]
+            || *o
+                != (OrderSlot {
+                    next: o.next,
+                    ..FREE_SLOT
+                })
+        {
+            return Err("free list");
+        }
+        seen[i as usize] = true;
+        i = o.next;
+    }
+    // Levels: each chain is its live orders, linked both ways, summing to the level quantity.
+    for (m, mk) in markets.iter().enumerate() {
+        for side in 0..2 {
+            let mut bits = vec![0u64; mk.bits[side].len()];
+            for (li, l) in mk.levels[side].iter().enumerate() {
+                if l.qty == 0 {
+                    if l.head != NIL || l.tail != NIL {
+                        return Err("empty price level");
+                    }
+                    continue;
+                }
+                bits[li / 64] |= 1 << (li % 64);
+                let price = mk.cfg.window_lo + li as u64;
+                let (mut i, mut prev, mut qty) = (l.head, NIL, 0u64);
+                while i != NIL {
+                    let o = slab.get(i as usize).ok_or("price level")?;
+                    if !o.live
+                        || seen[i as usize]
+                        || o.prev != prev
+                        || o.market as usize != m
+                        || usize::from(o.side) != side
+                        || o.price != price
+                        || o.remaining == 0
+                    {
+                        return Err("price level chain");
+                    }
+                    seen[i as usize] = true;
+                    qty = qty.checked_add(o.remaining).ok_or("price level quantity")?;
+                    prev = i;
+                    i = o.next;
+                }
+                if prev != l.tail || qty != l.qty {
+                    return Err("price level chain");
+                }
+            }
+            if bits != mk.bits[side] {
+                return Err("price level bitmap");
+            }
+        }
+    }
+    if seen.iter().zip(slab).any(|(s, o)| !s && !o.live) {
+        return Err("free list");
+    }
+    if seen.iter().zip(slab).any(|(s, o)| !s && o.live) {
+        return Err("order outside its level");
+    }
+    // Id map: finds exactly the live orders, each at its own slot.
+    let live = slab.iter().filter(|o| o.live).count();
+    if ids.t.iter().filter(|e| e.state == idmap::FULL).count() != live {
+        return Err("id map");
+    }
+    for (i, o) in slab.iter().enumerate() {
+        if o.live && ids.find(o.account, o.client_ref).map(|x| x.1) != Some(i as u32) {
+            return Err("id map");
+        }
+    }
+    Ok(())
 }

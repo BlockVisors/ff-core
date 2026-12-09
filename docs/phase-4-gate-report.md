@@ -650,3 +650,31 @@ The disk cluster test now checks the restored view. fmt, clippy (no new warnings
 - **A lagging L1 node costs a view change.** If a leader's or a follower's L1 node lags, it can cause view changes until it catches up. `confirm_delay_ms` gives slack. The right value is a target until measured.
 
 Tests: 216 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. One added contracts script; no contract code changed.
+
+## Follow-up: the state root covers the book's internals (2026-12-09)
+
+**What changed.** Nothing in a book image escapes the state root any more. Before this, a peer could ship a snapshot with valid checkpoint votes whose free list, id map or bitmaps differed from the voters' books. The receiving node would have diverged later, out of sight.
+
+- **Root v2 (`ff-book-state/v2`).** A new section, `ff-book-internals/v1`, covers the two things the root left out that cannot be rebuilt from what it covers:
+  - **The free-list order**, slot by slot. It decides which slot the next resting order takes.
+  - **The configuration:** fee account, every market's settings, account limits, settlement-address bindings, bridged assets and invite keys.
+- **Derived parts must match at install.** `decode_image` refuses an image unless:
+  - dead slots are blank apart from their free-list link, and the free list holds exactly them;
+  - each price level's chain holds exactly its live orders, doubly linked, summing to its quantity, and an empty level points nowhere;
+  - the bitmaps mark exactly the non-empty levels;
+  - the id map finds every live order at its own slot, and nothing else.
+
+  The id map's table layout can still differ between nodes, but lookups cannot observe it.
+- **Roots changed.** Every state root is different from before, so two goldens that carry roots were regenerated: `sdk/golden/exit-path.json` and `contracts/test/golden/soak-l1-trace.json`. Only root-derived fields changed in them (pi_hash, sigma values and the replica signatures over them). Balances, exits and every other field are identical.
+
+**How it was checked.**
+- **Tampered images.** On a busy book (2,000 random requests), each of these is refused with a named reason: a flipped bitmap bit (either way), an empty level pointing at a slot, a level quantity off by one, a free list that drops slots, and an id-map entry moved out of reach or dropped. Honest images still round-trip byte for byte.
+- **Root coverage.** Two books with the same orders but a different free-list order now have different roots. So do books that differ only in a market setting, an account limit or a bridged asset.
+- **Engine tests.** Two engine tests changed configuration in the middle of a "nothing changes" check. They now set the configuration first, because configuration is part of the root.
+- **Other suites.** Hardhat contract tests (34) and SDK tests (9) pass on the regenerated goldens. The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **Cost.** `state_root` now also walks the free list, which is one step per empty order slot. This is unmeasured.
+- **L1 commitment.** Roots posted before this change are not comparable with new ones. Nothing has been posted outside local Hardhat.
+
+Tests: 218 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.

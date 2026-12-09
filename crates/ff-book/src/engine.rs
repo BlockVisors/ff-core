@@ -695,7 +695,7 @@ impl Engine {
     /// Canonical state root (for checkpoints and divergence checks). Iterates arrays in index order.
     pub fn state_root(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"ff-book-state/v1");
+        h.update(b"ff-book-state/v2");
         for (i, a) in self.accounts.iter().enumerate() {
             if !a.exists {
                 continue;
@@ -771,7 +771,69 @@ impl Engine {
                 h.update(addr);
             }
         }
+        self.hash_internals(&mut h);
         h.finalize().into()
+    }
+
+    /// What the rest of the root leaves out and cannot be rebuilt from it: the order of the
+    /// free list (which slot the next resting order takes) and the configuration (fees, market
+    /// windows, account limits, bridge bindings, invite keys). The id map and the price-level
+    /// bitmaps are functions of the live orders, which the root covers; a book image is
+    /// installed only if they match ([`Engine::decode_image`]).
+    fn hash_internals(&self, h: &mut Sha256) {
+        h.update(b"ff-book-internals/v1");
+        // The free chain, slot by slot. At most one step per slot, so a cycle cannot loop.
+        let mut i = self.free_head;
+        let mut steps = 0usize;
+        while i != NIL && steps <= self.slab.len() {
+            h.update(i.to_be_bytes());
+            i = self.slab.get(i as usize).map_or(NIL, |o| o.next);
+            steps += 1;
+        }
+        h.update(NIL.to_be_bytes());
+        h.update(self.fee_account.to_be_bytes());
+        for m in &self.markets {
+            let c = &m.cfg;
+            h.update([c.base, c.quote, u8::from(c.open)]);
+            h.update(c.window_lo.to_be_bytes());
+            h.update(c.window.to_be_bytes());
+            h.update(c.band_ticks.to_be_bytes());
+            h.update(c.maker_bps.to_be_bytes());
+            h.update(c.taker_bps.to_be_bytes());
+        }
+        for (i, a) in self.accounts.iter().enumerate() {
+            if a.exists {
+                h.update((i as u32).to_be_bytes());
+                h.update(a.limits.max_order_qty.to_be_bytes());
+                h.update(a.limits.max_notional.to_be_bytes());
+                h.update(a.limits.max_open_orders.to_be_bytes());
+            }
+        }
+        h.update((self.l1_accounts.len() as u64).to_be_bytes());
+        for (addr, a) in &self.l1_accounts {
+            h.update(addr);
+            h.update(a.to_be_bytes());
+        }
+        h.update((self.l1_address.len() as u64).to_be_bytes());
+        for (a, addr) in &self.l1_address {
+            h.update(a.to_be_bytes());
+            h.update(addr);
+        }
+        for x in &self.l1_assets {
+            match x {
+                None => h.update([0]),
+                Some((token, domain)) => {
+                    h.update([1]);
+                    h.update(token);
+                    h.update(domain.to_be_bytes());
+                }
+            }
+        }
+        h.update((self.invites.len() as u64).to_be_bytes());
+        for (a, k) in &self.invites {
+            h.update(a.to_be_bytes());
+            h.update(k);
+        }
     }
 
     /// Byte-oriented result commitment over the result records in journal positions [from, to) (D9).

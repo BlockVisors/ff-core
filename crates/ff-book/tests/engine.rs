@@ -491,9 +491,10 @@ fn withdrawals_debit_available_only() {
 #[test]
 fn bridge_flows_revert_exactly() {
     let mut e = engine(0, 0);
-    let root = e.state_root();
     e.config_settlement_address(1, [0xa1; 20]);
     e.config_bridged_asset(BASE, [0x70; 20], 1);
+    // Configuration is part of the root, so the baseline is taken after it.
+    let root = e.state_root();
     let mark = e.journal.producer_idx();
     assert!(e.deposit(1, BASE, 777));
     let mut t = Trader { id: 1, nonce: 0 };
@@ -600,6 +601,8 @@ fn registration_binds_with_the_invite_signature_and_moves_held_deposits() {
     assert!(e.hold_unclaimed(owner, BASE, 700));
     assert!(e.hold_unclaimed(owner, QUOTE, u128::from(u64::MAX) + 1));
     let totals = (e.total(BASE), e.total(QUOTE));
+    // Configuration is part of the root: bind account 3 before the baseline.
+    e.config_settlement_address(3, [0x33; 20]);
     let before = e.state_root();
     let mark = e.journal.producer_idx();
     let sig = reg_sig(&invite, &owner, 20);
@@ -618,7 +621,6 @@ fn registration_binds_with_the_invite_signature_and_moves_held_deposits() {
         Err(RegisterRefusal::NoInvite)
     );
     // An address already bound elsewhere cannot register.
-    e.config_settlement_address(3, [0x33; 20]);
     assert_eq!(
         e.register([0x33; 20], 20, &reg_sig(&invite, &[0x33; 20], 20)),
         Err(RegisterRefusal::AddressBound)
