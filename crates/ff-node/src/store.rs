@@ -103,6 +103,18 @@ pub struct Store {
     pub snapshot_every: u64,
     /// A torn record was dropped from the end of the log when it was opened.
     pub truncated_tail: bool,
+    /// A snapshot being written off the event loop: its batch and the thread writing it.
+    job: Option<(u64, std::thread::JoinHandle<std::io::Result<()>>)>,
+}
+
+impl Drop for Store {
+    /// Waits for a snapshot being written, so nothing touches the directory once the store is
+    /// gone (a stopped node's directory can be removed).
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.job.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn digest(tag: u8, payload: &[u8]) -> [u8; 32] {
@@ -129,6 +141,31 @@ fn record(tag: u8, payload: &[u8]) -> Vec<u8> {
     rec.extend_from_slice(payload);
     rec.extend(digest(tag, payload));
     rec
+}
+
+/// Writes the snapshot file for `c` (temporary file, fsync, rename, directory fsync).
+fn write_snapshot_file(
+    dir: &Path,
+    genesis_root: [u8; 32],
+    id: u32,
+    c: &Checkpoint,
+) -> std::io::Result<()> {
+    let seq = c.batch_seq;
+    let mut body = SNAP_MAGIC.to_vec();
+    body.extend(genesis_root);
+    body.extend(id.to_be_bytes());
+    body.extend(c.encode());
+    let sum = Sha256::digest(&body);
+    body.extend(sum);
+    let tmp = dir.join(format!("{}.tmp", snapshot_name(seq)));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(snapshot_name(seq)))?;
+    sync_dir(dir);
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) {
@@ -296,6 +333,7 @@ impl Store {
             fsync: true,
             snapshot_every: 1_000,
             truncated_tail,
+            job: None,
         };
         // A crash between writing a snapshot and rewriting the log can leave a log that ends
         // before the snapshot: start the log after the snapshot.
@@ -354,26 +392,53 @@ impl Store {
     /// Writes `c` as the newest snapshot, then rewrites the log to hold only the batches after
     /// it, and drops all but the newest [`SNAPSHOTS_KEPT`] snapshots. Each step is durable
     /// before the next: a crash anywhere leaves a snapshot and a log that start where the
-    /// other ends, or overlap.
+    /// other ends, or overlap. Waits for a snapshot being written in the background first.
     pub fn write_snapshot(&mut self, c: &Checkpoint) -> std::io::Result<()> {
-        let seq = c.batch_seq;
-        let mut body = SNAP_MAGIC.to_vec();
-        body.extend(self.genesis_root);
-        body.extend(self.id.to_be_bytes());
-        body.extend(c.encode());
-        let sum = Sha256::digest(&body);
-        body.extend(sum);
-        let tmp = self.dir.join(format!("{}.tmp", snapshot_name(seq)));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&body)?;
-            f.sync_all()?;
+        self.poll_snapshot(true)?;
+        write_snapshot_file(&self.dir, self.genesis_root, self.id, c)?;
+        self.snapshot_written(c.batch_seq)
+    }
+
+    /// Starts writing `c` as the newest snapshot on its own thread: encoding the book and the
+    /// file write and fsyncs, which grow with the book, stay off the event loop.
+    /// [`Store::poll_snapshot`] finishes it (log rewrite and pruning). One at a time.
+    pub fn start_snapshot(&mut self, c: &Checkpoint) {
+        if self.job.is_some() {
+            return;
         }
-        std::fs::rename(&tmp, self.dir.join(snapshot_name(seq)))?;
-        sync_dir(&self.dir);
+        let (dir, genesis, id, c) = (self.dir.clone(), self.genesis_root, self.id, c.clone());
+        let seq = c.batch_seq;
+        let h = std::thread::spawn(move || write_snapshot_file(&dir, genesis, id, &c));
+        self.job = Some((seq, h));
+    }
+
+    /// Whether a snapshot is being written in the background.
+    pub fn snapshot_in_flight(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Finishes a background snapshot once its file is durable (or waits for it, with
+    /// `block`): rewrites the log after it and prunes old snapshots. Returns whether one
+    /// finished. An error writing it is returned here.
+    pub fn poll_snapshot(&mut self, block: bool) -> std::io::Result<bool> {
+        let done = self
+            .job
+            .as_ref()
+            .is_some_and(|(_, h)| block || h.is_finished());
+        if !done {
+            return Ok(false);
+        }
+        let (seq, h) = self.job.take().expect("checked");
+        h.join()
+            .map_err(|_| std::io::Error::other("snapshot writer panicked"))??;
+        self.snapshot_written(seq)?;
+        Ok(true)
+    }
+
+    /// The snapshot at `seq` is durable: start the log after it and drop older snapshots.
+    fn snapshot_written(&mut self, seq: u64) -> std::io::Result<()> {
         self.snapshot_seq = seq;
         self.checkpoint_seq = self.checkpoint_seq.max(seq);
-
         self.compact_log(seq)?;
         for (_, p) in snapshot_files(&self.dir)?.into_iter().skip(SNAPSHOTS_KEPT) {
             let _ = std::fs::remove_file(p);

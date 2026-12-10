@@ -843,10 +843,12 @@ fn continue_after_event(
     true
 }
 
-/// Appends what the replica committed since the last call and the votes of a newer stable
-/// checkpoint, syncs once, then writes a snapshot when one is due. A checkpoint installed from
-/// a peer (the replica's log now starts past the disk) becomes the snapshot at once.
+/// Finishes a snapshot written in the background, appends what the replica committed since
+/// the last call and the votes of a newer stable checkpoint, syncs once, then starts a snapshot
+/// when one is due. A checkpoint installed from a peer (the replica's log now starts past the
+/// disk) becomes the snapshot at once, in the foreground.
 fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
+    st.poll_snapshot(false)?;
     if r.log_base() > st.stored_seq() {
         match &r.stable_checkpoint {
             Some(c) if c.batch_seq == r.log_base() => st.write_snapshot(c)?,
@@ -876,8 +878,12 @@ fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
         st.sync()?;
     }
     if let Some(c) = &r.stable_checkpoint {
-        if c.batch_seq >= st.snapshot_seq + st.snapshot_every && c.batch_seq <= st.stored_seq() {
-            st.write_snapshot(c)?;
+        if c.batch_seq >= st.snapshot_seq + st.snapshot_every
+            && c.batch_seq <= st.stored_seq()
+            && !st.snapshot_in_flight()
+        {
+            // Encoding and writing it grow with the book: off the event loop.
+            st.start_snapshot(c);
         }
     }
     Ok(())

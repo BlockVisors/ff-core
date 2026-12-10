@@ -761,3 +761,24 @@ Tests: nothing changed outside the new example, which builds with the workspace.
 - **The tree memory** is about 2 × leaves × 32 bytes: about 4 MiB for a 65k-slot book.
 
 Tests: 220 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
+
+## Follow-up: snapshots off the main loop (2026-12-10)
+
+**What changed.** A periodic snapshot is now written on its own thread. Before, the node's event loop did all of it: encoding the book, writing the file and the fsyncs. That took about 10 ms for a 65k-slot book on the dev VM, with one 206 ms outlier. While it ran, consensus waited.
+
+- **`Store::start_snapshot`** clones the stable checkpoint and hands it to a writer thread. The thread encodes it, writes a temporary file, fsyncs, renames and fsyncs the directory.
+- **`Store::poll_snapshot`** finishes the job once the file is durable. The node calls it at every event. Only then does the log restart after the snapshot, so the log is never cut before the snapshot it depends on is on disk. One snapshot is in flight at a time; a due snapshot waits for the next checkpoint after that.
+- **Unchanged ordering.** A checkpoint installed from a peer still becomes the snapshot in the foreground, because the log must continue from it before anything else is stored. `write_snapshot` waits for any snapshot in flight first.
+- **Clean stops still hold.** Dropping the store waits for the writer thread. A stopped node has finished every write when `stop()` returns, so its directory can be removed at once.
+- **What stays on the loop:** cloning the checkpoint (memory only) and the log rewrite. The log rewrite only copies the few batches after the snapshot.
+
+**How it was checked.**
+- **Background equals foreground.** A new store test appends batches while snapshots are being written in the background. It ends with the same snapshot, log base and stored batches as the foreground path. A reopened store sees the snapshot first, then exactly the batches after it.
+- **Drop waits.** Dropping a store mid-snapshot leaves a complete snapshot and no temporary file, and the directory can be removed at once.
+- **Cluster.** The disk cluster test still sees snapshots every 100 batches, with the log on disk starting at the newest. The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **The checkpoint clone** still runs on the loop. It is a copy of the book in memory, unmeasured on its own.
+- **Peer-installed checkpoints** are still written in the foreground. They are rare: only when a node is behind every peer's log.
+
+Tests: 221 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
