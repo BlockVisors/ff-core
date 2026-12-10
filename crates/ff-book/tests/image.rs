@@ -385,3 +385,63 @@ fn the_root_covers_free_list_order_and_configuration() {
     c.config_bridged_asset(2, [0x72; 20], 3);
     assert_ne!(c.state_root(), base, "bridged asset");
 }
+
+#[test]
+fn the_incremental_root_always_equals_a_full_rebuild() {
+    let mut e = busy_book();
+    assert_eq!(e.state_root(), e.state_root_full());
+    let mut r = Lcg(77);
+    let mut nonces = [0u64; 9];
+    let invite = SigningKey::from_bytes(&[0x6b; 32]);
+    for round in 0..60u64 {
+        // A run of requests, sometimes reverted (a refused batch), sometimes committed.
+        let mark = e.journal.producer_idx();
+        let saved = nonces;
+        for _ in 0..(20 + r.next() % 80) {
+            let q = random_req(&mut r, &mut nonces);
+            e.apply(&q, Verdict::Valid);
+            if r.next() % 7 < 1 {
+                assert_eq!(
+                    e.state_root(),
+                    e.state_root_full(),
+                    "round {round}, speculative"
+                );
+            }
+        }
+        // Bridge flows, held deposits and runtime provisioning ride the same journal.
+        if round % 5 == 1 {
+            e.deposit(1 + (round % 8) as u32, 1, 10 + round as u128);
+            e.hold_unclaimed([0xc0 + (round % 4) as u8; 20], (round % 2) as u8, 3);
+        }
+        if round % 11 == 3 {
+            let a = 30 + round as u32;
+            let _ = e.provision(1_000 + round, a, LIMITS, invite.verifying_key().to_bytes());
+            let addr = [0xe0 + (round % 16) as u8; 20];
+            let sig = invite.sign(&registration_message(&addr, a)).to_bytes();
+            let _ = e.register(addr, a, &sig);
+        }
+        assert_eq!(e.state_root(), e.state_root_full(), "round {round}");
+        if r.next() % 3 < 1 {
+            e.revert_to(mark);
+            nonces = saved;
+            assert_eq!(
+                e.state_root(),
+                e.state_root_full(),
+                "round {round}, reverted"
+            );
+        } else {
+            let p = e.journal.producer_idx();
+            e.journal.commit_to(p);
+        }
+        // Clones, images and genesis configuration keep it exact too.
+        if round % 13 == 6 {
+            let c = e.clone();
+            assert_eq!(c.state_root(), e.state_root_full());
+            let img = e.encode_image().unwrap();
+            let d = Engine::decode_image(&img, 1 << 20).unwrap();
+            assert_eq!(d.state_root(), e.state_root());
+            e.config_kill(2, round % 2 < 1);
+            assert_eq!(e.state_root(), e.state_root_full(), "after config");
+        }
+    }
+}

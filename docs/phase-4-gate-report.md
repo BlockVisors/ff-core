@@ -727,3 +727,37 @@ Tests: 219 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clip
 - **Not measured:** L1 polling. It runs off the hot path, one RPC round every `poll_ms`.
 
 Tests: nothing changed outside the new example, which builds with the workspace. fmt, clippy (no new warnings) and the guardrail lint are clean.
+
+## Follow-up: incremental state root (2026-12-09)
+
+**What changed.** The state root no longer rehashes the whole book at every commit. Its cost now depends on what a batch changed, not on how big the book is.
+
+- **Root v3 (`ff-book-state/v3`).** Each table of the book is a Merkle tree: accounts, order slots, price levels, held deposits, provisioning records and registrations. The root hashes the six tree roots, each with its leaf count, then the small scalar state: free-list head, fee account, market settings and reference prices, bridge registers and bridged assets.
+- **Each table's leaves:**
+  - An account leaf holds its limits, settlement address and invite key.
+  - A dead order slot's leaf is its free-list link, so the free list's order is still covered.
+  - An empty price level is an empty leaf.
+- **Marking comes from the journal.** Every journaled write logs a record naming its target before it writes, and a revert pops the same records, so both mark leaves from the record. That is one hook in each place, not one per writer. Writes outside the journal rebuild every tree at the next root: genesis configuration and installed images. At runtime, governed records go through the journal (`provision`), so they never trigger a rebuild.
+- **The cache lives with the engine** behind a mutex, so `state_root(&self)` keeps its signature. Clones and checkpoint images carry the cache with them. `state_root_full()` rebuilds from nothing, for tests and audits.
+- **Images.** Decoding an image now also checks that the address → account map is the exact inverse of the accounts' settlement addresses. The root holds only the addresses.
+- **Roots changed again.** Nothing has been posted outside local Hardhat. The same two goldens were regenerated, with only root-derived fields changed: pi_hash, sigma values and signatures.
+
+**Measured on the dev VM** (`cargo run --release -p ff-node --example costs`):
+
+| | 4,096 slots | 65,536 slots |
+|---|---|---|
+| Root after a 64-request batch (32 orders placed and cancelled) | p50 13 µs | p50 13 µs |
+| Root after a spread-out 64-request batch (64 accounts, slots and levels) | p50 92 µs, p99 127 µs | p50 91 µs, p99 143 µs |
+| Root rebuilt from nothing (genesis, image install) | 1.6 ms | 16 ms |
+| Before this change, every commit | 108 µs | 1.6 ms |
+
+**How it was checked.**
+- **Incremental equals full.** A new test runs 60 rounds of random requests, deposits, held deposits, provisioning and registrations, with speculative states, reverted rounds, clones, image round trips and genesis configuration changes. At every step the incremental root equals `state_root_full()`.
+- **Existing coverage still holds.** The earlier tests still pass: tampered images are refused, and free-list order and configuration change the root.
+- **Other suites.** Hardhat contract tests (34) and SDK tests (9) pass on the regenerated goldens. The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **Image install now rebuilds the trees,** which costs about 16 ms at 65k slots. It happens once per install, off the batch path.
+- **The tree memory** is about 2 × leaves × 32 bytes: about 4 MiB for a 65k-slot book.
+
+Tests: 220 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
