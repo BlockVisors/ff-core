@@ -326,3 +326,65 @@ fn safety_state_survives_and_damage_is_refused() {
     let _ = std::fs::remove_dir_all(&d);
 }
 // ff:synthetic-end
+
+#[test]
+fn background_snapshots_end_like_foreground_ones() {
+    let (batches, ckpts) = replica_run();
+    let d = dir("snap-bg");
+    let root = [5; 32];
+    let (mut s, _) = read(&d, root, 0).unwrap();
+    let mut started = vec![];
+    for b in &batches {
+        // Batches keep arriving while a snapshot is written.
+        s.append_batch(b).unwrap();
+        s.sync().unwrap();
+        s.poll_snapshot(false).unwrap();
+        if let Some(c) = ckpts.iter().find(|c| c.batch_seq == b.0.batch_seq) {
+            if !s.snapshot_in_flight() {
+                s.start_snapshot(c);
+                started.push(c.batch_seq);
+            }
+        }
+    }
+    assert!(s.poll_snapshot(true).unwrap() || !s.snapshot_in_flight());
+    assert!(!s.snapshot_in_flight());
+    let last = *started.last().unwrap();
+    assert_eq!((s.snapshot_seq, s.log_base()), (last, last));
+    assert_eq!(s.stored_seq(), batches.len() as u64);
+    drop(s);
+    let (s, seen) = read(&d, root, 0).unwrap();
+    let mut want = vec![format!("s{last}")];
+    want.extend((last + 1..=batches.len() as u64).map(|q| format!("b{q}")));
+    assert_eq!(seen, want);
+    assert_eq!(
+        s.read_batches(1, u64::MAX, 1_000).unwrap(),
+        batches[last as usize..].to_vec()
+    );
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // Dropping a store with a snapshot in flight waits for it: nothing writes afterwards, and
+    // the directory can be removed at once.
+    let d = dir("snap-bg-drop");
+    let c = ckpts.last().unwrap();
+    let (mut t, _) = read(&d, root, 0).unwrap();
+    for b in &batches[..c.batch_seq as usize] {
+        t.append_batch(b).unwrap();
+    }
+    t.start_snapshot(c);
+    drop(t);
+    let names: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("snapshot-") && n.ends_with(".bin")),
+        "{names:?}"
+    );
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
