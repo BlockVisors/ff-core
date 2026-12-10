@@ -389,6 +389,8 @@ pub struct L1Status {
     pub forced: u64,
     /// Deposit-chain entries this node's book has consumed.
     pub deposits_consumed: u64,
+    /// Forced-queue entries this node's book has covered (applied or invalid).
+    pub forced_consumed: u64,
     pub polls_ok: u64,
     pub poll_errors: u64,
     /// Why the watcher stopped taking events, if it did.
@@ -440,6 +442,8 @@ pub struct FeedStatus {
 
 enum Cmd {
     Submit(SignedRequest, oneshot::Sender<Admission>),
+    /// A signed request a client queued (or will queue) on L1 for forced inclusion.
+    Forced(SignedRequest),
     Status(oneshot::Sender<Status>),
 }
 
@@ -713,6 +717,7 @@ pub fn start_with(
                     Cmd::Submit(r, reply) => {
                         let _ = reply.send(replica.submit(r));
                     }
+                    Cmd::Forced(r) => replica.offer_forced(r),
                     Cmd::Status(reply) => {
                         let _ = reply.send(Status {
                             id: me,
@@ -750,6 +755,7 @@ pub fn start_with(
                                     deposits: s.deposits.len() as u64,
                                     forced: s.forced.len() as u64,
                                     deposits_consumed: replica.engine.bridge().deposits_consumed,
+                                    forced_consumed: replica.engine.bridge().forced_processed,
                                     polls_ok: s.polls_ok,
                                     poll_errors: s.poll_errors,
                                     refused: s.refused,
@@ -979,8 +985,27 @@ async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
+    /// The request behind a forced-inclusion entry. Held until a batch covers its digest; the
+    /// queue entry on L1, not this call, decides whether and when it is included.
+    async fn forced(State(cmd): State<mpsc::Sender<Cmd>>, body: Bytes) -> axum::response::Response {
+        let Some(r) = decode_signed_request(&body) else {
+            return (StatusCode::BAD_REQUEST, "malformed request").into_response();
+        };
+        if !r.verify() {
+            return (StatusCode::BAD_REQUEST, "bad signature").into_response();
+        }
+        let digest = r.req.digest();
+        if cmd.send(Cmd::Forced(r)).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Json(serde_json::json!({ "held": hex(&digest) })).into_response()
+    }
     let app = Router::new()
         .route("/v1/status", routing::get(status))
+        .route(
+            "/v1/forced",
+            routing::post(forced).layer(axum::extract::DefaultBodyLimit::max(SIGNED_REQUEST_BYTES)),
+        )
         .route(
             "/v1/requests",
             routing::post(submit).layer(axum::extract::DefaultBodyLimit::max(SIGNED_REQUEST_BYTES)),

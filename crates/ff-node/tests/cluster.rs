@@ -527,6 +527,22 @@ async fn peers_that_cannot_prove_their_key_or_network_are_refused() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
+    // So does the forced-inclusion endpoint, and it holds a good one.
+    let resp = http
+        .post(format!("http://{}/v1/forced", c.api_addrs[0]))
+        .body(encode_signed_request(&r))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let good = order(1, 1);
+    let resp = http
+        .post(format!("http://{}/v1/forced", c.api_addrs[0]))
+        .body(encode_signed_request(&good))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 
     node.stop().await;
     let _ = std::fs::remove_dir_all(&c.dir);
@@ -874,6 +890,136 @@ async fn four_nodes_take_deposits_from_local_hardhat() {
     assert!(st.iter().all(|s| s.committed_root == st[0].committed_root));
     eprintln!(
         "4 nodes consumed {n} entries at batch {}; root {}",
+        st[0].committed_seq, st[0].committed_root
+    );
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Four nodes on one local Hardhat node with the settlement verifier deployed by
+/// `contracts/scripts/l1-watch-smoke.js`: the entry queued by the script (no request behind
+/// it), and one this test queues for a request it signs and hands to the nodes. Every node
+/// covers all of them, in queue order, and they agree.
+/// `FF_L1_SMOKE=/tmp/l1.json cargo test -p ff-node --test cluster hardhat -- --ignored`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node and the smoke script"]
+async fn four_nodes_cover_forced_entries_from_local_hardhat() {
+    use serde_json::{json, Value};
+    let want: Value = serde_json::from_str(
+        &std::fs::read_to_string(std::env::var("FF_L1_SMOKE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let rpc_url = std::env::var("FF_L1_RPC").unwrap_or("http://127.0.0.1:8545".into());
+    let http = reqwest::Client::new();
+    let rpc = |method: &'static str, params: Value| {
+        let (http, url) = (http.clone(), rpc_url.clone());
+        async move {
+            let v: Value = http
+                .post(url)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(v.get("error").is_none(), "{method}: {v}");
+            v["result"].clone()
+        }
+    };
+
+    // A withdrawal request, signed, and its digest queued on L1 (kind 1: withdraw).
+    let r = SignedRequest::sign(
+        Request {
+            trader_handle: 3,
+            nonce: 0,
+            market_id: 0,
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            kind: Kind::Withdraw,
+            price_ticks: 0,
+            qty: 5,
+            client_ref: 0,
+            expires_at_ns: u64::MAX,
+        },
+        &EdKey::from_bytes(&[103; 32]),
+    );
+    let digest = r.req.digest();
+    let selector = &ff_settle::eth::keccak(&[b"enqueueForced(bytes32,uint8)"])[..4];
+    let mut kind = [0u8; 32];
+    kind[31] = 1;
+    let data = format!("0x{}{}{}", hex(selector), hex(&digest), hex(&kind));
+    let settlement = want["settlement"].as_str().unwrap().to_string();
+    // Entries already queued (the script's, and any from an earlier run on the same node).
+    let len_call = format!(
+        "0x{}",
+        hex(&ff_settle::eth::keccak(&[b"forcedLength()"])[..4])
+    );
+    let before = rpc(
+        "eth_call",
+        json!([{"to": settlement, "data": len_call}, "latest"]),
+    )
+    .await;
+    let before =
+        u64::from_str_radix(before.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let total = before + 1;
+    rpc(
+        "eth_sendTransaction",
+        json!([{"from": want["bob"], "to": settlement, "value": want["forced_bond"], "data": data}]),
+    )
+    .await;
+    for _ in 0..3 {
+        rpc("evm_mine", json!([])).await;
+    }
+
+    let mut c = Cluster::new("forced-hardhat").await;
+    for _ in 0..4 {
+        c.l1.push(L1Settings {
+            rpc_url: rpc_url.clone(),
+            bridge: want["bridge"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+                .into(),
+            settlement: Some(settlement.trim_start_matches("0x").into()),
+            confirmations: 2,
+            confirm_delay_ms: 0,
+            poll_ms: 100,
+            from_block: want["from_block"].as_u64().unwrap(),
+            allow_http_loopback: true,
+        });
+    }
+    let mut nodes = vec![];
+    for i in 0..4 {
+        nodes.push(c.start(i).await);
+    }
+    for a in &c.api_addrs {
+        let resp = http
+            .post(format!("http://{a}/v1/forced"))
+            .body(encode_signed_request(&r))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let st = wait_for(
+        &http,
+        &c.api_addrs,
+        "all nodes cover every forced entry",
+        |s| {
+            s.iter().all(|s| {
+                s.l1.as_ref().is_some_and(|l| {
+                    l.forced == total && l.forced_consumed == total && l.deposits_consumed == 3
+                })
+            }) && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+        },
+    )
+    .await;
+    assert!(st.iter().all(|s| s.committed_root == st[0].committed_root));
+    eprintln!(
+        "4 nodes covered {total} forced entries and 3 deposits at batch {}; root {}",
         st[0].committed_seq, st[0].committed_root
     );
     for n in nodes {
