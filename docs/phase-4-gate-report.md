@@ -782,3 +782,24 @@ Tests: 220 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clip
 - **Peer-installed checkpoints** are still written in the foreground. They are rare: only when a node is behind every peer's log.
 
 Tests: 221 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract, SDK or console code changed.
+
+## Follow-up: forced entries end to end on local Hardhat (2026-12-10)
+
+**What changed.** Forced inclusion now runs end to end against the real contracts on local Hardhat (chain 31337), not only a stub L1. Nothing was deployed outside the local chain.
+
+- **New node endpoint, `POST /v1/forced`.** It takes the 148-byte signed request behind a forced entry. It checks the signature, then hands the request to the replica (`offer_forced`), which holds it until a batch covers its digest. The queue entry on L1, not this call, decides whether and when it is included. Without the request, an entry is covered as invalid after the 2 s grace period, as before.
+- **Status.** The `l1` block in status now reports `forced_consumed`: queue entries this node's book has covered.
+- **Smoke script.** `contracts/scripts/l1-watch-smoke.js` now also deploys the settlement stack: registry, local-dev proof verifier, `SettlementVerifier`, and the bridge wired to it. It queues one forced entry. It still refuses any chain but 31337.
+
+**How it was checked.**
+- **New ignored test against Hardhat.** It queues a second forced entry itself, for a withdrawal it signs. It sends `enqueueForced` with the bond from one of Hardhat's local accounts, then hands the signed request to all 4 nodes. All 4 nodes read both entries from `ForcedInclusionQueued`, cover them in queue order alongside the 3 deposits, and commit the same root.
+- **Rerunnable.** The test reads `forcedLength()` first, so it can run again on the same Hardhat node. It ran twice: the second run covered 3 entries.
+- **Existing Hardhat tests.** The deposit tests (watcher and 4 nodes) still pass against the larger deployment.
+- **API checks.** The endpoint refuses a request whose signature does not verify, and holds a good one.
+- **Cluster.** The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **Settlement windows are not exercised.** The test does not settle a window on L1, so the contract's check of the forced-coverage chain is not run end to end here. The Hardhat settlement tests check it with golden vectors.
+- **Verdicts are not asserted.** The test does not check whether the signed withdrawal applied or was invalid: the account it names holds no balance in this genesis. It checks coverage and agreement.
+
+Tests: 221 Rust tests pass and 3 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.

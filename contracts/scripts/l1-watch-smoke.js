@@ -23,9 +23,26 @@ async function main() {
   await (await bridge.connect(alice).deposit(3, 1_500n)).wait();
   await (await bridge.connect(bob).register(9, ethers.id("sig-r"), ethers.id("sig-s"))).wait();
   await (await bridge.connect(bob).deposit(3, 2_500n)).wait();
+  // The settlement verifier holds the forced-inclusion queue. Replica keys here are throwaway
+  // local wallets: this deployment only queues forced entries, it never settles a window.
+  const replicas = [1, 2, 3, 4].map((i) => new ethers.Wallet(ethers.id(`ff-smoke-replica-${i}`)));
+  const Reg = await ethers.getContractFactory("NeighborhoodRegistry");
+  const registry = await Reg.deploy(gov.address, 86400, replicas.map((w) => w.address), 1);
+  const Dev = await ethers.getContractFactory("LocalDevProofVerifier");
+  const dev = await Dev.deploy();
+  const bond = ethers.parseEther("0.01");
+  const SV = await ethers.getContractFactory("SettlementVerifier");
+  const verifier = await SV.deploy(await registry.getAddress(), await bridge.getAddress(), await dev.getAddress(),
+    ethers.id("sigma-0"), ethers.ZeroHash, 6 * 3600, 3600, 600, bond, gov.address);
+  await bridge.setVerifier(await verifier.getAddress());
+  // One entry queued here; the 4-node test queues a second itself, for a request it signs.
+  await (await verifier.connect(alice).enqueueForced(ethers.id("ff-smoke-forced-1"), 1, { value: bond })).wait();
   for (let i = 0; i < 3; i++) await network.provider.send("evm_mine");
   const out = {
     bridge: await bridge.getAddress(),
+    settlement: await verifier.getAddress(),
+    forced_bond: "0x" + bond.toString(16),
+    forced_count: Number(await verifier.forcedLength()),
     token: await A.getAddress(),
     from_block: from,
     deposit_count: Number(await bridge.depositCount()),
