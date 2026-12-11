@@ -803,3 +803,32 @@ Tests: 221 Rust tests pass and 2 Hardhat tests are ignored by default. fmt, clip
 - **Verdicts are not asserted.** The test does not check whether the signed withdrawal applied or was invalid: the account it names holds no balance in this genesis. It checks coverage and agreement.
 
 Tests: 221 Rust tests pass and 3 Hardhat tests are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
+
+## Follow-up: commit latency on 4 local nodes (2026-12-11)
+
+**What changed.** A new ignored test measures how long a request takes from submit to commit on 4 nodes, with everything on that a real node runs: fsync on every write, encrypted peer links, the incremental root and snapshots every 100 batches off the event loop. Batches hold up to 64 requests. Node status gains `committed_requests`, the count of requests in committed batches, which the test watches.
+
+Run it with `cargo test --release -p ff-node --test cluster commit_latency -- --ignored --nocapture`.
+
+**Dev-VM measurements.** These are measurements on the shared dev VM, all 4 nodes on one machine over loopback. They are not reference-hardware numbers and are not checked against the latency targets. Ranges over four runs:
+
+| Load | p50 | p99 | max |
+|---|---|---|---|
+| One request at a time (200) | 7.0 to 8.7 ms | 10.7 to 16.0 ms | 13.7 to 17.0 ms |
+| 100 req/s for 3 s | 7.6 to 9.0 ms | 13.3 to 144 ms | 16.9 to 154 ms |
+| 500 req/s for 3 s | 10.5 to 13.3 ms | 19.9 to 32.6 ms | 26.2 to 47.4 ms |
+| 2,000 req/s for 3 s | 18.3 to 25.4 ms | 45.6 to 85.6 ms | 60.0 to 116 ms |
+
+Every request committed in every run.
+
+**How to read them.**
+- **Commit time is node 0's.** A request counts as committed when node 0's status shows it in a committed batch. Requests from one stream commit in order, so the count is matched to requests first in, first out.
+- **Polling adds a little.** The test reads status over HTTP in a loop, so each figure includes up to one status round trip, well under a millisecond here.
+- **Same machine.** The 4 nodes, their fsyncs and the load generator share the VM's cores and disk. Real nodes on separate machines add network delay but stop competing for the disk.
+- **Outliers.** The 144 ms p99 at 100 req/s happened in one run of four; the other three stayed under 20 ms. It was not traced. Likely causes are a snapshot or another process on the shared VM.
+
+**Open items.**
+- **Not on reference hardware.** The numbers need a rerun on separate machines before any target is called met.
+- **Where the time goes is not broken down.** The test does not separate fsync, consensus rounds and batching delay.
+
+Tests: 221 Rust tests pass; the new test is ignored by default, with the 3 Hardhat tests. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract, SDK or console code changed.

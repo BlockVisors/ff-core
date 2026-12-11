@@ -1027,3 +1027,129 @@ async fn four_nodes_cover_forced_entries_from_local_hardhat() {
     }
     let _ = std::fs::remove_dir_all(&c.dir);
 }
+
+/// Submit-to-commit latency on four local nodes with fsync, encrypted links and snapshots on.
+/// Dev-VM measurement, not a target; prints a table. A request counts as committed when node
+/// 0's `committed_requests` reaches it (requests from one stream commit in order).
+/// `cargo test --release -p ff-node --test cluster commit_latency -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement; prints numbers"]
+async fn commit_latency_on_four_nodes() {
+    let c = Cluster::with("latency", true).await;
+    let mut nodes = vec![];
+    for i in 0..4 {
+        let mut cfg = c.config(i);
+        cfg.replica.batch_max = 64;
+        cfg.storage.fsync = true;
+        cfg.storage.retain_batches = 1_000;
+        cfg.storage.snapshot_every = 100;
+        nodes.push(c.try_start(cfg).await.expect("node starts"));
+    }
+    let http = reqwest::Client::new();
+    let all = c.api_addrs.clone();
+    // Accounts 1..=3 come from the feed records in batch 1.
+    wait_for(&http, &all, "records consumed", |v| {
+        agree(v) && v[0].committed_seq >= 1 && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+    })
+    .await;
+    let mut nonces = [0u64; 4];
+    let next = |nonces: &mut [u64; 4], k: usize| {
+        let t = 1 + (k % 3) as u32;
+        let r = order(t, nonces[t as usize]);
+        nonces[t as usize] += 1;
+        r
+    };
+    let a0 = all[0];
+    let pct = |v: &mut Vec<Duration>, p: usize| {
+        v.sort();
+        v[(v.len() * p / 100).min(v.len() - 1)]
+    };
+    println!("submit -> commit on 4 nodes (fsync on, encrypted links, snapshots every 100)");
+
+    // Closed loop: one request at a time.
+    let mut lat = vec![];
+    let mut k = 0usize;
+    for _ in 0..200 {
+        let base = committed_at(&http, a0).await;
+        let r = next(&mut nonces, k);
+        k += 1;
+        let t = Instant::now();
+        submit(&http, &all, &r).await;
+        while committed_at(&http, a0).await <= base {}
+        lat.push(t.elapsed());
+    }
+    println!(
+        "  one at a time         p50 {:>8.2?}  p99 {:>8.2?}  max {:>8.2?}  (n={})",
+        pct(&mut lat, 50),
+        pct(&mut lat, 99),
+        lat.iter().max().unwrap(),
+        lat.len()
+    );
+
+    // Open loop at fixed rates for 3 s each; a poller records when the count moves.
+    for rate in [100u64, 500, 2_000] {
+        let base = committed_at(&http, a0).await;
+        let n = (rate * 3) as usize;
+        let reqs: Vec<_> = (0..n)
+            .map(|_| {
+                let r = next(&mut nonces, k);
+                k += 1;
+                r
+            })
+            .collect();
+        let start = Instant::now();
+        let done = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let (http, done) = (http.clone(), done.clone());
+            tokio::spawn(async move {
+                let mut seen = vec![];
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(s) = status(&http, a0).await {
+                        seen.push((start.elapsed(), s.committed_requests));
+                    }
+                }
+                seen
+            })
+        };
+        let mut sent = Vec::with_capacity(n);
+        for (i, r) in reqs.iter().enumerate() {
+            let at = Duration::from_micros(i as u64 * 1_000_000 / rate);
+            if let Some(w) = at.checked_sub(start.elapsed()) {
+                tokio::time::sleep(w).await;
+            }
+            sent.push(start.elapsed());
+            let (http, r, all) = (http.clone(), *r, all.clone());
+            tokio::spawn(async move { submit(&http, &all, &r).await });
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while committed_at(&http, a0).await < base + n as u64 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        done.store(true, Ordering::Relaxed);
+        let seen = poller.await.unwrap();
+        let mut lat: Vec<Duration> = sent
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                seen.iter()
+                    .find(|(_, c)| *c > base + i as u64)
+                    .map(|(at, _)| at.saturating_sub(*t))
+            })
+            .collect();
+        let got = lat.len();
+        println!(
+            "  {rate:>5} req/s, 3 s     p50 {:>8.2?}  p99 {:>8.2?}  max {:>8.2?}  ({got}/{n} committed)",
+            pct(&mut lat, 50),
+            pct(&mut lat, 99),
+            lat.iter().max().unwrap(),
+        );
+    }
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
+    status(http, a).await.map_or(0, |s| s.committed_requests)
+}
