@@ -375,6 +375,8 @@ pub struct Status {
     pub storage: StorageStatus,
     /// Peer messages dropped because the sender they name is not the peer that sent them.
     pub peer_msgs_refused: u64,
+    /// Client requests in batches this node has committed since it started.
+    pub committed_requests: u64,
     /// The L1 watcher, when the node has one.
     pub l1: Option<L1Status>,
 }
@@ -659,6 +661,8 @@ pub fn start_with(
         let mut peer_msgs_refused = 0u64;
         // Safety state generation last written, and writes so far.
         let mut safety = (replica.safety_gen(), 0u64);
+        // (last batch counted, requests in committed batches since start)
+        let mut counted = (replica.committed_seq(), 0u64);
         // Checkpoint last shipped to each peer, so one request does not ship it again.
         let mut shipped: std::collections::BTreeMap<u32, (u64, std::time::Instant)> =
             Default::default();
@@ -747,6 +751,7 @@ pub fn start_with(
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
+                            committed_requests: counted.1,
                             l1: l1.as_ref().map(|w| {
                                 let s = w.snapshot();
                                 L1Status {
@@ -768,6 +773,13 @@ pub fn start_with(
             }
             if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety) {
                 return;
+            }
+            // Client requests in batches committed since this node started.
+            while counted.0 < replica.committed_seq() {
+                counted.0 += 1;
+                counted.1 += replica
+                    .batch(counted.0)
+                    .map_or(0, |b| b.1.requests.len() as u64);
             }
             // Peers too far behind for any log get the stable checkpoint itself, at most once
             // a second per peer and checkpoint.
