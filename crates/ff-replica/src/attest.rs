@@ -81,6 +81,17 @@ pub enum Refusal {
     Equivocation,
     /// Consecutive window ids whose batch ranges do not join up.
     Discontinuous,
+    /// Asked to propose a window that pays withdrawals: a proposal from the replica's records
+    /// does not list payouts yet.
+    PaysWithdrawals,
+}
+
+/// A window as one replica would propose it from its own records: the public inputs it would
+/// sign, and the verdict of each forced entry the window covers, in queue order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowProposal {
+    pub pi: PublicInputs,
+    pub forced_verdicts: Vec<u8>,
 }
 
 pub struct Attestor {
@@ -256,6 +267,59 @@ impl Replica {
 
     pub fn attestor(&self) -> Option<&Attestor> {
         self.attestor.as_ref()
+    }
+
+    /// The window `first..=last` as this replica's records describe it. Signing it with
+    /// [`Replica::attest_window`] passes every check but equivocation and continuity, which
+    /// depend on what the replica signed before.
+    pub fn propose_window(
+        &self,
+        window_id: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<WindowProposal, Refusal> {
+        let a = self.attestor.as_ref().ok_or(Refusal::Unavailable)?;
+        if first == 0 || first > last {
+            return Err(Refusal::BadRange);
+        }
+        if last > self.committed_seq() {
+            return Err(Refusal::NotYet);
+        }
+        let (Some(before), Some(end)) = (a.records.get(&(first - 1)), a.records.get(&last)) else {
+            return Err(Refusal::Unavailable);
+        };
+        if end.view.withdrawal_chain_head != before.view.withdrawal_chain_head {
+            return Err(Refusal::PaysWithdrawals);
+        }
+        let mut covered = [0u8; 32];
+        let mut forced_verdicts = Vec::new();
+        for seq in first..=last {
+            let r = a.records.get(&seq).ok_or(Refusal::Unavailable)?;
+            for (d, v) in &r.forced {
+                covered = ff_settle::chains::forced_next(&covered, d, *v);
+                forced_verdicts.push(*v);
+            }
+        }
+        let v = &end.view;
+        Ok(WindowProposal {
+            pi: PublicInputs {
+                chain_id: a.chain_id,
+                verifier: a.verifier,
+                window_id,
+                first_batch_seq: first,
+                last_batch_seq: last,
+                sigma_prev: before.sigma,
+                sigma_next: end.sigma,
+                batch_chain_commitment: end.chain,
+                deposit_chain_head: v.deposit_chain_head,
+                withdrawal_chain_head: v.withdrawal_chain_head,
+                exit_root: v.exit_root,
+                domain_totals: v.domain_totals.clone(),
+                forced_covered: covered,
+                forced_processed: end.forced_total - before.forced_total,
+            },
+            forced_verdicts,
+        })
     }
 
     /// Checks a proposed window against this replica's own committed state and, if every public
