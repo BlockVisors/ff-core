@@ -832,3 +832,24 @@ Every request committed in every run.
 - **Where the time goes is not broken down.** The test does not separate fsync, consensus rounds and batching delay.
 
 Tests: 221 Rust tests pass; the new test is ignored by default, with the 3 Hardhat tests. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract, SDK or console code changed.
+
+## Follow-up: a window settled end to end on local Hardhat (2026-12-11)
+
+**What changed.** Nodes now propose and sign proof windows, and a window built that way is accepted by the real `SettlementVerifier` on local Hardhat (chain 31337). Nothing was deployed outside the local chain. The proof is the `LocalDevProofVerifier` stand-in, not a proof system.
+
+- **Window proposals from a replica's own records.** `Replica::propose_window(id, first, last)` builds the public inputs from the settlement state the replica records after every committed batch: Σ before and after, the batch chain value, the exit root, the domain totals, the deposit and withdrawal chain heads, and the forced entries covered with their verdicts. A proposal passes the replica's own signing checks by construction.
+- **New node config section, `settlement`.** It names a file holding the replica's secp256k1 settlement key (the key the `NeighborhoodRegistry` lists, not the vote key), the chain id, the verifier address, and the exit tree's accounts and assets. Accounts bound by an L1 registration join on their own.
+- **New endpoints.** `POST /v1/window/propose` returns the window `first..=last` from this node's records. `POST /v1/window/attest` signs a window only if every public input matches the node's own committed state, and answers 409 with the first field that differs. Status gains a `settlement` block: signatures, refusals and batches on record.
+- **Scripts.** `l1-watch-smoke.js` can now run in two phases (`FF_SMOKE_PHASE=bridge`, then `settlement` with `FF_SIGMA0`). The verifier's starting root is the nodes' genesis root, which depends on the token address. Without the variable it runs as before. New `l1-settle-window.js` submits a signed window. Before submitting, it checks that the contract's public-input hash and its own forced-coverage fold over the L1 queue match the node's.
+
+**How it was checked.**
+- **New ignored test against Hardhat.** It deploys fresh contracts each run, starts 4 nodes, and settles two consecutive windows. Window 1 covers the 2 deposits, the registration and the forced entry (covered invalid, so its bond is forfeited). Window 2 covers 30 orders. For each window, node 0 proposes and all 4 nodes sign. A tampered copy is refused with 409. The verifier accepts the window, and its Σ, exit root, window id, last batch, deposits consumed and forced front equal the window's. On this VM, `submitProof` used 218,308 gas for window 1 and 125,516 for window 2.
+- **Replica test.** Every replica's own proposal equals the window the soak's follower builds. All 4 replicas sign it and the certificate verifies. Bad ranges and windows not yet committed are refused.
+- **Existing Hardhat tests.** The deposit and forced-entry tests still pass with the script run as before.
+
+**Open items.**
+- **Windows that pay withdrawals.** A proposal refuses a window whose withdrawal chain moved (`PaysWithdrawals`): the records keep the chain head but not the payout list `submitProof` needs. The soak's follower builds that list from batch outcomes; the node does not yet.
+- **No window driver in the node.** The test drives propose, sign and submit itself. A node-side loop (close on count, time or age, collect 2f+1 signatures, submit) is not built.
+- **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
+
+Tests: 221 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pass against a local Hardhat node). 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. One timing test in ff-judgment, a crate this change does not touch, failed 2 times in 6 runs on this VM: its p99.9 read latency under swaps went past twice the baseline. No contract code changed.

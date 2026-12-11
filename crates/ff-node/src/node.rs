@@ -47,6 +47,77 @@ pub struct NodeConfig {
     /// that carry deposits or forced entries.
     #[serde(default)]
     pub l1: Option<L1Settings>,
+    /// Proof-window signing. Without it the node neither proposes nor signs windows.
+    #[serde(default)]
+    pub settlement: Option<SettlementSettings>,
+}
+
+/// What a replica signs proof windows for: its settlement key, the L1 verifier, and the
+/// accounts and assets of the exit tree. Local Hardhat only until the filing gate lifts.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SettlementSettings {
+    /// File holding this replica's secp256k1 settlement key as 64 hex characters. It is the
+    /// key the `NeighborhoodRegistry` lists, not the vote key.
+    pub key_file: String,
+    pub chain_id: u64,
+    /// `SettlementVerifier` address, hex.
+    pub verifier: String,
+    /// Accounts with an exit leaf from genesis. Accounts bound by an L1 registration join
+    /// on their own.
+    #[serde(default)]
+    pub accounts: Vec<SettlementAccount>,
+    /// Bridged assets in the verifier's domain order.
+    #[serde(default)]
+    pub assets: Vec<SettlementAsset>,
+    /// Committed batches whose settlement state stays on record for window checks.
+    #[serde(default = "default_keep_batches")]
+    pub keep_batches: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SettlementAccount {
+    pub handle: u32,
+    /// L1 address, hex.
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SettlementAsset {
+    pub asset: u8,
+    /// L1 token address, hex.
+    pub token: String,
+    pub domain: u32,
+}
+
+fn default_keep_batches() -> usize {
+    4_096
+}
+
+impl SettlementSettings {
+    fn attestor(&self, key: SigningKey) -> Result<ff_replica::attest::Attestor, ConfigError> {
+        let addr = |h: &str, what: &str| -> Result<[u8; 20], ConfigError> {
+            hex_bytes(h, what)?
+                .try_into()
+                .map_err(|_| ConfigError(format!("settlement.{what}: 20 bytes")))
+        };
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|a| Ok((a.handle, addr(&a.address, "accounts.address")?)))
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        let assets = self
+            .assets
+            .iter()
+            .map(|a| Ok((a.asset, addr(&a.token, "assets.token")?, a.domain)))
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        Ok(ff_replica::attest::Attestor::new(
+            key,
+            self.chain_id,
+            addr(&self.verifier, "verifier")?,
+            Box::new(ff_replica::attest::ExitTreeTracker::new(accounts, assets)),
+            self.keep_batches,
+        ))
+    }
 }
 
 /// Where the node reads the L1 bridge. Local Hardhat only until the filing gate lifts.
@@ -250,6 +321,8 @@ pub struct Loaded {
     pub peers: Vec<VerifyingKey>,
     pub ops: OpsKeys,
     pub feed_token: Option<String>,
+    /// Built from `settlement`, when the node signs windows.
+    pub attestor: Option<ff_replica::attest::Attestor>,
 }
 
 impl NodeConfig {
@@ -320,12 +393,26 @@ impl NodeConfig {
             l.watch_config()?;
         }
         self.genesis.engine()?;
+        let attestor = match &self.settlement {
+            None => None,
+            Some(st) => {
+                let secret = std::fs::read_to_string(&st.key_file).map_err(|_| {
+                    ConfigError(format!("settlement.key_file {} unreadable", st.key_file))
+                })?;
+                let k = SigningKey::from_slice(&hex_bytes(&secret, "settlement.key_file")?)
+                    .map_err(|_| {
+                        ConfigError("settlement.key_file: not a secp256k1 secret key".into())
+                    })?;
+                Some(st.attestor(k)?)
+            }
+        };
         Ok(Loaded {
             cfg: self,
             key,
             peers,
             ops,
             feed_token,
+            attestor,
         })
     }
 }
@@ -379,6 +466,99 @@ pub struct Status {
     pub committed_requests: u64,
     /// The L1 watcher, when the node has one.
     pub l1: Option<L1Status>,
+    /// Window signing, when the node has a settlement key.
+    pub settlement: Option<SettlementStatus>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SettlementStatus {
+    /// Windows signed and refused (a refusal to sign a window not yet committed is not counted).
+    pub signatures: u64,
+    pub refusals: u64,
+    /// Committed batches whose settlement state is on record.
+    pub records: u64,
+}
+
+/// A proof window as the node API carries it: every public input, hex or decimal, and the
+/// forced verdicts behind `forced_covered`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowJson {
+    pub chain_id: u64,
+    pub verifier: String,
+    pub window_id: u64,
+    pub first_batch_seq: u64,
+    pub last_batch_seq: u64,
+    pub sigma_prev: String,
+    pub sigma_next: String,
+    pub batch_chain_commitment: String,
+    pub deposit_chain_head: String,
+    pub withdrawal_chain_head: String,
+    pub exit_root: String,
+    /// Per-domain totals after the window, decimal.
+    pub domain_totals: Vec<String>,
+    pub forced_covered: String,
+    pub forced_processed: u64,
+    /// One byte per forced entry covered: 0 applied, 1 invalid. Hex.
+    #[serde(default)]
+    pub forced_verdicts: String,
+    /// The public-input hash replicas sign (EIP-191). Informational; recomputed on input.
+    #[serde(default)]
+    pub pi_hash: String,
+}
+
+impl WindowJson {
+    pub fn from_proposal(w: &ff_replica::attest::WindowProposal) -> Self {
+        let p = &w.pi;
+        Self {
+            chain_id: p.chain_id,
+            verifier: hex(&p.verifier),
+            window_id: p.window_id,
+            first_batch_seq: p.first_batch_seq,
+            last_batch_seq: p.last_batch_seq,
+            sigma_prev: hex(&p.sigma_prev),
+            sigma_next: hex(&p.sigma_next),
+            batch_chain_commitment: hex(&p.batch_chain_commitment),
+            deposit_chain_head: hex(&p.deposit_chain_head),
+            withdrawal_chain_head: hex(&p.withdrawal_chain_head),
+            exit_root: hex(&p.exit_root),
+            domain_totals: p.domain_totals.iter().map(|t| t.to_string()).collect(),
+            forced_covered: hex(&p.forced_covered),
+            forced_processed: p.forced_processed,
+            forced_verdicts: hex(&w.forced_verdicts),
+            pi_hash: hex(&p.hash()),
+        }
+    }
+
+    pub fn public_inputs(&self) -> Result<ff_settle::pi::PublicInputs, ConfigError> {
+        fn fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N], ConfigError> {
+            hex_bytes(s, what)?
+                .try_into()
+                .map_err(|_| ConfigError(format!("{what}: {N} bytes")))
+        }
+        Ok(ff_settle::pi::PublicInputs {
+            chain_id: self.chain_id,
+            verifier: fixed(&self.verifier, "verifier")?,
+            window_id: self.window_id,
+            first_batch_seq: self.first_batch_seq,
+            last_batch_seq: self.last_batch_seq,
+            sigma_prev: fixed(&self.sigma_prev, "sigma_prev")?,
+            sigma_next: fixed(&self.sigma_next, "sigma_next")?,
+            batch_chain_commitment: fixed(&self.batch_chain_commitment, "batch_chain_commitment")?,
+            deposit_chain_head: fixed(&self.deposit_chain_head, "deposit_chain_head")?,
+            withdrawal_chain_head: fixed(&self.withdrawal_chain_head, "withdrawal_chain_head")?,
+            exit_root: fixed(&self.exit_root, "exit_root")?,
+            domain_totals: self
+                .domain_totals
+                .iter()
+                .map(|t| {
+                    t.parse()
+                        .map_err(|_| ConfigError("domain_totals: decimal".into()))
+                })
+                .collect::<Result<_, _>>()?,
+            forced_covered: fixed(&self.forced_covered, "forced_covered")?,
+            forced_processed: self.forced_processed,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -447,6 +627,17 @@ enum Cmd {
     /// A signed request a client queued (or will queue) on L1 for forced inclusion.
     Forced(SignedRequest),
     Status(oneshot::Sender<Status>),
+    /// (window id, first batch, last batch): the window from this node's own records.
+    ProposeWindow(
+        u64,
+        u64,
+        u64,
+        oneshot::Sender<Result<ff_replica::attest::WindowProposal, ff_replica::attest::Refusal>>,
+    ),
+    AttestWindow(
+        ff_settle::pi::PublicInputs,
+        oneshot::Sender<Result<[u8; 65], ff_replica::attest::Refusal>>,
+    ),
 }
 
 enum FeedEvent {
@@ -514,6 +705,7 @@ pub fn start_with(
         peers,
         ops,
         feed_token,
+        attestor,
     } = l;
     let engine = cfg.genesis.engine().expect("checked by load");
     let genesis_root = engine.state_root();
@@ -540,6 +732,10 @@ pub fn start_with(
         engine,
     );
     replica.set_ops_keys(ops.clone());
+    // Before the replay from disk, so replayed batches are on record too.
+    if let Some(a) = attestor {
+        replica.set_attestor(a);
+    }
     let mut storage = StorageStatus::default();
     let mut store = match &cfg.data_dir {
         None => None,
@@ -722,6 +918,12 @@ pub fn start_with(
                         let _ = reply.send(replica.submit(r));
                     }
                     Cmd::Forced(r) => replica.offer_forced(r),
+                    Cmd::ProposeWindow(id, first, last, reply) => {
+                        let _ = reply.send(replica.propose_window(id, first, last));
+                    }
+                    Cmd::AttestWindow(pi, reply) => {
+                        let _ = reply.send(replica.attest_window(&pi));
+                    }
                     Cmd::Status(reply) => {
                         let _ = reply.send(Status {
                             id: me,
@@ -765,6 +967,11 @@ pub fn start_with(
                                     poll_errors: s.poll_errors,
                                     refused: s.refused,
                                 }
+                            }),
+                            settlement: replica.attestor().map(|a| SettlementStatus {
+                                signatures: a.signatures,
+                                refusals: a.refusals,
+                                records: a.records() as u64,
                             }),
                         });
                     }
@@ -1012,8 +1219,68 @@ async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
         }
         Json(serde_json::json!({ "held": hex(&digest) })).into_response()
     }
+    #[derive(Deserialize)]
+    struct ProposeBody {
+        window_id: u64,
+        first_batch_seq: u64,
+        last_batch_seq: u64,
+    }
+    fn refused(r: ff_replica::attest::Refusal) -> axum::response::Response {
+        let code = match r {
+            ff_replica::attest::Refusal::NotYet => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::CONFLICT,
+        };
+        (
+            code,
+            Json(serde_json::json!({ "refused": format!("{r:?}") })),
+        )
+            .into_response()
+    }
+    /// The window `first..=last` as this node's records describe it, ready for replicas to sign.
+    async fn propose(
+        State(cmd): State<mpsc::Sender<Cmd>>,
+        Json(b): Json<ProposeBody>,
+    ) -> axum::response::Response {
+        let (tx, rx) = oneshot::channel();
+        let c = Cmd::ProposeWindow(b.window_id, b.first_batch_seq, b.last_batch_seq, tx);
+        if cmd.send(c).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match rx.await {
+            Ok(Ok(w)) => Json(WindowJson::from_proposal(&w)).into_response(),
+            Ok(Err(r)) => refused(r),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    /// Signs a window if every public input matches this node's own committed state.
+    async fn attest(
+        State(cmd): State<mpsc::Sender<Cmd>>,
+        Json(w): Json<WindowJson>,
+    ) -> axum::response::Response {
+        let pi = match w.public_inputs() {
+            Ok(pi) => pi,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.0).into_response(),
+        };
+        let (tx, rx) = oneshot::channel();
+        if cmd.send(Cmd::AttestWindow(pi, tx)).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match rx.await {
+            Ok(Ok(sig)) => Json(serde_json::json!({ "signature": hex(&sig) })).into_response(),
+            Ok(Err(r)) => refused(r),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     let app = Router::new()
         .route("/v1/status", routing::get(status))
+        .route(
+            "/v1/window/propose",
+            routing::post(propose).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/window/attest",
+            routing::post(attest).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/v1/forced",
             routing::post(forced).layer(axum::extract::DefaultBodyLimit::max(SIGNED_REQUEST_BYTES)),
