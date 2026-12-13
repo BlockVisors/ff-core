@@ -1046,16 +1046,18 @@ fn hardhat_script(script: &str, env: &[(&str, &str)]) {
     );
 }
 
-/// One proof window, end to end on local Hardhat (chain 31337): the script deploys a bridge,
+/// Proof windows, end to end on local Hardhat (chain 31337): the script deploys a bridge,
 /// deposits and a registration, then a settlement verifier whose starting root is these nodes'
-/// genesis root (it depends on the token address, hence two phases). Four nodes take the
-/// deposits and the forced entry, node 0 proposes window 1 from its own records, every node
-/// checks and signs it, and the verifier accepts it with the dev stand-in proof.
+/// genesis root (it depends on the token address, hence two phases). The test binds Alice's
+/// address to account 3 with a valid registration, which moves her deposit into the account.
+/// Four nodes take the deposits and the forced entry; for each window node 0 proposes it from
+/// its own records, every node checks and signs it, and the verifier accepts it with the dev
+/// stand-in proof. Window 2 pays a withdrawal from account 3 to Alice on L1.
 /// Needs `npx hardhat node` on port 8545; deploys fresh contracts each run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a local Hardhat node"]
 async fn four_nodes_settle_a_window_on_local_hardhat() {
-    use serde_json::Value;
+    use serde_json::{json, Value};
     let c = Cluster::new("settle-hardhat").await;
     let smoke = c.dir.join("l1.json");
     let smoke_s = smoke.display().to_string();
@@ -1084,6 +1086,41 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
     );
     let want = read(&smoke);
     let settlement = want["settlement"].as_str().unwrap().to_string();
+    // Alice registers for account 3 with the account's invite key (the feed's record 3).
+    let alice = want["alice"].as_str().unwrap().to_string();
+    let alice_addr: [u8; 20] = ff_node::node::hex_bytes(&alice, "alice")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sig = EdKey::from_bytes(&[53; 32])
+        .sign(&ff_book::registration_message(&alice_addr, 3))
+        .to_bytes();
+    let mut handle = [0u8; 32];
+    handle[31] = 3;
+    let data = format!(
+        "0x{}{}{}",
+        hex(&ff_settle::eth::keccak(&[b"register(uint32,bytes32,bytes32)"])[..4]),
+        hex(&handle),
+        hex(&sig)
+    );
+    let http = reqwest::Client::new();
+    let rpc = |method: &'static str, params: Value| {
+        let http = http.clone();
+        async move {
+            let v: Value = http
+                .post("http://127.0.0.1:8545")
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(v.get("error").is_none(), "{method}: {v}");
+            v["result"].clone()
+        }
+    };
+
     let mut nodes = vec![];
     for i in 0..4u32 {
         // The registry lists keccak256("ff-smoke-replica-<i+1>") as replica i's key.
@@ -1116,7 +1153,20 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
         });
         nodes.push(c.try_start(cfg).await.expect("node starts"));
     }
-    let http = reqwest::Client::new();
+    // Once account 3 exists (the feed's records), Alice registers for it.
+    wait_for(&http, &c.api_addrs, "records consumed", |v| {
+        v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+            && v.iter().all(|s| s.committed_seq >= 1)
+    })
+    .await;
+    rpc(
+        "eth_sendTransaction",
+        json!([{"from": alice, "to": want["bridge"], "data": data}]),
+    )
+    .await;
+    for _ in 0..3 {
+        rpc("evm_mine", json!([])).await;
+    }
     let forced = want["forced_count"].as_u64().unwrap();
     let st = wait_for(
         &http,
@@ -1125,7 +1175,7 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
         |s| {
             s.iter().all(|s| {
                 s.l1.as_ref()
-                    .is_some_and(|l| l.deposits_consumed == 3 && l.forced_consumed == forced)
+                    .is_some_and(|l| l.deposits_consumed == 4 && l.forced_consumed == forced)
             }) && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
         },
     )
@@ -1134,12 +1184,29 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
     let mut last = st[0].committed_seq;
     for id in 1..=2u64 {
         if id == 2 {
-            // Trading between the windows: window 2 moves the root on from window 1's.
+            // A withdrawal of 100 of the 1,500 Alice's registration moved into account 3, then
+            // trading between accounts 1 and 2: window 2 moves the root on from window 1's.
+            let wd = SignedRequest::sign(
+                Request {
+                    trader_handle: 3,
+                    nonce: 0,
+                    market_id: 0,
+                    side: Side::Sell,
+                    order_type: OrderType::Limit,
+                    kind: Kind::Withdraw,
+                    price_ticks: 1,
+                    qty: 100,
+                    client_ref: 0,
+                    expires_at_ns: now_ns() + 30_000_000_000,
+                },
+                &EdKey::from_bytes(&[103; 32]),
+            );
+            submit(&http, &c.api_addrs, &wd).await;
             for k in 0..30u64 {
-                submit(&http, &c.api_addrs, &order(1 + (k % 3) as u32, k / 3)).await;
+                submit(&http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
             }
             let st = wait_for(&http, &c.api_addrs, "orders committed", |s| {
-                s.iter().all(|x| x.committed_requests >= 30)
+                s.iter().all(|x| x.committed_requests >= 31)
                     && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
             })
             .await;
@@ -1155,17 +1222,32 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
             );
             assert_eq!(w.forced_processed, forced);
             assert_eq!(w.domain_totals, vec!["4000".to_string()]);
+            assert!(w.withdrawals.is_empty());
             // The script's forced entry had no request behind it: covered INVALID, bond
             // forfeited.
             assert_eq!(got["forfeited_bonds"], want["forced_bond"]);
         } else {
             assert_eq!(w.forced_processed, 0);
+            // The withdrawal leaves the book's totals and is paid on L1 out of the reserves.
+            assert_eq!(w.domain_totals, vec!["3900".to_string()]);
+            assert_eq!(w.withdrawals.len(), 1);
+            assert_eq!(
+                w.withdrawals[0].account,
+                alice.trim_start_matches("0x").to_lowercase()
+            );
+            assert_eq!(w.withdrawals[0].amount, "100");
+            assert_eq!(got["paid"], json!(["100"]));
+            assert_eq!(got["reserves"], json!(["3900"]));
         }
+        assert_eq!(
+            got["withdrawal_head"],
+            format!("0x{}", w.withdrawal_chain_head)
+        );
         assert_eq!(got["sigma"], format!("0x{}", w.sigma_next));
         assert_eq!(got["exit_root"], format!("0x{}", w.exit_root));
         assert_eq!(got["last_window_id"], id);
         assert_eq!(got["last_batch_seq"], last);
-        assert_eq!(got["deposits_consumed"], 3);
+        assert_eq!(got["deposits_consumed"], 4);
         assert_eq!(got["forced_front"], forced);
         eprintln!(
             "window {id} (batches {first}..={last}) settled on local Hardhat: sigma {}, {} gas",

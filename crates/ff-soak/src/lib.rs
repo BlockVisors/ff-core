@@ -554,6 +554,9 @@ fn exit_entries(engine: &Engine, accounts: &[(u32, Address)]) -> Vec<ExitEntry> 
 /// A closed window waiting for 2f+1 replica signatures.
 struct AwaitingCert {
     pi: PublicInputs,
+    /// The window's forced verdicts and payouts, as `submitProof` takes them.
+    verdicts: Vec<u8>,
+    paid: Vec<Withdrawal>,
     sigs: Vec<[u8; 65]>,
     answered: [bool; 4],
 }
@@ -615,6 +618,9 @@ pub struct Violations {
     /// A replica refused a window the follower built (its own state differs, equivocation, or
     /// a gap between consecutive windows). Honest replicas never refuse.
     pub window_attest_refused: u64,
+    /// A replica signed a window but its own proposal for the same batches differs from the
+    /// follower's: other public inputs, forced verdicts or payout list.
+    pub window_proposal_mismatch: u64,
     /// A window every replica answered without 2f+1 signatures.
     pub window_quorum_missed: u64,
     /// A window's deposit chain head is not the L1 chain's head after the deposits consumed.
@@ -656,6 +662,7 @@ impl Violations {
             + self.receipts_lost
             + self.liveness_stall
             + self.window_attest_refused
+            + self.window_proposal_mismatch
             + self.window_quorum_missed
             + self.deposit_chain_mismatch
             + self.withdrawal_chain_mismatch
@@ -1577,9 +1584,7 @@ impl Soak {
             let (_, i, w) = self.open_withdrawals.pop_front().expect("front");
             payouts[i] += w.amount;
             wh = withdrawal_next(&wh, &w);
-            if self.cfg.trace_l1 {
-                paid_list.push(w);
-            }
+            paid_list.push(w);
         }
         if wh != bridge.withdrawal_head {
             self.violations.withdrawal_chain_mismatch += 1;
@@ -1614,7 +1619,11 @@ impl Soak {
         if self.cfg.trace_l1 {
             self.trace_window.insert(
                 c.window_id,
-                (paid_list, verdict_list, bridge.deposits_consumed),
+                (
+                    paid_list.clone(),
+                    verdict_list.clone(),
+                    bridge.deposits_consumed,
+                ),
             );
         }
         let pi = PublicInputs {
@@ -1673,6 +1682,8 @@ impl Soak {
         // the certificate goes to L1 once 2f+1 have signed (`collect_certs`).
         self.awaiting_cert.push_back(AwaitingCert {
             pi,
+            verdicts: verdict_list,
+            paid: paid_list,
             sigs: Vec::new(),
             answered: [false; 4],
         });
@@ -1689,6 +1700,19 @@ impl Soak {
                 }
                 match r.attest_window(&w.pi) {
                     Ok(sig) => {
+                        // What the replica would propose itself is what the follower built.
+                        let own = r.propose_window(
+                            w.pi.window_id,
+                            w.pi.first_batch_seq,
+                            w.pi.last_batch_seq,
+                        );
+                        if !own.is_ok_and(|p| {
+                            p.pi == w.pi
+                                && p.forced_verdicts == w.verdicts
+                                && p.withdrawals == w.paid
+                        }) {
+                            self.violations.window_proposal_mismatch += 1;
+                        }
                         w.sigs.push(sig);
                         w.answered[i] = true;
                     }

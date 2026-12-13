@@ -853,3 +853,22 @@ Tests: 221 Rust tests pass; the new test is ignored by default, with the 3 Hardh
 - **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
 
 Tests: 221 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pass against a local Hardhat node). 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. One timing test in ff-judgment, a crate this change does not touch, failed 2 times in 6 runs on this VM: its p99.9 read latency under swaps went past twice the baseline. No contract code changed.
+
+## Follow-up: windows that pay withdrawals, on local Hardhat (2026-12-13)
+
+**What changed.** A window proposed from a replica's records now carries the withdrawals it pays. A window with a withdrawal settles on local Hardhat (chain 31337), and the bridge pays the account's L1 address. Nothing was deployed outside the local chain.
+
+- **Payouts on record.** After each committed batch, the replica records the withdrawals the batch debited, in withdrawal-chain order. Forced withdrawals come first, then the batch's requests, as execution extends the chain. `batch_withdrawals` derives them from the batch and its outcomes with the same mapping the chain uses.
+- **Proposals list them.** `propose_window` folds the window's payouts onto the chain head before the window. It refuses (`Mismatch("withdrawal_chain_head")`) unless that gives the head after the window. The `PaysWithdrawals` refusal from the last step is gone.
+- **API and script.** `WindowJson` has a `withdrawals` list (address, token, domain, amount). It is not signed; the verifier folds it and compares the result with the signed head. `l1-settle-window.js` passes the list to `submitProof`. It reports each payee's token balance change and the bridge's reserves afterwards.
+
+**How it was checked.**
+- **Hardhat test.** The test now registers Alice's address for account 3 with the account's invite key, which moves her 1,500 deposit into the account. Window 2 includes a withdrawal of 100 from account 3, plus 30 orders. All 4 nodes sign the window. The verifier accepts it, Alice's token balance rises by exactly 100, and the bridge's reserves drop from 4,000 to 3,900. The domain totals the window reports drop from 4,000 to 3,900 too. The verifier's withdrawal head equals the window's. On this VM, `submitProof` used 180,935 gas for window 2, with one payout.
+- **Soak check.** In the soak, each replica that signs a window is also asked for its own proposal of the same batches. The proposal must equal the follower's window: public inputs, forced verdicts and payout list. A new counter, `window_proposal_mismatch`, stays at 0 across the soak tests, which pay withdrawals and cover forced withdrawals.
+- **Existing Hardhat tests.** The deposit and forced-entry tests still pass.
+
+**Open items.**
+- **No window driver in the node.** The test still drives propose, sign and submit.
+- **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
+
+Tests: 222 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pass against a local Hardhat node). 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

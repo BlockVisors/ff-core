@@ -479,8 +479,8 @@ pub struct SettlementStatus {
     pub records: u64,
 }
 
-/// A proof window as the node API carries it: every public input, hex or decimal, and the
-/// forced verdicts behind `forced_covered`.
+/// A proof window as the node API carries it: every public input, hex or decimal, the forced
+/// verdicts behind `forced_covered`, and the payouts behind `withdrawal_chain_head`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WindowJson {
     pub chain_id: u64,
@@ -504,6 +504,21 @@ pub struct WindowJson {
     /// The public-input hash replicas sign (EIP-191). Informational; recomputed on input.
     #[serde(default)]
     pub pi_hash: String,
+    /// The withdrawals the window pays, in chain order, as `submitProof` takes them. Not
+    /// signed: the verifier folds them and compares the result with `withdrawal_chain_head`.
+    #[serde(default)]
+    pub withdrawals: Vec<WithdrawalJson>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WithdrawalJson {
+    /// L1 address paid, hex.
+    pub account: String,
+    /// Token address, hex.
+    pub asset: String,
+    pub domain: u32,
+    /// Decimal.
+    pub amount: String,
 }
 
 impl WindowJson {
@@ -526,6 +541,16 @@ impl WindowJson {
             forced_processed: p.forced_processed,
             forced_verdicts: hex(&w.forced_verdicts),
             pi_hash: hex(&p.hash()),
+            withdrawals: w
+                .withdrawals
+                .iter()
+                .map(|x| WithdrawalJson {
+                    account: hex(&x.account),
+                    asset: hex(&x.token),
+                    domain: x.domain,
+                    amount: x.amount.to_string(),
+                })
+                .collect(),
         }
     }
 
