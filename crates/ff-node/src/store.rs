@@ -3,8 +3,14 @@
 //! - `snapshot-<seq>.bin`: a stable checkpoint (the book image and the replica state the
 //!   checkpoint carries, with its 2f+1 votes), written whole to a temporary file, synced, then
 //!   renamed. The two newest are kept.
-//! - `safety.bin`: what the replica must not forget across a crash (its view, the header it
-//!   signed per uncommitted slot, its locked batch), rewritten whole before any vote leaves.
+//! - `safety.log`: what the replica must not forget across a crash (its view, the header it
+//!   signed per uncommitted slot, its locked batch), appended and synced (one `fdatasync`)
+//!   before any vote leaves. The newest whole record is the state. The file starts with
+//!   `ff-safety-log/v1`, then records `len(4) ‖ payload ‖ sha256(len ‖ payload)`. The first
+//!   write after the store opens, and any write once the file passes [`SAFETY_LOG_MAX`],
+//!   rewrites it to hold one record (temporary file, sync, rename, directory sync), which
+//!   also drops a torn tail. A `safety.bin` from an older node (one state and its sha256) is
+//!   read when there is no log, and removed once the log replaces it.
 //! - `node.log`: the committed batches after the newest snapshot, and the votes of stable
 //!   checkpoints since, appended as they happen. Each time a snapshot is written the log is
 //!   rewritten to start after it, so the log stays short.
@@ -39,6 +45,9 @@ const TAG_BATCH: u8 = 1;
 const TAG_CHECKPOINT: u8 = 2;
 /// Snapshots kept on disk.
 pub const SNAPSHOTS_KEPT: usize = 2;
+const SAFETY_MAGIC: &[u8; 16] = b"ff-safety-log/v1";
+/// Size past which the next safety write rewrites the log to one record.
+pub const SAFETY_LOG_MAX: u64 = 4 << 20;
 
 pub type Batch = (BatchHeader, BatchBody, Qc);
 
@@ -105,6 +114,10 @@ pub struct Store {
     pub truncated_tail: bool,
     /// A snapshot being written off the event loop: its batch and the thread writing it.
     job: Option<(u64, std::thread::JoinHandle<std::io::Result<()>>)>,
+    /// The safety log, open for appending, and its length; `None` until the first write.
+    safety: Option<(File, u64)>,
+    /// Safety writes that rewrote the log whole (the rest were one append and one sync).
+    pub safety_rewrites: u64,
 }
 
 impl Drop for Store {
@@ -166,6 +179,61 @@ fn write_snapshot_file(
     std::fs::rename(&tmp, dir.join(snapshot_name(seq)))?;
     sync_dir(dir);
     Ok(())
+}
+
+fn safety_record(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let n =
+        u32::try_from(bytes.len()).map_err(|_| std::io::Error::other("safety state over 4 GiB"))?;
+    let mut rec = Vec::with_capacity(4 + bytes.len() + 32);
+    rec.extend_from_slice(&n.to_be_bytes());
+    rec.extend_from_slice(bytes);
+    let sum = Sha256::digest(&rec);
+    rec.extend_from_slice(&sum);
+    Ok(rec)
+}
+
+/// The newest whole record of a safety log (see [`Store::read_safety`]).
+fn read_safety_log(b: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    if b.len() < SAFETY_MAGIC.len() || &b[..SAFETY_MAGIC.len()] != SAFETY_MAGIC {
+        return Err(StoreError::Corrupt { offset: 0 });
+    }
+    let mut at = SAFETY_MAGIC.len();
+    let mut last = None;
+    while at < b.len() {
+        match safety_record_at(b, at) {
+            Some(Ok(payload)) => {
+                at += 4 + payload.len() + 32;
+                last = Some(payload.to_vec());
+            }
+            Some(Err(end)) => {
+                // A record that fails its hash with a good record after it is damage. With
+                // none after it, it is the write a crash interrupted (each append is synced
+                // before the next, so only the last can be torn).
+                if matches!(safety_record_at(b, end), Some(Ok(_))) {
+                    return Err(StoreError::Corrupt { offset: at as u64 });
+                }
+                break;
+            }
+            // Cut short at the end of the file: a write the crash interrupted.
+            None => break,
+        }
+    }
+    Ok(last)
+}
+
+/// The safety record at `at`: its payload, `Err(end)` (whole, but its hash does not match),
+/// or `None` (it runs past the end of the file).
+fn safety_record_at(b: &[u8], at: usize) -> Option<Result<&[u8], usize>> {
+    let rest = b.get(at..)?;
+    let n = u32::from_be_bytes(rest.get(..4)?.try_into().expect("4 bytes")) as usize;
+    let end = 4usize.checked_add(n)?.checked_add(32)?;
+    let rec = rest.get(..end)?;
+    let (body, sum) = rec.split_at(4 + n);
+    Some(if Sha256::digest(body).as_slice() == sum {
+        Ok(&body[4..])
+    } else {
+        Err(at + end)
+    })
 }
 
 fn sync_dir(dir: &Path) {
@@ -334,6 +402,8 @@ impl Store {
             snapshot_every: 1_000,
             truncated_tail,
             job: None,
+            safety: None,
+            safety_rewrites: 0,
         };
         // A crash between writing a snapshot and rewriting the log can leave a log that ends
         // before the snapshot: start the log after the snapshot.
@@ -486,31 +556,61 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the replica's safety state (`safety.bin`: bytes, then their sha256) to a
-    /// temporary file, syncs it, and renames it into place. Called before any vote the state
-    /// records leaves the node.
+    /// Records the replica's safety state: one record appended to `safety.log` and synced, or
+    /// the log rewritten to hold only this record (see the module notes). Called before any
+    /// vote the state records leaves the node.
     pub fn write_safety(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let tmp = self.dir.join("safety.bin.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.write_all(&Sha256::digest(bytes))?;
-            if self.fsync {
-                f.sync_all()?;
+        let rec = safety_record(bytes)?;
+        match self.safety.as_mut() {
+            Some((f, len)) if *len + rec.len() as u64 <= SAFETY_LOG_MAX => {
+                f.write_all(&rec)?;
+                *len += rec.len() as u64;
+                if self.fsync {
+                    f.sync_data()?;
+                }
             }
-        }
-        std::fs::rename(&tmp, self.dir.join("safety.bin"))?;
-        if self.fsync {
-            sync_dir(&self.dir);
+            _ => {
+                // Drop the handle first: a failed rewrite leaves no stale handle behind.
+                self.safety = None;
+                let tmp = self.dir.join("safety.log.tmp");
+                {
+                    let mut f = File::create(&tmp)?;
+                    f.write_all(SAFETY_MAGIC)?;
+                    f.write_all(&rec)?;
+                    if self.fsync {
+                        f.sync_all()?;
+                    }
+                }
+                let path = self.dir.join("safety.log");
+                std::fs::rename(&tmp, &path)?;
+                if self.fsync {
+                    sync_dir(&self.dir);
+                }
+                // The log now holds the state; an older node's file is no longer read.
+                match std::fs::remove_file(self.dir.join("safety.bin")) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                let f = OpenOptions::new().append(true).open(&path)?;
+                self.safety = Some((f, (SAFETY_MAGIC.len() + rec.len()) as u64));
+                self.safety_rewrites += 1;
+            }
         }
         Ok(())
     }
 
-    /// The safety state last written, if any. A file that does not match its hash is refused:
-    /// renames are atomic, so that is damage, not a crash.
+    /// The safety state last written, if any: the newest whole record of `safety.log`, or an
+    /// older node's `safety.bin` when there is no log. A record cut short at the end of the
+    /// log (a crash during the write, before the vote it records left) is passed over. A
+    /// record that does not match its hash anywhere else, a log with a bad header or a
+    /// `safety.bin` that does not match its hash is damage, and refused.
     pub fn read_safety(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        let p = self.dir.join("safety.bin");
-        let b = match std::fs::read(&p) {
+        match std::fs::read(self.dir.join("safety.log")) {
+            Ok(b) => return read_safety_log(&b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let b = match std::fs::read(self.dir.join("safety.bin")) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),

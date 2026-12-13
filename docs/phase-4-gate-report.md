@@ -972,3 +972,39 @@ In the one-at-a-time run, the client's four sequential posts (one to each node) 
 - **Possible next step: cheaper safety writes.** For example, an append-only safety log with one fsync, or one fsync shared with the batch log. This would remove up to about 2 ms per commit, but it changes crash-recovery code and needs its own tests.
 
 Tests: 228 Rust tests pass and 9 are ignored by default (the Hardhat tests and the latency harness), counted after merging the Exit Mode drill. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
+
+## Follow-up: cheaper safety writes (2026-12-13)
+
+**What changed.** The node no longer rewrites its safety state as a whole file before each vote. It appends a record to `safety.log` and syncs once with `fdatasync`. Before, each write took two fsyncs (the file and the directory), a create and a rename. The breakdown in the last step showed that this was the largest measured cost on the node.
+
+- **Format.** The file starts with `ff-safety-log/v1`. Then come records `len(4) ‖ payload ‖ sha256(len ‖ payload)`. The newest whole record is the state.
+- **Rewrites.** The first write after the store opens rewrites the log to hold one record (temporary file, sync, rename, directory sync), the old way. So does the first write once the log passes 4 MiB. With a locked batch in each record, that is about once every few dozen batches at full load. The status `storage` block gains `safety_rewrites`.
+- **A torn write.** Each append is synced before the vote it records leaves, and before the next append. So only the last record can be torn by a crash, and the vote it records was never sent. A record cut short at the end of the file, or a last record that fails its hash, is passed over and the record before it is the state. The next write rewrites the log without it.
+- **Damage.** A record that fails its hash but has a good record after it is refused, and the node does not start. So is a bad header. One gap remains: if damage changes a length field in the middle of the log so that no good record follows the damaged one, it is read as a torn tail, and the node restores the state before it. A crash cannot cause this, only damage to the disk. `safety.bin` had the same exposure to a damaged file that still matched its hash.
+- **Upgrades.** A node with no `safety.log` reads an older `safety.bin`. It removes that file once the log has replaced it.
+
+**How it was checked.**
+- Store tests:
+  - The state survives a restart. The first write after the restart rewrites the log and the next one appends.
+  - Every cut inside the last record, a last record of zeros, and a last record with a flipped byte all fall back to the state before it.
+  - A flipped byte in a record with a good record after it is refused.
+  - An older `safety.bin` is read, then replaced and removed.
+  - Past 4 MiB the log is rewritten to one record.
+- Cost probe on the dev VM: a 2 KiB safety write fell from 526 µs to 98 µs at p50 (p99 552 µs).
+- The latency harness ran 4 times. These are dev-VM measurements, compared with the 4 runs in the last step:
+
+| Load | Safety write mean, before → after | End to end p50, before → after |
+|---|---|---|
+| One at a time | 0.71 to 0.89 ms → 0.24 to 0.45 ms | 6.0 to 6.8 ms → 4.4 to 5.1 ms |
+| 100 req/s | 0.81 to 0.96 ms → 0.30 to 0.57 ms | 6.6 to 7.4 ms → 5.0 to 5.8 ms |
+| 500 req/s | 0.79 to 0.86 ms → 0.23 to 0.37 ms | 10.3 to 10.9 ms → 6.9 to 8.2 ms |
+| 2,000 req/s | 0.96 to 0.98 ms → 0.27 to 0.38 ms | 16.5 to 16.9 ms → 10.3 to 11.9 ms |
+
+- **A test race the faster writes exposed.** In 30 repeat runs, the disk-restart cluster test failed once. It failed twice more in 30 runs after that, and never in 40 runs on main. The test read each node's status, then stopped a follower and expected the restart to start from the snapshot in that status. The snapshot at batch 400 is written in the background once its checkpoint is stable. With faster safety writes, it sometimes landed between the status read and the stop, and the restart rightly started from it. The test now also waits for the snapshot due at the newest hundred before it stops the node. The 4-node cluster tests then ran 60 times in a row with no failure.
+
+**Open items.**
+- **p99 is noisier than p50 on this VM.** Across the 4 runs, the one-at-a-time p99 ranged from 9 to 44 ms, and the 2,000 req/s p99 from 28 to 97 ms. Before this change the ranges were 11 to 15 ms and 40 to 126 ms. The runs share a VM with other work, so tails need reference hardware before anyone reads them as a regression or a gain.
+- **The figures are dev-VM measurements, not targets met.**
+- **The safety write and the batch-log sync are still two separate syncs.** When both happen in one event they could share one. That is a possible next step, along with timing the ~4 ms of message passing.
+
+Tests: 232 Rust tests pass and 9 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.

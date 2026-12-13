@@ -244,7 +244,8 @@ async fn main() {
     let mut store =
         ff_node::store::Store::open(&dir.join("store"), [1; 32], 0, |_| Ok(())).unwrap();
     let safety = vec![0x5a; 2_048];
-    time(200, || store.write_safety(&safety).unwrap()).line("safety.bin write (2 KiB, fsync x2)");
+    time(200, || store.write_safety(&safety).unwrap())
+        .line("safety.log append (2 KiB, one fdatasync)");
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

@@ -674,7 +674,7 @@ pub fn decode_wire(b: &[u8]) -> Result<Wire, CodecError> {
 }
 
 /// A replica's safety state ([`ff_replica::replica::SafetyState`]) as bytes, for the node's
-/// `safety.bin`.
+/// `safety.log` records.
 pub fn encode_safety(s: &ff_replica::replica::SafetyState) -> Vec<u8> {
     let mut w = W(b"ff-safety/v1".to_vec());
     w.u64(s.epoch);

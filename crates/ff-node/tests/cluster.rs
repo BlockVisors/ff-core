@@ -602,12 +602,23 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
         submit(&http, &all, &order(1 + (nonce % 3) as u32, nonce / 3)).await;
         nonce += 1;
     }
-    let v = wait_for(&http, &all, "400 batches committed and stored", |v| {
-        agree(v)
-            && v.iter()
-                .all(|s| s.mempool == 0 && s.storage.stored_seq == s.committed_seq)
-            && v[0].committed_seq >= 400
-    })
+    // Also waits for the snapshot due at the newest hundred: it is written in the background
+    // once that checkpoint is stable, and one that lands after this status read but before the
+    // node stops would be the one the restart starts from.
+    let v = wait_for(
+        &http,
+        &all,
+        "400 batches committed, stored and snapshotted",
+        |v| {
+            agree(v)
+                && v.iter().all(|s| {
+                    s.mempool == 0
+                        && s.storage.stored_seq == s.committed_seq
+                        && s.storage.snapshot_seq + 100 > s.committed_seq
+                })
+                && v[0].committed_seq >= 400
+        },
+    )
     .await;
     for s in &v {
         assert!(s.storage.on_disk && s.storage.checkpoint_seq > 0);
