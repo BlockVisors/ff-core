@@ -1052,7 +1052,7 @@ fn hardhat_script(script: &str, env: &[(&str, &str)]) {
 /// these nodes' genesis root (it depends on the token address, hence two phases). Alice's
 /// address is bound to account 3 with a valid registration, which moves her 1,500 deposit into
 /// the account. Returns once all 4 nodes have taken the 4 deposit-chain entries and the forced
-/// entry. Node 0 gets `submit`, if any.
+/// entry. Node i gets `submit[i]`, if any.
 struct HardhatNet {
     c: Cluster,
     nodes: Vec<NodeHandle>,
@@ -1066,7 +1066,7 @@ struct HardhatNet {
     seq: u64,
 }
 
-async fn hardhat_net(tag: &str, submit: Option<SubmitSettings>) -> HardhatNet {
+async fn hardhat_net(tag: &str, submit: &[Option<SubmitSettings>]) -> HardhatNet {
     use serde_json::{json, Value};
     let c = Cluster::new(tag).await;
     let smoke = c.dir.join("l1.json");
@@ -1160,7 +1160,7 @@ async fn hardhat_net(tag: &str, submit: Option<SubmitSettings>) -> HardhatNet {
                 domain: 3,
             }],
             keep_batches: 4_096,
-            submit: if i == 0 { submit.clone() } else { None },
+            submit: submit.get(i as usize).cloned().flatten(),
         });
         nodes.push(c.try_start(cfg).await.expect("node starts"));
     }
@@ -1241,7 +1241,7 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
         sigma0,
         forced,
         seq,
-    } = hardhat_net("settle-hardhat", None).await;
+    } = hardhat_net("settle-hardhat", &[]).await;
     let read = |p: &std::path::Path| -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     };
@@ -1315,6 +1315,45 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
     let _ = std::fs::remove_dir_all(&c.dir);
 }
 
+/// Window driver settings for the Hardhat tests; `takeover_after_ms` makes a standby.
+fn submitter(takeover_after_ms: Option<u64>) -> SubmitSettings {
+    SubmitSettings {
+        rpc_url: "http://127.0.0.1:8545".into(),
+        // Hardhat's first local account (the deployer); the L1 node holds its key.
+        from: "f39fd6e51aad88f6f4ce6ab8827279cfffb92266".into(),
+        allow_http_loopback: true,
+        n_max: 16,
+        t_max_ms: 500,
+        a_max_ms: 300,
+        takeover_after_ms,
+        t_force_ms: 6 * 3_600_000,
+    }
+}
+
+/// An `eth_call` on local Hardhat returning one word, as 64 hex characters.
+async fn eth_call_word(http: &reqwest::Client, to: &str, sig: &str, args: &str) -> String {
+    use serde_json::{json, Value};
+    let data = format!(
+        "0x{}{args}",
+        hex(&ff_settle::eth::keccak(&[sig.as_bytes()])[..4])
+    );
+    let v: Value = http
+        .post("http://127.0.0.1:8545")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+            "params": [{"to": to, "data": data}, "latest"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["result"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("0x")
+        .to_string()
+}
+
 /// The node closes windows itself: node 0 runs the window driver, gathers each window's
 /// certificate from its peers over the encrypted links and submits it to local Hardhat. The
 /// test only sends traffic and reads L1: the verifier ends at the nodes' committed root, the
@@ -1323,20 +1362,7 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
 #[ignore = "needs a local Hardhat node"]
 async fn a_node_closes_and_submits_windows_on_local_hardhat() {
     use serde_json::{json, Value};
-    let net = hardhat_net(
-        "driver-hardhat",
-        Some(SubmitSettings {
-            rpc_url: "http://127.0.0.1:8545".into(),
-            // Hardhat's first local account (the deployer); the L1 node holds its key.
-            from: "f39fd6e51aad88f6f4ce6ab8827279cfffb92266".into(),
-            allow_http_loopback: true,
-            n_max: 16,
-            t_max_ms: 500,
-            a_max_ms: 300,
-            t_force_ms: 6 * 3_600_000,
-        }),
-    )
-    .await;
+    let net = hardhat_net("driver-hardhat", &[Some(submitter(None))]).await;
     let (c, http) = (&net.c, &net.http);
     submit(http, &c.api_addrs, &withdrawal_from_3(0)).await;
     for k in 0..40u64 {
@@ -1416,6 +1442,145 @@ async fn a_node_closes_and_submits_windows_on_local_hardhat() {
     eprintln!(
         "node 0 closed and submitted {} windows through batch {}; last window {} gas; root {}",
         w.submitted, st[0].committed_seq, w.last_gas_used, st[0].committed_root
+    );
+    let HardhatNet { c, nodes, .. } = net;
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Submitter failover: node 0 submits, node 1 stands by. Node 0 settles windows, then stops.
+/// Nodes 1 to 3 keep committing; node 1 sees L1 stand still, takes over, and settles every
+/// batch the three committed (they are 2f+1, so they still certify windows).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn a_standby_takes_over_submitting_when_the_submitter_stops() {
+    let net = hardhat_net(
+        "failover-hardhat",
+        &[Some(submitter(None)), Some(submitter(Some(1_500)))],
+    )
+    .await;
+    let (c, http) = (&net.c, &net.http);
+    for k in 0..20u64 {
+        submit(http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    let st = wait_for(
+        http,
+        &c.api_addrs,
+        "node 0 settled the first batches",
+        |s| {
+            s.iter().all(|x| x.committed_requests >= 20)
+                && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+                && s[0]
+                    .windows
+                    .as_ref()
+                    .is_some_and(|w| w.last_batch_seq == s[0].committed_seq)
+        },
+    )
+    .await;
+    let before = st[0].windows.clone().unwrap();
+    assert!(before.active && before.submitted >= 1, "{before:?}");
+    let standby = st[1].windows.clone().unwrap();
+    assert!(!standby.active && standby.submitted == 0, "{standby:?}");
+
+    let HardhatNet {
+        c,
+        mut nodes,
+        http,
+        settlement,
+        ..
+    } = net;
+    nodes.remove(0).stop().await;
+    let rest = &c.api_addrs[1..];
+    // The withdrawal and more orders, after the submitter is gone.
+    submit(&http, rest, &withdrawal_from_3(0)).await;
+    for k in 20..40u64 {
+        submit(&http, rest, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    let st = wait_for(&http, rest, "node 1 took over and settled the rest", |s| {
+        s.iter().all(|x| x.committed_requests >= 41)
+            && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+            && s[0]
+                .windows
+                .as_ref()
+                .is_some_and(|w| w.active && w.last_batch_seq == s[0].committed_seq)
+    })
+    .await;
+    let w = st[0].windows.clone().unwrap();
+    assert_eq!(w.takeovers, 1, "{w:?}");
+    assert!(w.submitted >= 1, "{w:?}");
+    assert_eq!(w.last_window_id, before.last_window_id + w.submitted);
+    let word = |x: u64| format!("{x:064x}");
+    assert_eq!(
+        eth_call_word(&http, &settlement, "sigma()", "").await,
+        st[0].committed_root
+    );
+    assert_eq!(
+        eth_call_word(&http, &settlement, "lastBatchSeq()", "").await,
+        word(st[0].committed_seq)
+    );
+    eprintln!(
+        "node 0 settled {} windows through batch {}; after it stopped node 1 took over and \
+         settled {} more through batch {}",
+        before.submitted, before.last_batch_seq, w.submitted, st[0].committed_seq
+    );
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Two submitters at once (a standby that took over while the first came back, say): they race
+/// for each window id, the verifier takes each id once, and the loser's window reverts. It
+/// reads L1 again and carries on, so L1 still ends at the nodes' root with every batch settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn two_submitters_settle_each_window_once() {
+    let net = hardhat_net(
+        "two-submitters-hardhat",
+        &[Some(submitter(None)), Some(submitter(None))],
+    )
+    .await;
+    let (c, http) = (&net.c, &net.http);
+    submit(http, &c.api_addrs, &withdrawal_from_3(0)).await;
+    for k in 0..40u64 {
+        submit(http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    let st = wait_for(http, &c.api_addrs, "every batch settled on L1", |s| {
+        s.iter().all(|x| x.committed_requests >= 41)
+            && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+            && s[..2].iter().any(|x| {
+                x.windows
+                    .as_ref()
+                    .is_some_and(|w| w.last_batch_seq == s[0].committed_seq)
+            })
+    })
+    .await;
+    let (a, b) = (
+        st[0].windows.clone().unwrap(),
+        st[1].windows.clone().unwrap(),
+    );
+    let word = |x: u64| format!("{x:064x}");
+    assert_eq!(
+        eth_call_word(http, &net.settlement, "sigma()", "").await,
+        st[0].committed_root
+    );
+    assert_eq!(
+        eth_call_word(http, &net.settlement, "lastBatchSeq()", "").await,
+        word(st[0].committed_seq)
+    );
+    let last = u64::from_str_radix(
+        &eth_call_word(http, &net.settlement, "lastWindowId()", "").await,
+        16,
+    )
+    .unwrap();
+    // Each accepted window was submitted by exactly one of the two.
+    assert_eq!(a.submitted + b.submitted, last, "{a:?} {b:?}");
+    eprintln!(
+        "two submitters settled {last} windows through batch {}: {} and {} each, {} and {} \
+         re-reads of L1 after a revert",
+        st[0].committed_seq, a.submitted, b.submitted, a.resyncs, b.resyncs
     );
     let HardhatNet { c, nodes, .. } = net;
     for n in nodes {
