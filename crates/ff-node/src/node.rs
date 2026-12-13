@@ -914,7 +914,11 @@ pub fn start_with(
         Some((st, sub)) => {
             let s = sub.submitter(&st.verifier).expect("checked by load");
             tasks.push(tokio::spawn(crate::driver::submit_loop(s, job_rx, res_tx)));
-            Some(crate::driver::Driver::new(sub.params(), n as usize))
+            Some(crate::driver::Driver::new(
+                sub.params(),
+                n as usize,
+                sub.takeover_after_ms.map(|m| m.saturating_mul(1_000_000)),
+            ))
         }
     };
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(1024);
@@ -1070,7 +1074,7 @@ pub fn start_with(
                 },
                 Some(r) = res_rx.recv() => {
                     if let Some(d) = driver.as_mut() {
-                        d.on_result(r, now_ns());
+                        d.on_result(r, replica.committed_seq(), now_ns());
                     }
                 }
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
@@ -1089,7 +1093,13 @@ pub fn start_with(
                 let now = now_ns();
                 let mut asks = Vec::new();
                 let mut jobs = Vec::new();
-                if !d.started() && now >= next_init_ns {
+                if !d.active() {
+                    // A standby reads the verifier until it takes over.
+                    if now >= next_init_ns {
+                        jobs.push(crate::driver::Job::Check);
+                        next_init_ns = now + crate::driver::CHECK_EVERY_NS;
+                    }
+                } else if !d.started() && now >= next_init_ns {
                     jobs.push(crate::driver::Job::Init);
                     next_init_ns = now + 1_000_000_000;
                 }

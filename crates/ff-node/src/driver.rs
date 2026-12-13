@@ -8,6 +8,12 @@
 //! from this node's own records, signed by this node, then by peers until 2f+1 distinct keys
 //! have signed; the verifier checks the keys against the registry.
 //!
+//! Failover: other nodes may run the driver on standby (`takeover_after_ms`). A standby reads
+//! the verifier every 500 ms and takes over once L1 has not moved for that long while this
+//! node has committed batches past the verifier's last one. Two active submitters cannot
+//! settle a window twice: the verifier takes each window id once, and a submitter whose
+//! window reverts reads L1 again and carries on from what it holds.
+//!
 //! Local Hardhat only until the filing gate lifts: the submitter refuses any other chain.
 
 use crate::codec::Wire;
@@ -22,10 +28,18 @@ use std::collections::VecDeque;
 const ASK_EVERY_NS: u64 = 250_000_000;
 /// How long after a failed submission the window is tried again.
 const RETRY_NS: u64 = 1_000_000_000;
+/// How often a standby reads the verifier.
+pub const CHECK_EVERY_NS: u64 = 500_000_000;
 
 /// What the driver reports in node status.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WindowsStatus {
+    /// Whether this node is submitting (a standby is not until it takes over).
+    pub active: bool,
+    /// Times this node took over from a silent submitter.
+    pub takeovers: u64,
+    /// Times this node re-read L1 after a window of its own reverted.
+    pub resyncs: u64,
     /// The verifier's last window when the driver started, once read.
     pub started_after: Option<u64>,
     /// Windows closed, and accepted on L1, since start.
@@ -46,6 +60,8 @@ pub struct WindowsStatus {
 pub enum Job {
     /// Read the verifier's last window (and check the chain is the local one).
     Init,
+    /// A standby's periodic read of the verifier's last window.
+    Check,
     Submit {
         window_id: u64,
         calldata: Vec<u8>,
@@ -55,6 +71,7 @@ pub enum Job {
 /// What the submitter task reports back.
 pub enum JobResult {
     Init(Result<(u64, u64), String>),
+    Checked(Result<(u64, u64), String>),
     Submitted {
         window_id: u64,
         result: Result<ff_l1_watch::Submitted, String>,
@@ -80,12 +97,18 @@ pub struct Driver {
     /// No proposal before this time (after a failure).
     wait_until_ns: u64,
     quorum: usize,
+    /// Standby: take over after L1 has not moved for this long. `None`: active from start.
+    takeover_ns: Option<u64>,
+    /// Standby: the verifier's last (window, batch) seen, and when it last changed.
+    seen: Option<((u64, u64), u64)>,
     pub status: WindowsStatus,
 }
 
 impl Driver {
-    pub fn new(params: WindowParams, n: usize) -> Self {
+    pub fn new(params: WindowParams, n: usize, takeover_ns: Option<u64>) -> Self {
         Self {
+            takeover_ns,
+            seen: None,
             params,
             wc: None,
             fed_to: 0,
@@ -94,8 +117,47 @@ impl Driver {
             in_flight: false,
             wait_until_ns: 0,
             quorum: 2 * ((n - 1) / 3) + 1,
-            status: WindowsStatus::default(),
+            status: WindowsStatus {
+                active: takeover_ns.is_none(),
+                ..WindowsStatus::default()
+            },
         }
+    }
+
+    /// Forgets every window in progress and reads L1 again (after a window of ours reverted:
+    /// another submitter got there first, or a lost receipt hid our own success).
+    fn resync(&mut self) {
+        self.wc = None;
+        self.closed.clear();
+        self.certifying = None;
+        self.in_flight = false;
+        self.status.resyncs += 1;
+    }
+
+    /// A standby's read of the verifier. Returns whether this node took over.
+    fn on_check(&mut self, last: (u64, u64), committed: u64, now_ns: u64) -> bool {
+        let Some(takeover) = self.takeover_ns else {
+            return false;
+        };
+        match self.seen {
+            Some((prev, _)) if prev == last => {}
+            _ => self.seen = Some((last, now_ns)),
+        }
+        let (_, since) = self.seen.expect("set above");
+        self.status.last_window_id = last.0;
+        self.status.last_batch_seq = last.1;
+        if committed > last.1 && now_ns.saturating_sub(since) >= takeover {
+            self.status.active = true;
+            self.status.takeovers += 1;
+            self.on_init(last.0, last.1);
+            return true;
+        }
+        false
+    }
+
+    /// Whether this node is submitting.
+    pub fn active(&self) -> bool {
+        self.status.active
     }
 
     /// The verifier's last window: the next window starts after its last batch.
@@ -226,8 +288,17 @@ impl Driver {
         }
     }
 
-    pub fn on_result(&mut self, r: JobResult, now_ns: u64) {
+    pub fn on_result(&mut self, r: JobResult, committed: u64, now_ns: u64) {
         match r {
+            JobResult::Checked(Ok(last)) => {
+                if !self.status.active {
+                    self.on_check(last, committed, now_ns);
+                }
+            }
+            JobResult::Checked(Err(e)) => {
+                self.status.errors += 1;
+                self.status.last_error = Some(format!("reading the verifier: {e}"));
+            }
             JobResult::Init(Ok((id, last))) => {
                 if !self.started() {
                     self.on_init(id, last);
@@ -246,7 +317,13 @@ impl Driver {
                         self.status.last_gas_used = s.gas_used;
                         self.status.signatures = 0;
                     }
-                    Err(e) => self.error(format!("window {window_id}: {e}"), now_ns),
+                    Err(e) => {
+                        let reverted = e.contains("reverted");
+                        self.error(format!("window {window_id}: {e}"), now_ns);
+                        if reverted {
+                            self.resync();
+                        }
+                    }
                 }
             }
         }
@@ -273,6 +350,10 @@ pub struct SubmitSettings {
     pub t_max_ms: u64,
     /// ... or once a forced entry or withdrawal in it has waited this long.
     pub a_max_ms: u64,
+    /// Standby: take over once L1 has not moved for this long while batches wait. Unset: this
+    /// node submits from start.
+    #[serde(default)]
+    pub takeover_after_ms: Option<u64>,
     /// The verifier's T_force: the two bounds above must stay well below it.
     pub t_force_ms: u64,
 }
@@ -298,13 +379,18 @@ pub async fn submit_loop(
 ) {
     while let Some(j) = jobs.recv().await {
         let r = match j {
-            Job::Init => {
+            Job::Init | Job::Check => {
                 let r = async {
                     s.check_local_chain().await?;
                     s.last_window().await
                 }
-                .await;
-                JobResult::Init(r.map_err(|e| format!("{e:?}")))
+                .await
+                .map_err(|e| format!("{e:?}"));
+                if matches!(j, Job::Init) {
+                    JobResult::Init(r)
+                } else {
+                    JobResult::Checked(r)
+                }
             }
             Job::Submit {
                 window_id,

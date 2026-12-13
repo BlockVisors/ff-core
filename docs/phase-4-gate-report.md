@@ -894,3 +894,23 @@ Tests: 222 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pas
 - **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
 
 Tests: 225 Rust tests pass and 5 Hardhat tests are ignored by default. 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: submitter failover, on local Hardhat (2026-12-13)
+
+**What changed.** Settlement no longer stops when the submitting node stops. Other nodes can run the window driver on standby. A submitter whose window reverts now reads L1 again instead of retrying the same window.
+
+- **Standby.** `settlement.submit.takeover_after_ms` makes a node a standby. It reads the verifier's last window and batch every 500 ms. It takes over when L1 has not moved for that long while it has committed batches past the verifier's last one. It then carries on from the verifier's last window, proposing from its own records like any submitter.
+- **Resync after a revert.** If a submitter's window reverts, it drops the windows it had in progress and reads L1 again, then continues from what L1 holds. The window may revert because another submitter got there first, or because an earlier receipt was lost. This closes the "retries go to the same window" item from the last step.
+- **No double settlement.** The verifier takes each window id once and checks continuity. Two active submitters can waste a transaction on a revert, but cannot settle a window twice.
+- **Status.** The `windows` block gains `active`, `takeovers` and `resyncs`.
+
+**How it was checked.**
+- **Failover test (ignored, Hardhat).** Node 0 submits and node 1 stands by with a 1.5 s takeover. Node 0 settles 2 windows, then stops. The 3 remaining nodes are still 2f+1, so they keep committing and certifying. Node 1 takes over once, settles the rest, and the verifier ends at their committed root and last batch. It passed 3 runs.
+- **Two-submitter test (ignored, Hardhat).** Nodes 0 and 1 both submit from the start. In 3 runs, one of them won every window. The other had one window revert, read L1 again, and continued. Each accepted window was submitted by exactly one node. L1 ended at the nodes' committed root with every batch settled.
+- **Existing Hardhat tests** still pass.
+
+**Open items.**
+- **Standbys take over only on silence.** A slow but live submitter is not replaced, and two nodes can be active after the first comes back. Both are safe, because the verifier takes each window once, but they cost reverted transactions.
+- **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
+
+Tests: 225 Rust tests pass and 7 Hardhat tests are ignored by default (all pass against a local Hardhat node). fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
