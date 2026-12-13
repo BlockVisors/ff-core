@@ -681,6 +681,40 @@ fn replicas_sign_a_window_that_matches_their_own_state() {
 }
 
 #[test]
+fn a_replica_proposes_the_window_every_replica_signs() {
+    let (mut s, pi) = attested_run([4_096; 4]);
+    let last = pi.last_batch_seq;
+    // Each replica's own proposal is the window the follower built.
+    for r in &s.replicas {
+        let w = r
+            .propose_window(1, 1, last)
+            .expect("records cover the window");
+        assert_eq!(w.pi, pi);
+        assert!(w.forced_verdicts.is_empty());
+    }
+    let w = s.replicas[2].propose_window(1, 1, last).unwrap();
+    let sigs: Vec<[u8; 65]> = s
+        .replicas
+        .iter_mut()
+        .map(|r| r.attest_window(&w.pi).expect("own proposal"))
+        .collect();
+    let members: Vec<Address> = (0..4)
+        .map(|i| address_of(settle_key(i).verifying_key()))
+        .collect();
+    assert_eq!(verify_cert(&w.pi, &sigs, &members, 1), Ok(4));
+    let r = &s.replicas[0];
+    assert_eq!(r.propose_window(2, 0, last).err(), Some(Refusal::BadRange));
+    assert_eq!(
+        r.propose_window(2, last, last - 1).err(),
+        Some(Refusal::BadRange)
+    );
+    assert_eq!(
+        r.propose_window(2, last + 1, last + 1).err(),
+        Some(Refusal::NotYet)
+    );
+}
+
+#[test]
 fn replicas_refuse_windows_that_differ_from_their_state() {
     let (mut s, pi) = attested_run([4_096; 4]);
     let r = &mut s.replicas[1];

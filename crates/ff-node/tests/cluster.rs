@@ -7,8 +7,9 @@ use ed25519_dalek::{Signer, SigningKey as EdKey};
 use ff_book::governed::AccountProvision;
 use ff_book::AccountLimits;
 use ff_node::node::{
-    encode_signed_request, start_with, FeedSettings, GenesisConfig, L1Settings, Loaded, MarketSpec,
-    NodeConfig, NodeHandle, OpsConfig, PeerConfig, ReplicaParams, Status, StorageParams,
+    encode_signed_request, start_with, BridgedAssetSpec, FeedSettings, GenesisConfig, L1Settings,
+    Loaded, MarketSpec, NodeConfig, NodeHandle, OpsConfig, PeerConfig, ReplicaParams,
+    SettlementAsset, SettlementSettings, Status, StorageParams, WindowJson,
 };
 use ff_replica::config::SignedBookConfig;
 use ff_wire::{Kind, OrderType, Request, Side, SignedRequest};
@@ -192,6 +193,7 @@ impl Cluster {
             }),
             data_dir: self.on_disk.then(|| self.data_dir(i).display().to_string()),
             l1: self.l1.get(i as usize).cloned(),
+            settlement: None,
             storage: StorageParams {
                 retain_batches: 128,
                 fsync: false,
@@ -1026,6 +1028,220 @@ async fn four_nodes_cover_forced_entries_from_local_hardhat() {
         n.stop().await;
     }
     let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Runs a Hardhat script against the local node (`--network localhost`, port 8545).
+fn hardhat_script(script: &str, env: &[(&str, &str)]) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let out = std::process::Command::new("npx")
+        .args(["hardhat", "run", "--network", "localhost", script])
+        .current_dir(dir)
+        .envs(env.iter().copied())
+        .output()
+        .expect("npx runs");
+    assert!(
+        out.status.success(),
+        "{script}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// One proof window, end to end on local Hardhat (chain 31337): the script deploys a bridge,
+/// deposits and a registration, then a settlement verifier whose starting root is these nodes'
+/// genesis root (it depends on the token address, hence two phases). Four nodes take the
+/// deposits and the forced entry, node 0 proposes window 1 from its own records, every node
+/// checks and signs it, and the verifier accepts it with the dev stand-in proof.
+/// Needs `npx hardhat node` on port 8545; deploys fresh contracts each run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn four_nodes_settle_a_window_on_local_hardhat() {
+    use serde_json::Value;
+    let c = Cluster::new("settle-hardhat").await;
+    let smoke = c.dir.join("l1.json");
+    let smoke_s = smoke.display().to_string();
+    hardhat_script(
+        "scripts/l1-watch-smoke.js",
+        &[("FF_SMOKE_PHASE", "bridge"), ("FF_L1_SMOKE_OUT", &smoke_s)],
+    );
+    let read = |p: &std::path::Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let token = read(&smoke)["token"].as_str().unwrap().to_string();
+    let mut g = genesis();
+    g.bridged_assets = vec![BridgedAssetSpec {
+        asset: 1,
+        token: token.clone(),
+        domain: 3,
+    }];
+    let sigma0 = hex(&g.engine().unwrap().state_root());
+    hardhat_script(
+        "scripts/l1-watch-smoke.js",
+        &[
+            ("FF_SMOKE_PHASE", "settlement"),
+            ("FF_L1_SMOKE_OUT", &smoke_s),
+            ("FF_SIGMA0", &format!("0x{sigma0}")),
+        ],
+    );
+    let want = read(&smoke);
+    let settlement = want["settlement"].as_str().unwrap().to_string();
+    let mut nodes = vec![];
+    for i in 0..4u32 {
+        // The registry lists keccak256("ff-smoke-replica-<i+1>") as replica i's key.
+        let key = ff_settle::eth::keccak(&[format!("ff-smoke-replica-{}", i + 1).as_bytes()]);
+        let key_file = c.dir.join(format!("settle-{i}.key"));
+        std::fs::write(&key_file, hex(&key)).unwrap();
+        let mut cfg = c.config(i);
+        cfg.genesis = g.clone();
+        cfg.l1 = Some(L1Settings {
+            rpc_url: "http://127.0.0.1:8545".into(),
+            bridge: want["bridge"].as_str().unwrap().into(),
+            settlement: Some(settlement.clone()),
+            confirmations: 2,
+            confirm_delay_ms: 0,
+            poll_ms: 100,
+            from_block: want["from_block"].as_u64().unwrap(),
+            allow_http_loopback: true,
+        });
+        cfg.settlement = Some(SettlementSettings {
+            key_file: key_file.display().to_string(),
+            chain_id: 31_337,
+            verifier: settlement.clone(),
+            accounts: vec![],
+            assets: vec![SettlementAsset {
+                asset: 1,
+                token: token.clone(),
+                domain: 3,
+            }],
+            keep_batches: 4_096,
+        });
+        nodes.push(c.try_start(cfg).await.expect("node starts"));
+    }
+    let http = reqwest::Client::new();
+    let forced = want["forced_count"].as_u64().unwrap();
+    let st = wait_for(
+        &http,
+        &c.api_addrs,
+        "deposits and forced entry covered",
+        |s| {
+            s.iter().all(|s| {
+                s.l1.as_ref()
+                    .is_some_and(|l| l.deposits_consumed == 3 && l.forced_consumed == forced)
+            }) && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+        },
+    )
+    .await;
+    let mut first = 1;
+    let mut last = st[0].committed_seq;
+    for id in 1..=2u64 {
+        if id == 2 {
+            // Trading between the windows: window 2 moves the root on from window 1's.
+            for k in 0..30u64 {
+                submit(&http, &c.api_addrs, &order(1 + (k % 3) as u32, k / 3)).await;
+            }
+            let st = wait_for(&http, &c.api_addrs, "orders committed", |s| {
+                s.iter().all(|x| x.committed_requests >= 30)
+                    && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+            })
+            .await;
+            first = last + 1;
+            last = st[0].committed_seq;
+        }
+        let w = settle_one(&http, &c.api_addrs, &c.dir, &settlement, id, first, last).await;
+        let got = read(&c.dir.join("window-out.json"));
+        if id == 1 {
+            assert_eq!(
+                w.sigma_prev, sigma0,
+                "window 1 starts at the verifier's root"
+            );
+            assert_eq!(w.forced_processed, forced);
+            assert_eq!(w.domain_totals, vec!["4000".to_string()]);
+            // The script's forced entry had no request behind it: covered INVALID, bond
+            // forfeited.
+            assert_eq!(got["forfeited_bonds"], want["forced_bond"]);
+        } else {
+            assert_eq!(w.forced_processed, 0);
+        }
+        assert_eq!(got["sigma"], format!("0x{}", w.sigma_next));
+        assert_eq!(got["exit_root"], format!("0x{}", w.exit_root));
+        assert_eq!(got["last_window_id"], id);
+        assert_eq!(got["last_batch_seq"], last);
+        assert_eq!(got["deposits_consumed"], 3);
+        assert_eq!(got["forced_front"], forced);
+        eprintln!(
+            "window {id} (batches {first}..={last}) settled on local Hardhat: sigma {}, {} gas",
+            w.sigma_next, got["gas_used"]
+        );
+    }
+    let st = wait_for(&http, &c.api_addrs, "status", |_| true).await;
+    assert!(st
+        .iter()
+        .all(|s| s.settlement.as_ref().is_some_and(|x| x.signatures == 2)));
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// Node 0 proposes the window, a tampered copy is refused, every node signs the real one, and
+/// the script submits it. The verifier's state after it is in `dir/window-out.json`.
+async fn settle_one(
+    http: &reqwest::Client,
+    addrs: &[SocketAddr],
+    dir: &std::path::Path,
+    settlement: &str,
+    id: u64,
+    first: u64,
+    last: u64,
+) -> WindowJson {
+    use serde_json::{json, Value};
+    let w: WindowJson = http
+        .post(format!("http://{}/v1/window/propose", addrs[0]))
+        .json(&json!({"window_id": id, "first_batch_seq": first, "last_batch_seq": last}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut bad = w.clone();
+    bad.exit_root = hex(&[7; 32]);
+    let r = http
+        .post(format!("http://{}/v1/window/attest", addrs[1]))
+        .json(&bad)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "a window that differs from a node's state");
+    let mut sigs = vec![];
+    for a in addrs {
+        let v: Value = http
+            .post(format!("http://{a}/v1/window/attest"))
+            .json(&w)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        sigs.push(v["signature"].as_str().expect("node signs").to_string());
+    }
+    let input = dir.join("window.json");
+    std::fs::write(
+        &input,
+        json!({"settlement": settlement, "window": w, "signatures": sigs}).to_string(),
+    )
+    .unwrap();
+    hardhat_script(
+        "scripts/l1-settle-window.js",
+        &[
+            ("FF_WINDOW", &input.display().to_string()),
+            (
+                "FF_WINDOW_OUT",
+                &dir.join("window-out.json").display().to_string(),
+            ),
+        ],
+    );
+    w
 }
 
 /// Submit-to-commit latency on four local nodes with fsync, encrypted links and snapshots on.
