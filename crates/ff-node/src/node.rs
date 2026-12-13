@@ -498,6 +498,8 @@ pub struct Status {
     pub settlement: Option<SettlementStatus>,
     /// The window driver, on the node that submits windows.
     pub windows: Option<crate::driver::WindowsStatus>,
+    /// Commit latency by stage, since the node started.
+    pub timing: crate::timing::TimingStatus,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -939,6 +941,9 @@ pub fn start_with(
         let mut shipped: std::collections::BTreeMap<u32, (u64, std::time::Instant)> =
             Default::default();
         let mut out: Vec<(To, Msg)> = Vec::new();
+        let mut timing = crate::timing::TimingStatus::default();
+        // When this node admitted each request not yet committed, by digest.
+        let mut arrived: std::collections::HashMap<[u8; 32], u64> = Default::default();
         loop {
             tokio::select! {
                 Some((from, w)) = in_rx.recv() => {
@@ -969,7 +974,7 @@ pub fn start_with(
                             if replica.install_checkpoint(&c) {
                                 storage.checkpoints_installed += 1;
                             }
-                            continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety);
+                            continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety, &mut timing);
                             continue;
                         }
                     };
@@ -1010,7 +1015,19 @@ pub fn start_with(
                 },
                 Some(c) = cmd_rx.recv() => match c {
                     Cmd::Submit(r, reply) => {
-                        let _ = reply.send(replica.submit(r));
+                        let d = r.req.digest();
+                        let a = replica.submit(r);
+                        if a == Admission::Queued {
+                            if arrived.len() >= ARRIVALS_MAX {
+                                // Requests that never committed (expired or refused) age out.
+                                let old = now_ns().saturating_sub(ARRIVAL_KEEP_NS);
+                                arrived.retain(|_, t| *t >= old);
+                            }
+                            if arrived.len() < ARRIVALS_MAX {
+                                arrived.insert(d, now_ns());
+                            }
+                        }
+                        let _ = reply.send(a);
                     }
                     Cmd::Forced(r) => replica.offer_forced(r),
                     Cmd::ProposeWindow(id, first, last, reply) => {
@@ -1069,6 +1086,7 @@ pub fn start_with(
                                 records: a.records() as u64,
                             }),
                             windows: driver.as_ref().map(|d| d.status.clone()),
+                            timing: timing.clone(),
                         });
                     }
                 },
@@ -1079,15 +1097,35 @@ pub fn start_with(
                 }
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
             }
-            if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety) {
+            if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety, &mut timing) {
                 return;
             }
-            // Client requests in batches committed since this node started.
-            while counted.0 < replica.committed_seq() {
-                counted.0 += 1;
-                counted.1 += replica
-                    .batch(counted.0)
-                    .map_or(0, |b| b.1.requests.len() as u64);
+            // Client requests in batches committed since this node started, and how long each
+            // batch and request took to get here.
+            if counted.0 < replica.committed_seq() {
+                let now = now_ns();
+                while counted.0 < replica.committed_seq() {
+                    counted.0 += 1;
+                    let Some((h, b, _)) = replica.batch(counted.0) else {
+                        continue;
+                    };
+                    counted.1 += b.requests.len() as u64;
+                    timing
+                        .propose_to_commit
+                        .record(now.saturating_sub(h.batch_time_ns));
+                    for r in &b.requests {
+                        if let Some(t) = arrived.remove(&r.req.digest()) {
+                            timing.queue_wait.record(h.batch_time_ns.saturating_sub(t));
+                        }
+                    }
+                }
+            }
+            for (leader, ns) in std::mem::take(&mut replica.exec_times) {
+                if leader {
+                    timing.execute_leader.record(ns);
+                } else {
+                    timing.execute_follower.record(ns);
+                }
             }
             if let Some(d) = driver.as_mut() {
                 let now = now_ns();
@@ -1156,20 +1194,28 @@ fn continue_after_event(
     out_tx: &[Option<mpsc::Sender<crate::codec::Wire>>],
     me: u32,
     safety: &mut ((u64, u64), u64),
+    timing: &mut crate::timing::TimingStatus,
 ) -> bool {
     if let Some(st) = store.as_mut() {
-        if let Err(e) = persist(st, replica) {
-            eprintln!("ff-node {me}: cannot write its state, stopping: {e}");
-            return false;
+        let t = std::time::Instant::now();
+        match persist(st, replica) {
+            Ok(true) => timing.disk_write.record(elapsed_ns(t)),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("ff-node {me}: cannot write its state, stopping: {e}");
+                return false;
+            }
         }
         // The view, votes and lock go to disk before any vote they record leaves.
         let g = replica.safety_gen();
         if g != safety.0 {
+            let t = std::time::Instant::now();
             let b = crate::codec::encode_safety(&replica.safety_state());
             if let Err(e) = st.write_safety(&b) {
                 eprintln!("ff-node {me}: cannot write its safety state, stopping: {e}");
                 return false;
             }
+            timing.safety_write.record(elapsed_ns(t));
             safety.0 = g;
             safety.1 += 1;
         }
@@ -1197,7 +1243,7 @@ fn continue_after_event(
 /// the last call and the votes of a newer stable checkpoint, syncs once, then starts a snapshot
 /// when one is due. A checkpoint installed from a peer (the replica's log now starts past the
 /// disk) becomes the snapshot at once, in the foreground.
-fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
+fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<bool> {
     st.poll_snapshot(false)?;
     if r.log_base() > st.stored_seq() {
         match &r.stable_checkpoint {
@@ -1236,8 +1282,17 @@ fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<()> {
             st.start_snapshot(c);
         }
     }
-    Ok(())
+    Ok(wrote)
 }
+
+fn elapsed_ns(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Admission times a node keeps for its queue-wait figures, and how long one is kept once the
+/// table is full.
+const ARRIVALS_MAX: usize = 200_000;
+const ARRIVAL_KEEP_NS: u64 = 60_000_000_000;
 
 async fn l1_loop(mut p: ff_l1_watch::Poller, poll_ms: u64, me: u32) {
     let mut reported = false;

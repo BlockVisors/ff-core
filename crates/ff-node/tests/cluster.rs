@@ -1688,16 +1688,20 @@ async fn commit_latency_on_four_nodes() {
         v[(v.len() * p / 100).min(v.len() - 1)]
     };
     println!("submit -> commit on 4 nodes (fsync on, encrypted links, snapshots every 100)");
+    println!("stages: mean / p99 (p99 to 25%), every node's samples together");
 
     // Closed loop: one request at a time.
     let mut lat = vec![];
+    let mut posts = vec![];
     let mut k = 0usize;
+    let before = statuses(&http, &all).await;
     for _ in 0..200 {
         let base = committed_at(&http, a0).await;
         let r = next(&mut nonces, k);
         k += 1;
         let t = Instant::now();
         submit(&http, &all, &r).await;
+        posts.push(t.elapsed());
         while committed_at(&http, a0).await <= base {}
         lat.push(t.elapsed());
     }
@@ -1708,9 +1712,16 @@ async fn commit_latency_on_four_nodes() {
         lat.iter().max().unwrap(),
         lat.len()
     );
+    println!(
+        "    client posts to all 4 nodes   p50 {:>8.2?}  p99 {:>8.2?}",
+        pct(&mut posts, 50),
+        pct(&mut posts, 99)
+    );
+    print_stages(&before, &statuses(&http, &all).await);
 
     // Open loop at fixed rates for 3 s each; a poller records when the count moves.
     for rate in [100u64, 500, 2_000] {
+        let before = statuses(&http, &all).await;
         let base = committed_at(&http, a0).await;
         let n = (rate * 3) as usize;
         let reqs: Vec<_> = (0..n)
@@ -1766,11 +1777,56 @@ async fn commit_latency_on_four_nodes() {
             pct(&mut lat, 99),
             lat.iter().max().unwrap(),
         );
+        print_stages(&before, &statuses(&http, &all).await);
     }
     for n in nodes {
         n.stop().await;
     }
     let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+async fn statuses(http: &reqwest::Client, all: &[SocketAddr]) -> Vec<Status> {
+    let mut v = vec![];
+    for a in all {
+        v.push(status(http, *a).await.expect("status"));
+    }
+    v
+}
+
+/// Each stage of the node timing over the time between two snapshots of every node, with the
+/// nodes' samples pooled.
+fn print_stages(before: &[Status], after: &[Status]) {
+    use ff_node::timing::{Stage, TimingStatus};
+    type Pick = fn(&TimingStatus) -> &Stage;
+    let pick: [(&str, Pick); 6] = [
+        ("waiting for a batch", |t| &t.queue_wait),
+        ("batch proposed -> committed", |t| &t.propose_to_commit),
+        ("execute as leader", |t| &t.execute_leader),
+        ("execute as follower", |t| &t.execute_follower),
+        ("disk write + fsync", |t| &t.disk_write),
+        ("safety state write", |t| &t.safety_write),
+    ];
+    for (name, f) in pick {
+        let mut pooled = Stage::default();
+        for (b, a) in before.iter().zip(after) {
+            let w = f(&a.timing).since(f(&b.timing));
+            pooled.n += w.n;
+            pooled.sum_ns += w.sum_ns;
+            pooled.max_ns = pooled.max_ns.max(w.max_ns);
+            if pooled.buckets.len() < w.buckets.len() {
+                pooled.buckets.resize(w.buckets.len(), 0);
+            }
+            for (i, c) in w.buckets.iter().enumerate() {
+                pooled.buckets[i] += c;
+            }
+        }
+        println!(
+            "    {name:<29} {:>8.2?} / {:>8.2?}  (n={})",
+            Duration::from_nanos(pooled.mean_ns()),
+            Duration::from_nanos(pooled.percentile_ns(99)),
+            pooled.n
+        );
+    }
 }
 
 async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {

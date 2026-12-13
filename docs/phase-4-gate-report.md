@@ -914,3 +914,42 @@ Tests: 225 Rust tests pass and 5 Hardhat tests are ignored by default. 34 Hardha
 - **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
 
 Tests: 225 Rust tests pass and 7 Hardhat tests are ignored by default (all pass against a local Hardhat node). fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: where commit latency goes, on 4 local nodes (2026-12-13)
+
+**What changed.** Each node now times the stages a request passes through and reports them in a `timing` block in its status. Each stage keeps a count, a sum, a maximum and a histogram with four buckets per doubling, so two status snapshots give the stage's mean and percentiles (to 25%) between them. The latency harness prints the breakdown for each load. Nothing the node or the protocol decides reads these figures.
+
+- **Waiting for a batch:** from the node admitting a request to the leader stamping the batch that carries it (`batch_time_ns`).
+- **Batch proposed to committed:** from the leader's stamp to this node having committed the batch and written it to disk. It covers leader execution, both vote rounds, follower execution and the disk writes.
+- **Execute as leader / as follower:** executing a batch body.
+- **Disk write + fsync:** appending committed batches and checkpoint votes, then one sync.
+- **Safety state write:** the view, votes and lock, written (file fsync, rename, directory fsync) before a vote leaves.
+
+Stage times compare clocks across nodes, which is sound here only because the four nodes share one machine.
+
+**Measurements (dev VM, not reference hardware).** These come from the same harness as before: fsync on, encrypted links, snapshots every 100 batches, batches of up to 64. The figures are ranges over 4 runs of mean per stage, with the samples of all 4 nodes pooled.
+
+| Load | End to end p50 | Waiting for a batch | Proposed to committed | Execute (leader) | Disk write | Safety write |
+|---|---|---|---|---|---|---|
+| One at a time | 6.0 to 6.8 ms | 0.19 to 0.23 ms | 5.7 to 6.4 ms | 0.06 to 0.07 ms | 0.21 to 0.24 ms | 0.71 to 0.89 ms |
+| 100 req/s | 6.6 to 7.4 ms | 0.45 to 0.68 ms | 6.2 to 7.0 ms | 0.06 to 0.08 ms | 0.22 to 0.24 ms | 0.81 to 0.96 ms |
+| 500 req/s | 10.3 to 10.9 ms | 2.2 to 2.8 ms | 6.6 to 7.2 ms | 0.17 to 0.20 ms | 0.25 to 0.28 ms | 0.79 to 0.86 ms |
+| 2,000 req/s | 16.5 to 16.9 ms | 3.0 to 5.6 ms | 10.2 to 10.8 ms | 1.0 to 1.1 ms | 0.41 to 0.44 ms | 0.96 to 0.98 ms |
+
+In the one-at-a-time run, the client's four sequential posts (one to each node) took about 1 ms at p50.
+
+**What the numbers say.**
+- **Execution is small.** It is under 0.1 ms per batch at low load and about 1 ms for full batches at 2,000 req/s.
+- **Safety writes are the largest measured cost on the node.** Each node writes its safety state twice per batch, once before each vote. Each write is two fsyncs, at 0.7 to 1.0 ms. That puts roughly 2 ms of every commit on the vote path at each node.
+- **About 4 ms of a low-load commit is not yet split out.** That is "proposed to committed" minus execution, safety writes and disk write. It is the message passing between nodes: the encrypted links, the send queues and the event loop. Timing each hop is the next step if this part matters.
+- **Waiting for a batch grows with load.** The leader proposes one batch at a time, so under load a request waits for the batch in flight to commit. At 2,000 req/s that wait is 3 to 6 ms on average, with a p99 of 12 to 66 ms.
+
+**How it was checked.**
+- A unit test covers the histogram buckets and reading a window between two snapshots.
+- The harness ran 4 times with the breakdown, and every request committed in every run.
+
+**Open items.**
+- **The figures are dev-VM measurements, not targets met.** They need a rerun on reference hardware.
+- **Possible next step: cheaper safety writes.** For example, an append-only safety log with one fsync, or one fsync shared with the batch log. This would remove up to about 2 ms per commit, but it changes crash-recovery code and needs its own tests.
+
+Tests: 227 Rust tests pass and 8 are ignored by default (the Hardhat tests and the latency harness). fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
