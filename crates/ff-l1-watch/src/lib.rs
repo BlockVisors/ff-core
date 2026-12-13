@@ -20,7 +20,7 @@
 
 use ff_replica::bridge::{ForcedEntry, L1View};
 use ff_settle::chains::{deposit_next, Deposit, Registration};
-use ff_settle::eth::{keccak, Address};
+use ff_settle::eth::{hex, keccak, Address};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -471,4 +471,173 @@ impl Poller {
             .await?;
         Ok(hex_u64(&b["timestamp"])?.saturating_mul(1_000_000_000))
     }
+}
+
+/// Sends signed proof windows to the `SettlementVerifier` from an account the L1 node holds the
+/// key for (`eth_sendTransaction`). Local Hardhat only until the filing gate lifts: it refuses
+/// any chain but 31337, and the node holds no L1 key of its own.
+pub struct Submitter {
+    rpc_url: String,
+    http: reqwest::Client,
+    verifier: Address,
+    from: Address,
+    next_id: u64,
+}
+
+/// The local development chain, the only one a submitter sends to.
+pub const LOCAL_CHAIN_ID: u64 = 31_337;
+
+/// A window transaction the chain included and executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submitted {
+    pub tx: [u8; 32],
+    pub gas_used: u64,
+}
+
+impl Submitter {
+    pub fn new(
+        rpc_url: &str,
+        allow_http_loopback: bool,
+        verifier: Address,
+        from: Address,
+    ) -> Result<Self, L1Error> {
+        if !(rpc_url.starts_with("https://") || (allow_http_loopback && loopback_http(rpc_url))) {
+            return Err(L1Error::InsecureUrl);
+        }
+        let http = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| L1Error::Transport(e.to_string()))?;
+        Ok(Self {
+            rpc_url: rpc_url.into(),
+            http,
+            verifier,
+            from,
+            next_id: 1,
+        })
+    }
+
+    async fn rpc(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, L1Error> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let body =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let r = self
+            .http
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| L1Error::Transport(e.without_url().to_string()))?;
+        if !r.status().is_success() {
+            return Err(L1Error::Transport(format!(
+                "status {}",
+                r.status().as_u16()
+            )));
+        }
+        let v: serde_json::Value = r
+            .json()
+            .await
+            .map_err(|_| L1Error::Malformed("not json".into()))?;
+        if let Some(e) = v.get("error") {
+            return Err(L1Error::Rpc(e.to_string()));
+        }
+        v.get("result")
+            .cloned()
+            .ok_or_else(|| L1Error::Malformed("no result".into()))
+    }
+
+    /// Refuses unless the L1 node is the local development chain.
+    pub async fn check_local_chain(&mut self) -> Result<(), L1Error> {
+        let id = hex_u64(&self.rpc("eth_chainId", serde_json::json!([])).await?)?;
+        if id != LOCAL_CHAIN_ID {
+            return Err(L1Error::Refused(format!(
+                "chain {id} is not the local chain"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn call_u64(&mut self, signature: &str) -> Result<u64, L1Error> {
+        let data = hex(&keccak(&[signature.as_bytes()])[..4]);
+        let to = hex(&self.verifier);
+        let r = self
+            .rpc(
+                "eth_call",
+                serde_json::json!([{"to": to, "data": data}, "latest"]),
+            )
+            .await?;
+        let s = r
+            .as_str()
+            .ok_or_else(|| L1Error::Malformed("call result".into()))?
+            .trim_start_matches("0x");
+        if s.len() != 64
+            || !s.bytes().all(|c| c.is_ascii_hexdigit())
+            || !s[..48].bytes().all(|c| c == b'0')
+        {
+            return Err(L1Error::Malformed("call result".into()));
+        }
+        u64::from_str_radix(&s[48..], 16).map_err(|_| L1Error::Malformed("call result".into()))
+    }
+
+    /// The verifier's last accepted window id and its last batch.
+    pub async fn last_window(&mut self) -> Result<(u64, u64), L1Error> {
+        Ok((
+            self.call_u64("lastWindowId()").await?,
+            self.call_u64("lastBatchSeq()").await?,
+        ))
+    }
+
+    /// Sends `calldata` to the verifier and waits for the receipt. A reverted transaction is
+    /// an error.
+    pub async fn submit(&mut self, calldata: &[u8]) -> Result<Submitted, L1Error> {
+        let tx = serde_json::json!([{
+            "from": hex(&self.from),
+            "to": hex(&self.verifier),
+            "data": hex(calldata),
+        }]);
+        let h = self.rpc("eth_sendTransaction", tx).await?;
+        let hs = h
+            .as_str()
+            .ok_or_else(|| L1Error::Malformed("tx hash".into()))?
+            .to_string();
+        let tx_hash: [u8; 32] = parse_hex(&hs)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| L1Error::Malformed("tx hash".into()))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let r = self
+                .rpc("eth_getTransactionReceipt", serde_json::json!([hs]))
+                .await?;
+            if !r.is_null() {
+                if hex_u64(&r["status"])? != 1 {
+                    return Err(L1Error::Refused("window transaction reverted".into()));
+                }
+                return Ok(Submitted {
+                    tx: tx_hash,
+                    gas_used: hex_u64(&r["gasUsed"])?,
+                });
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(L1Error::Transport("no receipt in 30 s".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_start_matches("0x");
+    if s.len() % 2 != 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }

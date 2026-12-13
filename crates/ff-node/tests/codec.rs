@@ -360,4 +360,57 @@ fn checkpoints_travel_whole_and_damage_is_refused() {
         }
     }
 }
+
+#[test]
+fn window_asks_and_signatures_round_trip_and_damage_is_refused() {
+    use ff_node::codec::{decode_wire, encode_wire, Wire};
+    let pi = ff_settle::pi::PublicInputs {
+        chain_id: 31_337,
+        verifier: [7; 20],
+        window_id: 3,
+        first_batch_seq: 41,
+        last_batch_seq: 97,
+        sigma_prev: [1; 32],
+        sigma_next: [2; 32],
+        batch_chain_commitment: [3; 32],
+        deposit_chain_head: [4; 32],
+        withdrawal_chain_head: [5; 32],
+        exit_root: [6; 32],
+        domain_totals: vec![4_000, u128::MAX],
+        forced_covered: [8; 32],
+        forced_processed: 2,
+    };
+    let b = encode_wire(&Wire::WindowAsk(Box::new(pi.clone())));
+    let Ok(Wire::WindowAsk(d)) = decode_wire(&b) else {
+        panic!("not a window ask")
+    };
+    assert_eq!(*d, pi);
+    let s = encode_wire(&Wire::WindowSig {
+        window_id: 3,
+        pi_hash: pi.hash(),
+        sig: [9; 65],
+    });
+    let Ok(Wire::WindowSig {
+        window_id,
+        pi_hash,
+        sig,
+    }) = decode_wire(&s)
+    else {
+        panic!("not a window signature")
+    };
+    assert_eq!((window_id, pi_hash, sig), (3, pi.hash(), [9; 65]));
+    for f in [&b, &s] {
+        for i in 1..f.len() {
+            assert!(decode_wire(&f[..i]).is_err(), "truncated at {i}");
+        }
+        let mut long = f.to_vec();
+        long.push(0);
+        assert!(decode_wire(&long).is_err(), "trailing byte");
+    }
+    // A forged totals count cannot drive an allocation past the frame.
+    let mut forged = b.clone();
+    let at = b.len() - 4 - 2 * 16;
+    forged[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(decode_wire(&forged).is_err());
+}
 // ff:synthetic-end

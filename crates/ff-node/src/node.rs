@@ -72,6 +72,9 @@ pub struct SettlementSettings {
     /// Committed batches whose settlement state stays on record for window checks.
     #[serde(default = "default_keep_batches")]
     pub keep_batches: usize,
+    /// Set on the one node that closes windows and submits them to L1.
+    #[serde(default)]
+    pub submit: Option<crate::driver::SubmitSettings>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,6 +94,25 @@ pub struct SettlementAsset {
 
 fn default_keep_batches() -> usize {
     4_096
+}
+
+impl crate::driver::SubmitSettings {
+    fn submitter(&self, verifier: &str) -> Result<ff_l1_watch::Submitter, ConfigError> {
+        let addr = |h: &str, what: &str| -> Result<[u8; 20], ConfigError> {
+            hex_bytes(h, what)?
+                .try_into()
+                .map_err(|_| ConfigError(format!("settlement.{what}: 20 bytes")))
+        };
+        ff_l1_watch::Submitter::new(
+            &self.rpc_url,
+            self.allow_http_loopback,
+            addr(verifier, "verifier")?,
+            addr(&self.from, "submit.from")?,
+        )
+        .map_err(|_| {
+            ConfigError("settlement.submit.rpc_url: https, or loopback http when allowed".into())
+        })
+    }
 }
 
 impl SettlementSettings {
@@ -403,6 +425,12 @@ impl NodeConfig {
                     .map_err(|_| {
                         ConfigError("settlement.key_file: not a secp256k1 secret key".into())
                     })?;
+                if let Some(sub) = &st.submit {
+                    sub.params()
+                        .validate()
+                        .map_err(|e| ConfigError(format!("settlement.submit window: {e:?}")))?;
+                    sub.submitter(&st.verifier)?;
+                }
                 Some(st.attestor(k)?)
             }
         };
@@ -468,6 +496,8 @@ pub struct Status {
     pub l1: Option<L1Status>,
     /// Window signing, when the node has a settlement key.
     pub settlement: Option<SettlementStatus>,
+    /// The window driver, on the node that submits windows.
+    pub windows: Option<crate::driver::WindowsStatus>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -872,6 +902,21 @@ pub fn start_with(
         tasks.push(tokio::spawn(feed_loop(f, token, ops, feed_tx, me)));
     }
 
+    // The window driver, on the node that submits windows; its L1 work runs on its own task.
+    let (job_tx, job_rx) = mpsc::channel::<crate::driver::Job>(16);
+    let (res_tx, mut res_rx) = mpsc::channel::<crate::driver::JobResult>(16);
+    let mut driver = match cfg
+        .settlement
+        .as_ref()
+        .and_then(|st| st.submit.as_ref().map(|s| (st, s)))
+    {
+        None => None,
+        Some((st, sub)) => {
+            let s = sub.submitter(&st.verifier).expect("checked by load");
+            tasks.push(tokio::spawn(crate::driver::submit_loop(s, job_rx, res_tx)));
+            Some(crate::driver::Driver::new(sub.params(), n as usize))
+        }
+    };
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(1024);
     tasks.push(tokio::spawn(api_serve(api_listener, cmd_tx)));
 
@@ -884,6 +929,8 @@ pub fn start_with(
         let mut safety = (replica.safety_gen(), 0u64);
         // (last batch counted, requests in committed batches since start)
         let mut counted = (replica.committed_seq(), 0u64);
+        // When the window driver next asks the verifier for its last window, until it knows.
+        let mut next_init_ns = 0u64;
         // Checkpoint last shipped to each peer, so one request does not ship it again.
         let mut shipped: std::collections::BTreeMap<u32, (u64, std::time::Instant)> =
             Default::default();
@@ -893,6 +940,25 @@ pub fn start_with(
                 Some((from, w)) = in_rx.recv() => {
                     let m = match w {
                         crate::codec::Wire::Msg(m) => m,
+                        crate::codec::Wire::WindowAsk(pi) => {
+                            // Signed only if every public input matches this node's state.
+                            if let Ok(sig) = replica.attest_window(&pi) {
+                                if let Some(Some(tx)) = out_tx.get(from as usize) {
+                                    let _ = tx.try_send(crate::codec::Wire::WindowSig {
+                                        window_id: pi.window_id,
+                                        pi_hash: pi.hash(),
+                                        sig,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        crate::codec::Wire::WindowSig { window_id, pi_hash, sig } => {
+                            if let Some(d) = driver.as_mut() {
+                                d.on_sig(window_id, pi_hash, sig);
+                            }
+                            continue;
+                        }
                         crate::codec::Wire::Checkpoint(c) => {
                             // Installed only with 2f+1 valid votes on a root the book matches,
                             // and only ahead of what this replica has committed.
@@ -998,9 +1064,15 @@ pub fn start_with(
                                 refusals: a.refusals,
                                 records: a.records() as u64,
                             }),
+                            windows: driver.as_ref().map(|d| d.status.clone()),
                         });
                     }
                 },
+                Some(r) = res_rx.recv() => {
+                    if let Some(d) = driver.as_mut() {
+                        d.on_result(r, now_ns());
+                    }
+                }
                 _ = tick.tick() => replica.tick(now_ns(), &mut out),
             }
             if !continue_after_event(&mut replica, &mut store, &mut out, &out_tx, me, &mut safety) {
@@ -1012,6 +1084,24 @@ pub fn start_with(
                 counted.1 += replica
                     .batch(counted.0)
                     .map_or(0, |b| b.1.requests.len() as u64);
+            }
+            if let Some(d) = driver.as_mut() {
+                let now = now_ns();
+                let mut asks = Vec::new();
+                let mut jobs = Vec::new();
+                if !d.started() && now >= next_init_ns {
+                    jobs.push(crate::driver::Job::Init);
+                    next_init_ns = now + 1_000_000_000;
+                }
+                d.step(&mut replica, now, &mut asks, &mut jobs);
+                for w in asks {
+                    for tx in out_tx.iter().flatten() {
+                        let _ = tx.try_send(w.clone());
+                    }
+                }
+                for j in jobs {
+                    let _ = job_tx.try_send(j);
+                }
             }
             // Peers too far behind for any log get the stable checkpoint itself, at most once
             // a second per peer and checkpoint.

@@ -12,6 +12,7 @@
 //! Σ itself still comes from `ff-accum` with the placeholder hash until A9 picks the
 //! arithmetic-friendly one.
 
+pub mod abi;
 pub mod chains;
 pub mod eth;
 pub mod exit_archive;
