@@ -530,17 +530,90 @@ pub fn decode(b: &[u8]) -> Result<Msg, CodecError> {
     Ok(m)
 }
 
-/// What travels on a peer link: a replica message, or a whole checkpoint for a peer too far
-/// behind to catch up from the log (tag 10, [`ff_replica::replica::Checkpoint::encode`]).
+/// What travels on a peer link: a replica message, a whole checkpoint for a peer too far
+/// behind to catch up from the log (tag 10, [`ff_replica::replica::Checkpoint::encode`]), or
+/// the window certificate exchange: a proof window's public inputs, asking the peer to sign
+/// (tag 11), and a peer's signature over one (tag 12).
 // Replica messages are the hot path; only the rare checkpoint is boxed.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum Wire {
     Msg(Msg),
     Checkpoint(Box<ff_replica::replica::Checkpoint>),
+    WindowAsk(Box<ff_settle::pi::PublicInputs>),
+    WindowSig {
+        window_id: u64,
+        pi_hash: [u8; 32],
+        sig: [u8; 65],
+    },
 }
 
 const TAG_CHECKPOINT: u8 = 10;
+const TAG_WINDOW_ASK: u8 = 11;
+const TAG_WINDOW_SIG: u8 = 12;
+/// Domains a window's totals may list: far above any deployment, low enough to bound a frame.
+const MAX_DOMAINS: usize = 256;
+
+fn encode_pi(w: &mut W, p: &ff_settle::pi::PublicInputs) {
+    w.u64(p.chain_id);
+    w.raw(&p.verifier);
+    w.u64(p.window_id);
+    w.u64(p.first_batch_seq);
+    w.u64(p.last_batch_seq);
+    for h in [
+        &p.sigma_prev,
+        &p.sigma_next,
+        &p.batch_chain_commitment,
+        &p.deposit_chain_head,
+        &p.withdrawal_chain_head,
+        &p.exit_root,
+        &p.forced_covered,
+    ] {
+        w.raw(h);
+    }
+    w.u64(p.forced_processed);
+    w.len(p.domain_totals.len());
+    for t in &p.domain_totals {
+        w.u128(*t);
+    }
+}
+
+fn decode_pi(r: &mut R) -> Result<ff_settle::pi::PublicInputs, CodecError> {
+    let chain_id = r.u64()?;
+    let verifier = r.arr()?;
+    let window_id = r.u64()?;
+    let first_batch_seq = r.u64()?;
+    let last_batch_seq = r.u64()?;
+    let sigma_prev = r.arr()?;
+    let sigma_next = r.arr()?;
+    let batch_chain_commitment = r.arr()?;
+    let deposit_chain_head = r.arr()?;
+    let withdrawal_chain_head = r.arr()?;
+    let exit_root = r.arr()?;
+    let forced_covered = r.arr()?;
+    let forced_processed = r.u64()?;
+    let n = r.count(16, "domain totals")?;
+    if n > MAX_DOMAINS {
+        return Err(CodecError::TooLong("domain totals"));
+    }
+    let domain_totals = (0..n).map(|_| r.u128()).collect::<Result<_, _>>()?;
+    Ok(ff_settle::pi::PublicInputs {
+        chain_id,
+        verifier,
+        window_id,
+        first_batch_seq,
+        last_batch_seq,
+        sigma_prev,
+        sigma_next,
+        batch_chain_commitment,
+        deposit_chain_head,
+        withdrawal_chain_head,
+        exit_root,
+        domain_totals,
+        forced_covered,
+        forced_processed,
+    })
+}
 
 pub fn encode_wire(w: &Wire) -> Vec<u8> {
     match w {
@@ -549,6 +622,22 @@ pub fn encode_wire(w: &Wire) -> Vec<u8> {
             let mut v = vec![TAG_CHECKPOINT];
             v.extend(c.encode());
             v
+        }
+        Wire::WindowAsk(p) => {
+            let mut w = W(vec![TAG_WINDOW_ASK]);
+            encode_pi(&mut w, p);
+            w.0
+        }
+        Wire::WindowSig {
+            window_id,
+            pi_hash,
+            sig,
+        } => {
+            let mut w = W(vec![TAG_WINDOW_SIG]);
+            w.u64(*window_id);
+            w.raw(pi_hash);
+            w.raw(sig);
+            w.0
         }
     }
 }
@@ -561,6 +650,25 @@ pub fn decode_wire(b: &[u8]) -> Result<Wire, CodecError> {
         return ff_replica::replica::Checkpoint::decode(&b[1..])
             .map(|c| Wire::Checkpoint(Box::new(c)))
             .map_err(|_| CodecError::BadValue("checkpoint"));
+    }
+    if let Some(&t @ (TAG_WINDOW_ASK | TAG_WINDOW_SIG)) = b.first() {
+        if b.len() > MAX_FRAME {
+            return Err(CodecError::TooLong("frame"));
+        }
+        let mut r = R { b, i: 1 };
+        let w = if t == TAG_WINDOW_ASK {
+            Wire::WindowAsk(Box::new(decode_pi(&mut r)?))
+        } else {
+            Wire::WindowSig {
+                window_id: r.u64()?,
+                pi_hash: r.arr()?,
+                sig: r.arr()?,
+            }
+        };
+        if r.i != b.len() {
+            return Err(CodecError::Trailing(b.len() - r.i));
+        }
+        return Ok(w);
     }
     decode(b).map(Wire::Msg)
 }

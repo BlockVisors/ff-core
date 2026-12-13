@@ -872,3 +872,25 @@ Tests: 221 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pas
 - **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
 
 Tests: 222 Rust tests pass and 4 Hardhat tests are ignored by default (all 4 pass against a local Hardhat node). 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: the node closes and submits windows itself, on local Hardhat (2026-12-13)
+
+**What changed.** One node per neighborhood now runs a window driver. It closes proof windows, gathers each window's certificate from its peers over the encrypted links, and submits it to the `SettlementVerifier`. No test or script drives the windows any more. This runs on local Hardhat (chain 31337) only.
+
+- **Closing.** The driver feeds each committed batch to the existing `WindowController`. A window closes after `n_max` transitions (requests, deposit-chain entries, forced entries), `t_max_ms` after it opened, or `a_max_ms` after a forced entry or withdrawal joined it. The config refuses bounds that are not well below T_force.
+- **Order.** Windows go to L1 one at a time, in id order. The next window is proposed only once the one before it is accepted. At start the driver reads the verifier's last window and last batch, so it carries on after what L1 already holds.
+- **Certificates over peer links.** Two new peer messages: `WindowAsk`, carrying a window's public inputs, and `WindowSig`, a peer's signature over one. Every node with a settlement key answers an ask only if each public input matches its own committed state. The driver keeps one signature per recovered key and asks again every 250 ms until 2f+1 distinct keys have signed. The verifier checks those keys against the registry.
+- **Submission.** `ff_settle::abi` builds the `submitProof` calldata: window, signatures, payout list, forced verdicts and the local stand-in proof. It is checked against the Solidity documentation's encoding example. `ff_l1_watch::Submitter` sends it with `eth_sendTransaction` from an account the L1 node holds, and waits for a successful receipt. It refuses any chain but 31337. The node holds no L1 key. A failed proposal or submission is counted, reported, and retried after 1 s.
+- **Config and status.** `settlement.submit` holds rpc_url, from, allow_http_loopback, n_max, t_max_ms, a_max_ms and t_force_ms. A new `windows` block in status gives where the driver started, windows closed and submitted, the last window id, batch and gas, signatures held, and errors.
+
+**How it was checked.**
+- **New ignored test against Hardhat.** Node 0 runs the driver with n_max 16, t_max 500 ms and a_max 300 ms. The test sends a withdrawal and 40 orders, then waits until every committed batch is in an accepted window. Node 0 closed and submitted 3 windows with no errors. On L1, Σ equals the nodes' committed root, and the last window id, last batch, deposits consumed and forced front all match the nodes'. The bridge's reserves show the withdrawal paid (3,900 of 4,000). Every node signed every window. The test passed in 5 runs.
+- **Codec test.** Window asks and signatures round-trip. Every truncation and a trailing byte are refused, as is a forged totals count.
+- **Existing Hardhat tests** still pass. Two notes: the forced-entry test fails on its third run against the same deployment, because the contract allows 2 pending entries per address (this is not new). And once, the deposit test failed when all Hardhat tests ran together on a node many earlier runs had used; it passed in the 4 runs after that.
+
+**Open items.**
+- **One submitter.** If node 0 is down, no windows are submitted. Rotating or failing over the submitter is not built.
+- **Retries go to the same window.** If a transaction lands but its receipt is lost, the retry fails as a wrong window until the driver restarts and reads L1 again.
+- **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
+
+Tests: 225 Rust tests pass and 5 Hardhat tests are ignored by default. 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

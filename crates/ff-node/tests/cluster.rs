@@ -6,6 +6,7 @@
 use ed25519_dalek::{Signer, SigningKey as EdKey};
 use ff_book::governed::AccountProvision;
 use ff_book::AccountLimits;
+use ff_node::driver::SubmitSettings;
 use ff_node::node::{
     encode_signed_request, start_with, BridgedAssetSpec, FeedSettings, GenesisConfig, L1Settings,
     Loaded, MarketSpec, NodeConfig, NodeHandle, OpsConfig, PeerConfig, ReplicaParams,
@@ -1046,19 +1047,28 @@ fn hardhat_script(script: &str, env: &[(&str, &str)]) {
     );
 }
 
-/// Proof windows, end to end on local Hardhat (chain 31337): the script deploys a bridge,
-/// deposits and a registration, then a settlement verifier whose starting root is these nodes'
-/// genesis root (it depends on the token address, hence two phases). The test binds Alice's
-/// address to account 3 with a valid registration, which moves her deposit into the account.
-/// Four nodes take the deposits and the forced entry; for each window node 0 proposes it from
-/// its own records, every node checks and signs it, and the verifier accepts it with the dev
-/// stand-in proof. Window 2 pays a withdrawal from account 3 to Alice on L1.
-/// Needs `npx hardhat node` on port 8545; deploys fresh contracts each run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a local Hardhat node"]
-async fn four_nodes_settle_a_window_on_local_hardhat() {
+/// A neighborhood on local Hardhat (chain 31337) for settlement tests: the script deploys a
+/// bridge, deposits and a registration, then a settlement verifier whose starting root is
+/// these nodes' genesis root (it depends on the token address, hence two phases). Alice's
+/// address is bound to account 3 with a valid registration, which moves her 1,500 deposit into
+/// the account. Returns once all 4 nodes have taken the 4 deposit-chain entries and the forced
+/// entry. Node 0 gets `submit`, if any.
+struct HardhatNet {
+    c: Cluster,
+    nodes: Vec<NodeHandle>,
+    http: reqwest::Client,
+    want: serde_json::Value,
+    settlement: String,
+    alice: String,
+    sigma0: String,
+    forced: u64,
+    /// Committed batch all nodes agreed on at return.
+    seq: u64,
+}
+
+async fn hardhat_net(tag: &str, submit: Option<SubmitSettings>) -> HardhatNet {
     use serde_json::{json, Value};
-    let c = Cluster::new("settle-hardhat").await;
+    let c = Cluster::new(tag).await;
     let smoke = c.dir.join("l1.json");
     let smoke_s = smoke.display().to_string();
     hardhat_script(
@@ -1150,6 +1160,7 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
                 domain: 3,
             }],
             keep_batches: 4_096,
+            submit: if i == 0 { submit.clone() } else { None },
         });
         nodes.push(c.try_start(cfg).await.expect("node starts"));
     }
@@ -1180,27 +1191,67 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
         },
     )
     .await;
+    HardhatNet {
+        seq: st[0].committed_seq,
+        c,
+        nodes,
+        http,
+        want,
+        settlement,
+        alice,
+        sigma0,
+        forced,
+    }
+}
+
+/// A withdrawal of 100 from account 3 (Alice's, after her registration), as nonce `nonce`.
+fn withdrawal_from_3(nonce: u64) -> SignedRequest {
+    SignedRequest::sign(
+        Request {
+            trader_handle: 3,
+            nonce,
+            market_id: 0,
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            kind: Kind::Withdraw,
+            price_ticks: 1,
+            qty: 100,
+            client_ref: 0,
+            expires_at_ns: now_ns() + 30_000_000_000,
+        },
+        &EdKey::from_bytes(&[103; 32]),
+    )
+}
+
+/// Proof windows, end to end on local Hardhat, driven by the test: for each window node 0
+/// proposes it from its own records, every node checks and signs it, and the script submits
+/// it; the verifier accepts it with the dev stand-in proof. Window 2 pays a withdrawal from
+/// account 3 to Alice on L1. Needs `npx hardhat node` on port 8545; fresh contracts each run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn four_nodes_settle_a_window_on_local_hardhat() {
+    use serde_json::json;
+    let HardhatNet {
+        c,
+        nodes,
+        http,
+        want,
+        settlement,
+        alice,
+        sigma0,
+        forced,
+        seq,
+    } = hardhat_net("settle-hardhat", None).await;
+    let read = |p: &std::path::Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
     let mut first = 1;
-    let mut last = st[0].committed_seq;
+    let mut last = seq;
     for id in 1..=2u64 {
         if id == 2 {
             // A withdrawal of 100 of the 1,500 Alice's registration moved into account 3, then
             // trading between accounts 1 and 2: window 2 moves the root on from window 1's.
-            let wd = SignedRequest::sign(
-                Request {
-                    trader_handle: 3,
-                    nonce: 0,
-                    market_id: 0,
-                    side: Side::Sell,
-                    order_type: OrderType::Limit,
-                    kind: Kind::Withdraw,
-                    price_ticks: 1,
-                    qty: 100,
-                    client_ref: 0,
-                    expires_at_ns: now_ns() + 30_000_000_000,
-                },
-                &EdKey::from_bytes(&[103; 32]),
-            );
+            let wd = withdrawal_from_3(0);
             submit(&http, &c.api_addrs, &wd).await;
             for k in 0..30u64 {
                 submit(&http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
@@ -1258,6 +1309,115 @@ async fn four_nodes_settle_a_window_on_local_hardhat() {
     assert!(st
         .iter()
         .all(|s| s.settlement.as_ref().is_some_and(|x| x.signatures == 2)));
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// The node closes windows itself: node 0 runs the window driver, gathers each window's
+/// certificate from its peers over the encrypted links and submits it to local Hardhat. The
+/// test only sends traffic and reads L1: the verifier ends at the nodes' committed root, the
+/// withdrawal is paid, and every node signed every window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn a_node_closes_and_submits_windows_on_local_hardhat() {
+    use serde_json::{json, Value};
+    let net = hardhat_net(
+        "driver-hardhat",
+        Some(SubmitSettings {
+            rpc_url: "http://127.0.0.1:8545".into(),
+            // Hardhat's first local account (the deployer); the L1 node holds its key.
+            from: "f39fd6e51aad88f6f4ce6ab8827279cfffb92266".into(),
+            allow_http_loopback: true,
+            n_max: 16,
+            t_max_ms: 500,
+            a_max_ms: 300,
+            t_force_ms: 6 * 3_600_000,
+        }),
+    )
+    .await;
+    let (c, http) = (&net.c, &net.http);
+    submit(http, &c.api_addrs, &withdrawal_from_3(0)).await;
+    for k in 0..40u64 {
+        submit(http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    // Every committed batch ends up in an accepted window.
+    let st = wait_for(http, &c.api_addrs, "every batch settled on L1", |s| {
+        s.iter().all(|x| x.committed_requests >= 41)
+            && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+            && s[0]
+                .windows
+                .as_ref()
+                .is_some_and(|w| w.last_batch_seq == s[0].committed_seq)
+    })
+    .await;
+    let w = st[0].windows.clone().unwrap();
+    assert_eq!(w.started_after, Some(0));
+    assert!(w.submitted >= 2, "{w:?}");
+    assert_eq!(w.submitted, w.last_window_id);
+    assert_eq!(w.errors, 0, "{w:?}");
+    assert!(st.iter().all(|s| s.windows.is_none() == (s.id != 0)));
+    // Each node signed each window (2f+1 suffice, but all 4 are honest and up).
+    for s in &st {
+        assert!(
+            s.settlement.as_ref().unwrap().signatures >= w.submitted - 1,
+            "{s:?}"
+        );
+    }
+    let call = |sig: &str| {
+        let data = hex(&ff_settle::eth::keccak(&[sig.as_bytes()])[..4]);
+        let (http, to) = (http.clone(), net.settlement.clone());
+        async move {
+            let v: Value = http
+                .post("http://127.0.0.1:8545")
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                    "params": [{"to": to, "data": format!("0x{data}")}, "latest"]}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["result"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+                .to_string()
+        }
+    };
+    assert_eq!(
+        call("sigma()").await,
+        st[0].committed_root,
+        "Σ on L1 is the nodes' root"
+    );
+    let word = |x: u64| format!("{x:064x}");
+    assert_eq!(call("lastWindowId()").await, word(w.last_window_id));
+    assert_eq!(call("lastBatchSeq()").await, word(st[0].committed_seq));
+    assert_eq!(call("depositsConsumed()").await, word(4));
+    assert_eq!(call("forcedFront()").await, word(net.forced));
+    // The withdrawal was paid: the bridge holds 3,900 of the 4,000 deposited.
+    let reserves = {
+        let mut d = hex(&ff_settle::eth::keccak(&[b"reservesAt(uint256)"])[..4]);
+        d.push_str(&word(0));
+        let v: Value = http
+            .post("http://127.0.0.1:8545")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                "params": [{"to": net.want["bridge"], "data": format!("0x{d}")}, "latest"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        u128::from_str_radix(v["result"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    assert_eq!(reserves, 3_900);
+    eprintln!(
+        "node 0 closed and submitted {} windows through batch {}; last window {} gas; root {}",
+        w.submitted, st[0].committed_seq, w.last_gas_used, st[0].committed_root
+    );
+    let HardhatNet { c, nodes, .. } = net;
     for n in nodes {
         n.stop().await;
     }
