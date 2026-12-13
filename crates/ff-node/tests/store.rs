@@ -318,11 +318,139 @@ fn safety_state_survives_and_damage_is_refused() {
         decode_safety(&s.read_safety().unwrap().unwrap()).unwrap(),
         st2
     );
-    let f = d.join("safety.bin");
+    // Survives a restart; the first write after it rewrites the log, the next appends.
+    drop(s);
+    let (mut s, _) = read(&d, [5; 32], 0).unwrap();
+    assert_eq!(
+        decode_safety(&s.read_safety().unwrap().unwrap()).unwrap(),
+        st2
+    );
+    s.write_safety(&encode_safety(&st)).unwrap();
+    s.write_safety(&encode_safety(&st2)).unwrap();
+    assert_eq!(s.safety_rewrites, 1);
+    assert_eq!(
+        decode_safety(&s.read_safety().unwrap().unwrap()).unwrap(),
+        st2
+    );
+    // A bad header is damage.
+    let f = d.join("safety.log");
     let mut bytes = std::fs::read(&f).unwrap();
     bytes[3] ^= 1;
     std::fs::write(&f, &bytes).unwrap();
     assert!(matches!(s.read_safety(), Err(StoreError::Corrupt { .. })));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The safety log after `states`, written by a store opened in `d`.
+fn safety_log(d: &std::path::Path, states: &[&[u8]]) -> Vec<u8> {
+    let (mut s, _) = read(d, [6; 32], 0).unwrap();
+    for b in states {
+        s.write_safety(b).unwrap();
+    }
+    std::fs::read(d.join("safety.log")).unwrap()
+}
+
+fn read_safety_of(d: &std::path::Path) -> Result<Option<Vec<u8>>, StoreError> {
+    read(d, [6; 32], 0).unwrap().0.read_safety()
+}
+
+#[test]
+fn a_torn_safety_write_falls_back_to_the_state_before_it() {
+    let d = dir("safety-torn");
+    let one = safety_log(&d, &[b"first state", b"second state"]);
+    let f = d.join("safety.log");
+    // Every cut inside the second record (header, payload, hash) leaves the first.
+    let first_end = one.len() - (4 + 12 + 32);
+    for cut in first_end + 1..one.len() {
+        std::fs::write(&f, &one[..cut]).unwrap();
+        assert_eq!(
+            read_safety_of(&d).unwrap().as_deref(),
+            Some(&b"first state"[..]),
+            "cut at {cut}"
+        );
+    }
+    // A last record whose blocks were not written (zeros), or written wrong, is passed over.
+    let mut zeros = one[..first_end].to_vec();
+    zeros.extend(std::iter::repeat(0).take(4 + 12 + 32));
+    std::fs::write(&f, &zeros).unwrap();
+    assert_eq!(
+        read_safety_of(&d).unwrap().as_deref(),
+        Some(&b"first state"[..])
+    );
+    let mut wrong = one.clone();
+    let last = wrong.len() - 40;
+    wrong[last] ^= 1;
+    std::fs::write(&f, &wrong).unwrap();
+    assert_eq!(
+        read_safety_of(&d).unwrap().as_deref(),
+        Some(&b"first state"[..])
+    );
+    // The next write after a restart rewrites the log without the torn record.
+    let (mut s, _) = read(&d, [6; 32], 0).unwrap();
+    s.write_safety(b"third state").unwrap();
+    s.write_safety(b"fourth state").unwrap();
+    assert_eq!(
+        s.read_safety().unwrap().as_deref(),
+        Some(&b"fourth state"[..])
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_damaged_safety_record_before_a_good_one_is_refused() {
+    let d = dir("safety-damaged");
+    let mut b = safety_log(&d, &[b"first state", b"second state"]);
+    // A payload byte of the first record: the second record still checks out.
+    b[16 + 4 + 2] ^= 1;
+    std::fs::write(d.join("safety.log"), &b).unwrap();
+    assert!(matches!(
+        read_safety_of(&d),
+        Err(StoreError::Corrupt { offset: 16 })
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_nodes_safety_file_is_read_then_replaced() {
+    use sha2::{Digest, Sha256};
+    let d = dir("safety-legacy");
+    let (s, _) = read(&d, [6; 32], 0).unwrap();
+    drop(s);
+    let mut old = b"old state".to_vec();
+    let sum = Sha256::digest(&old);
+    old.extend_from_slice(&sum);
+    std::fs::write(d.join("safety.bin"), &old).unwrap();
+    assert_eq!(
+        read_safety_of(&d).unwrap().as_deref(),
+        Some(&b"old state"[..])
+    );
+    let (mut s, _) = read(&d, [6; 32], 0).unwrap();
+    s.write_safety(b"new state").unwrap();
+    assert!(!d.join("safety.bin").exists());
+    assert_eq!(s.read_safety().unwrap().as_deref(), Some(&b"new state"[..]));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_safety_log_is_rewritten_once_it_is_full() {
+    let d = dir("safety-full");
+    let (mut s, _) = read(&d, [6; 32], 0).unwrap();
+    let big = vec![7u8; 100_000];
+    let per = (4 + big.len() + 32) as u64;
+    let fit = (ff_node::store::SAFETY_LOG_MAX - 16) / per;
+    for i in 0..fit + 1 {
+        let mut b = big.clone();
+        b[0] = i as u8;
+        s.write_safety(&b).unwrap();
+    }
+    // The first write and the one past the limit rewrote it; the rest appended.
+    assert_eq!(s.safety_rewrites, 2);
+    let len = std::fs::metadata(d.join("safety.log")).unwrap().len();
+    assert_eq!(len, 16 + per);
+    assert_eq!(s.read_safety().unwrap().unwrap()[0], fit as u8);
+    drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
 // ff:synthetic-end

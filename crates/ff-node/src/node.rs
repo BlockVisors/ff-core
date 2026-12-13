@@ -661,11 +661,13 @@ pub struct StorageStatus {
     /// Checkpoints shipped to peers too far behind for the log, and installed from peers.
     pub checkpoints_sent: u64,
     pub checkpoints_installed: u64,
-    /// The view, and the votes on uncommitted batches, restored from `safety.bin` at start.
+    /// The view, and the votes on uncommitted batches, restored from `safety.log` at start.
     pub restored_epoch: u64,
     pub restored_votes: u64,
     /// Times the safety state was written (before the votes it records left).
     pub safety_writes: u64,
+    /// Of those, writes that rewrote the safety log whole (the rest appended one record).
+    pub safety_rewrites: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1090,6 +1092,7 @@ pub fn start_with(
                                 snapshot_seq: store.as_ref().map_or(0, |s| s.snapshot_seq),
                                 disk_log_base: store.as_ref().map_or(0, |s| s.log_base()),
                                 safety_writes: safety.1,
+                                safety_rewrites: store.as_ref().map_or(0, |s| s.safety_rewrites),
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
