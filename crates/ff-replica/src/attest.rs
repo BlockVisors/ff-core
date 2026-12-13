@@ -52,6 +52,29 @@ pub trait SettlementTracker: Send + Sync {
         body: &BatchBody,
         outcomes: &[Outcome],
     ) -> SettlementView;
+    /// How the exit tree changed in the last `reset` or `on_commit`, for a tracker that keeps
+    /// one: the attestor keeps these so it can serve exit proofs for earlier batches.
+    fn take_exit_delta(&mut self) -> Option<ExitDelta> {
+        None
+    }
+}
+
+/// One step of the exit tree: rebuilt whole, or some leaves set to new balances (in order; a
+/// later change to the same leaf wins), as [`ff_settle::exit_tree::ExitTree::set_balances`]
+/// applies them.
+#[derive(Clone)]
+pub enum ExitDelta {
+    Rebuilt(Box<ff_settle::exit_tree::ExitTree>),
+    Leaves(Vec<(usize, u128, u128)>),
+}
+
+impl std::fmt::Debug for ExitDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExitDelta::Rebuilt(t) => write!(f, "Rebuilt({} leaves)", t.entries.len()),
+            ExitDelta::Leaves(ch) => write!(f, "Leaves({ch:?})"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +88,8 @@ struct Recorded {
     forced_total: u64,
     /// Withdrawals the batch debited, in chain order (empty for a reset record).
     withdrawals: Vec<ff_settle::chains::Withdrawal>,
+    /// How the exit tree changed with this batch, if the tracker keeps one.
+    exit: Option<ExitDelta>,
 }
 
 /// Why a replica does not sign a proposed window.
@@ -102,6 +127,9 @@ pub struct Attestor {
     tracker: Box<dyn SettlementTracker>,
     keep: usize,
     records: BTreeMap<u64, Recorded>,
+    /// The exit tree as of the newest batch that left `records`, kept up to date as records
+    /// go, so every batch on record has a reachable tree.
+    exit_base: Option<(u64, ff_settle::exit_tree::ExitTree)>,
     /// window_id → (pi_hash, first_batch_seq, last_batch_seq) of windows signed, bounded.
     signed: BTreeMap<u64, ([u8; 32], u64, u64)>,
     pub signatures: u64,
@@ -127,6 +155,7 @@ impl Attestor {
             tracker,
             keep: keep.max(2),
             records: BTreeMap::new(),
+            exit_base: None,
             signed: BTreeMap::new(),
             signatures: 0,
             refusals: 0,
@@ -154,6 +183,7 @@ impl Attestor {
             ),
             None => (self.tracker.reset(engine), Vec::new(), Vec::new()),
         };
+        let exit = self.tracker.take_exit_delta();
         self.records.insert(
             seq,
             Recorded {
@@ -163,15 +193,54 @@ impl Attestor {
                 forced,
                 forced_total: engine.bridge().forced_processed,
                 withdrawals,
+                exit,
             },
         );
         while self.records.len() > self.keep {
-            self.records.pop_first();
+            let (seq, r) = self.records.pop_first().expect("over keep");
+            self.exit_base = match (r.exit, self.exit_base.take()) {
+                (Some(ExitDelta::Rebuilt(t)), _) => Some((seq, *t)),
+                (Some(ExitDelta::Leaves(ch)), Some((_, mut t))) => {
+                    t.set_balances(&ch);
+                    Some((seq, t))
+                }
+                _ => None,
+            };
         }
     }
 
     pub fn records(&self) -> usize {
         self.records.len()
+    }
+
+    /// The exit tree as of batch `seq`: the nearest whole tree at or before it, with the leaf
+    /// changes of the batches after it applied. Its root is the one on record for `seq`.
+    fn exit_tree_at(&self, seq: u64) -> Option<ff_settle::exit_tree::ExitTree> {
+        let want = self.records.get(&seq)?.view.exit_root;
+        let start = self
+            .records
+            .range(..=seq)
+            .rev()
+            .find_map(|(&s, r)| match &r.exit {
+                Some(ExitDelta::Rebuilt(t)) => Some((s, (**t).clone())),
+                _ => None,
+            })
+            .or_else(|| self.exit_base.clone())?;
+        let (from, mut tree) = start;
+        if from > seq {
+            return None;
+        }
+        for (_, r) in self
+            .records
+            .range(from + 1..)
+            .take_while(|(&s, _)| s <= seq)
+        {
+            match &r.exit {
+                Some(ExitDelta::Leaves(ch)) => tree.set_balances(ch),
+                _ => return None,
+            }
+        }
+        (tree.root() == want).then_some(tree)
     }
 
     fn check(&self, pi: &PublicInputs, committed: u64) -> Result<[u8; 32], Refusal> {
@@ -334,6 +403,18 @@ impl Replica {
         })
     }
 
+    /// The exit tree as of committed batch `seq`, for exit proofs under a window that ends
+    /// there. `Unavailable` when the batch is no longer on record or the tracker keeps no tree.
+    pub fn exit_tree_at(&self, seq: u64) -> Result<ff_settle::exit_tree::ExitTree, Refusal> {
+        if seq > self.committed_seq() {
+            return Err(Refusal::NotYet);
+        }
+        self.attestor
+            .as_ref()
+            .and_then(|a| a.exit_tree_at(seq))
+            .ok_or(Refusal::Unavailable)
+    }
+
     /// Checks a proposed window against this replica's own committed state and, if every public
     /// input matches, signs it (65 bytes, v ∈ {27, 28}). Signing the same inputs again returns
     /// the same signature.
@@ -384,6 +465,8 @@ pub struct ExitTreeTracker {
     unclaimed_seen: Vec<u128>,
     /// Registrations of the engine as of the last update.
     registered_seen: usize,
+    /// The exit tree change of the last update, until the attestor takes it.
+    delta: Option<ExitDelta>,
 }
 
 impl ExitTreeTracker {
@@ -396,6 +479,7 @@ impl ExitTreeTracker {
             unclaimed_leaf: BTreeMap::new(),
             unclaimed_seen: Vec::new(),
             registered_seen: 0,
+            delta: None,
         }
     }
 
@@ -512,6 +596,7 @@ impl SettlementTracker for ExitTreeTracker {
             })
             .collect();
         self.unclaimed_seen = engine.unclaimed().iter().map(|u| u.2).collect();
+        self.delta = Some(ExitDelta::Rebuilt(Box::new(self.tree.clone())));
         self.view(engine)
     }
 
@@ -561,6 +646,11 @@ impl SettlementTracker for ExitTreeTracker {
             self.changes_for(engine, h, &mut changes);
         }
         self.tree.set_balances(&changes);
+        self.delta = Some(ExitDelta::Leaves(changes));
         self.view(engine)
+    }
+
+    fn take_exit_delta(&mut self) -> Option<ExitDelta> {
+        self.delta.take()
     }
 }
