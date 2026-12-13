@@ -188,6 +188,12 @@ fn kind_matches(l1_kind: u8, r: &SignedRequest) -> bool {
 
 /// Extends the withdrawal chain with a withdrawal the engine just debited.
 fn note_withdrawal(engine: &Engine, r: &SignedRequest, b: &mut ff_book::BridgeState) {
+    b.withdrawal_head = withdrawal_next(&b.withdrawal_head, &withdrawal_of(engine, r));
+    b.withdrawals += 1;
+}
+
+/// The L1 payout for a withdrawal request the engine debited.
+fn withdrawal_of(engine: &Engine, r: &SignedRequest) -> Withdrawal {
     let asset = r.req.price_ticks as u8;
     let account = engine
         .settlement_address(r.req.trader_handle)
@@ -195,16 +201,36 @@ fn note_withdrawal(engine: &Engine, r: &SignedRequest, b: &mut ff_book::BridgeSt
     let (token, domain) = engine
         .token_of_asset(asset)
         .expect("the engine debits only bridged assets");
-    b.withdrawal_head = withdrawal_next(
-        &b.withdrawal_head,
-        &Withdrawal {
-            account,
-            token,
-            domain,
-            amount: u128::from(r.req.qty),
-        },
-    );
-    b.withdrawals += 1;
+    Withdrawal {
+        account,
+        token,
+        domain,
+        amount: u128::from(r.req.qty),
+    }
+}
+
+/// The withdrawals a committed batch debited, in withdrawal-chain order: forced ones first, then
+/// the batch's requests. `engine` is the state after the batch, `outcomes` its requests' outcomes.
+/// Folding them onto the chain head before the batch gives the head after it.
+pub fn batch_withdrawals(
+    engine: &Engine,
+    body: &BatchBody,
+    outcomes: &[Outcome],
+) -> Vec<Withdrawal> {
+    let forced = body.forced.iter().filter_map(|f| match &f.request {
+        Some(r) if f.verdict == FORCED_APPLIED && r.req.kind == Kind::Withdraw => Some(r),
+        _ => None,
+    });
+    let requests = body
+        .requests
+        .iter()
+        .zip(outcomes)
+        .filter(|(r, o)| o.status == Status::Withdrawn && r.req.kind == Kind::Withdraw)
+        .map(|(r, _)| r);
+    forced
+        .chain(requests)
+        .map(|r| withdrawal_of(engine, r))
+        .collect()
 }
 
 /// The engine verdict for a forced request: its signature and its expiry, but not the TTL bound.

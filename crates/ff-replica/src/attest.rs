@@ -63,6 +63,8 @@ struct Recorded {
     forced: Vec<([u8; 32], u8)>,
     /// The book's forced cursor after the batch.
     forced_total: u64,
+    /// Withdrawals the batch debited, in chain order (empty for a reset record).
+    withdrawals: Vec<ff_settle::chains::Withdrawal>,
 }
 
 /// Why a replica does not sign a proposed window.
@@ -81,17 +83,16 @@ pub enum Refusal {
     Equivocation,
     /// Consecutive window ids whose batch ranges do not join up.
     Discontinuous,
-    /// Asked to propose a window that pays withdrawals: a proposal from the replica's records
-    /// does not list payouts yet.
-    PaysWithdrawals,
 }
 
 /// A window as one replica would propose it from its own records: the public inputs it would
-/// sign, and the verdict of each forced entry the window covers, in queue order.
+/// sign, the verdict of each forced entry the window covers, in queue order, and the
+/// withdrawals it pays, in chain order (`submitProof` folds them onto the verifier's head).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowProposal {
     pub pi: PublicInputs,
     pub forced_verdicts: Vec<u8>,
+    pub withdrawals: Vec<ff_settle::chains::Withdrawal>,
 }
 
 pub struct Attestor {
@@ -142,15 +143,16 @@ impl Attestor {
         engine: &Engine,
         batch: Option<(&BatchBody, &[Outcome])>,
     ) {
-        let (view, forced) = match batch {
+        let (view, forced, withdrawals) = match batch {
             Some((body, outcomes)) => (
                 self.tracker.on_commit(engine, body, outcomes),
                 body.forced
                     .iter()
                     .map(|f| (f.entry.digest, f.verdict))
                     .collect(),
+                crate::bridge::batch_withdrawals(engine, body, outcomes),
             ),
-            None => (self.tracker.reset(engine), Vec::new()),
+            None => (self.tracker.reset(engine), Vec::new(), Vec::new()),
         };
         self.records.insert(
             seq,
@@ -160,6 +162,7 @@ impl Attestor {
                 view,
                 forced,
                 forced_total: engine.bridge().forced_processed,
+                withdrawals,
             },
         );
         while self.records.len() > self.keep {
@@ -288,17 +291,25 @@ impl Replica {
         let (Some(before), Some(end)) = (a.records.get(&(first - 1)), a.records.get(&last)) else {
             return Err(Refusal::Unavailable);
         };
-        if end.view.withdrawal_chain_head != before.view.withdrawal_chain_head {
-            return Err(Refusal::PaysWithdrawals);
-        }
         let mut covered = [0u8; 32];
         let mut forced_verdicts = Vec::new();
+        let mut withdrawals = Vec::new();
         for seq in first..=last {
             let r = a.records.get(&seq).ok_or(Refusal::Unavailable)?;
             for (d, v) in &r.forced {
                 covered = ff_settle::chains::forced_next(&covered, d, *v);
                 forced_verdicts.push(*v);
             }
+            withdrawals.extend_from_slice(&r.withdrawals);
+        }
+        // The payouts must take the chain from its head before the window to its head after.
+        let head = ff_settle::chains::fold(
+            before.view.withdrawal_chain_head,
+            &withdrawals,
+            ff_settle::chains::withdrawal_next,
+        );
+        if head != end.view.withdrawal_chain_head {
+            return Err(Refusal::Mismatch("withdrawal_chain_head"));
         }
         let v = &end.view;
         Ok(WindowProposal {
@@ -319,6 +330,7 @@ impl Replica {
                 forced_processed: end.forced_total - before.forced_total,
             },
             forced_verdicts,
+            withdrawals,
         })
     }
 

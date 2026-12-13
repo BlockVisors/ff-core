@@ -1,6 +1,7 @@
-// Local Hardhat only (chain id 31337). Submits one proof window the nodes proposed and signed to
-// the SettlementVerifier, with the LocalDevProofVerifier's stand-in proof (not a proof system),
-// and writes the verifier's state after it to $FF_WINDOW_OUT. Input, $FF_WINDOW:
+// Local Hardhat only (chain id 31337). Submits one proof window the nodes proposed and signed,
+// with the withdrawals it pays, to the SettlementVerifier, with the LocalDevProofVerifier's
+// stand-in proof (not a proof system), and writes the verifier's state after it to
+// $FF_WINDOW_OUT. Input, $FF_WINDOW:
 //   { "settlement": "0x…", "window": <node WindowJson>, "signatures": ["…", …] }
 //   FF_WINDOW=/tmp/w.json FF_WINDOW_OUT=/tmp/w-out.json \
 //     npx hardhat run --network localhost scripts/l1-settle-window.js
@@ -43,7 +44,13 @@ async function main() {
     qcSigs: input.signatures.map(h), firstBatchSeq: w.first_batch_seq, lastBatchSeq: w.last_batch_seq,
     forcedVerdicts: verdicts,
   };
-  const rcpt = await (await v.submitProof(s, [])).wait();
+  const ws = (w.withdrawals || []).map((x) => ({ account: h(x.account), asset: h(x.asset), domain: x.domain, amount: BigInt(x.amount) }));
+  const bridge = await ethers.getContractAt("Bridge", await v.bridge());
+  const paidBefore = await Promise.all(ws.map((x) => tokenBalance(x.asset, x.account)));
+  const rcpt = await (await v.submitProof(s, ws)).wait();
+  const paid = await Promise.all(ws.map(async (x, i) => ((await tokenBalance(x.asset, x.account)) - paidBefore[i]).toString()));
+  const reserves = [];
+  for (let i = 0; i < Number(await bridge.domainCount()); i++) reserves.push((await bridge.reservesAt(i)).toString());
   const out = {
     gas_used: Number(rcpt.gasUsed),
     sigma: await v.sigma(),
@@ -53,9 +60,18 @@ async function main() {
     deposits_consumed: Number(await v.depositsConsumed()),
     forced_front: Number(await v.forcedFront()),
     forfeited_bonds: "0x" + (await v.forfeitedBonds()).toString(16),
+    withdrawal_head: await v.withdrawalHead(),
+    // Token balance change of each payee, in payout order, and the bridge's reserves after.
+    paid,
+    reserves,
   };
   fs.writeFileSync(process.env.FF_WINDOW_OUT, JSON.stringify(out, null, 2));
   console.log(out);
+}
+
+async function tokenBalance(token, account) {
+  const t = await ethers.getContractAt("TestToken", token);
+  return t.balanceOf(account);
 }
 
 // The queue's entry `i` (the contract keeps the array internal; its events carry the digests).
