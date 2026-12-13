@@ -715,6 +715,43 @@ fn a_replica_proposes_the_window_every_replica_signs() {
 }
 
 #[test]
+fn replicas_rebuild_the_exit_tree_of_any_batch_on_record() {
+    let (s, _) = attested_run([4_096, 4_096, 8, 4]);
+    let last = s.replicas[0].committed_seq();
+    for (i, r) in s.replicas.iter().enumerate() {
+        let now = r.exit_tree_at(last).expect("latest batch");
+        assert_eq!(now.root(), view_of(&r.engine).exit_root);
+        let keep = [4_096, 4_096, 8, 4][i].min(last as usize + 1) as u64;
+        // Every batch on record, including those whose records were pruned into the base.
+        for seq in last + 1 - keep..=last {
+            let t = r.exit_tree_at(seq).expect("on record");
+            // Each leaf proves under that batch's root.
+            for (k, e) in t.entries.iter().enumerate() {
+                assert!(ff_settle::exit_tree::verify(
+                    &t.root(),
+                    ff_settle::exit_tree::leaf(e),
+                    &t.proof(k)
+                ));
+            }
+        }
+        if keep < last {
+            assert_eq!(
+                r.exit_tree_at(last - keep).err(),
+                Some(Refusal::Unavailable)
+            );
+        }
+        assert_eq!(r.exit_tree_at(last + 1).err(), Some(Refusal::NotYet));
+    }
+    // Replicas that kept everything agree on every batch's tree.
+    for seq in 0..=last {
+        assert_eq!(
+            s.replicas[0].exit_tree_at(seq).unwrap().root(),
+            s.replicas[1].exit_tree_at(seq).unwrap().root()
+        );
+    }
+}
+
+#[test]
 fn replicas_refuse_windows_that_differ_from_their_state() {
     let (mut s, pi) = attested_run([4_096; 4]);
     let r = &mut s.replicas[1];

@@ -693,6 +693,31 @@ enum Cmd {
         ff_settle::pi::PublicInputs,
         oneshot::Sender<Result<[u8; 65], ff_replica::attest::Refusal>>,
     ),
+    ExitTree(
+        u64,
+        oneshot::Sender<Result<ff_settle::exit_tree::ExitTree, ff_replica::attest::Refusal>>,
+    ),
+}
+
+/// Every exit leaf as of one committed batch, with its membership proof: what an account
+/// needs to claim in Exit Mode when that batch ends the verifier's last window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitTreeJson {
+    pub batch_seq: u64,
+    pub exit_root: String,
+    pub entries: Vec<ExitLeafJson>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitLeafJson {
+    pub account: String,
+    pub token: String,
+    pub domain: u32,
+    /// Decimal.
+    pub available: String,
+    pub locked: String,
+    /// Sibling hashes from the leaf up, hex.
+    pub proof: Vec<String>,
 }
 
 enum FeedEvent {
@@ -1015,6 +1040,9 @@ pub fn start_with(
                     Cmd::Forced(r) => replica.offer_forced(r),
                     Cmd::ProposeWindow(id, first, last, reply) => {
                         let _ = reply.send(replica.propose_window(id, first, last));
+                    }
+                    Cmd::ExitTree(seq, reply) => {
+                        let _ = reply.send(replica.exit_tree_at(seq));
                     }
                     Cmd::AttestWindow(pi, reply) => {
                         let _ = reply.send(replica.attest_window(&pi));
@@ -1396,8 +1424,41 @@ async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
+    /// The exit tree as of a committed batch, every leaf with its proof.
+    async fn exit_tree(
+        State(cmd): State<mpsc::Sender<Cmd>>,
+        axum::extract::Path(seq): axum::extract::Path<u64>,
+    ) -> axum::response::Response {
+        let (tx, rx) = oneshot::channel();
+        if cmd.send(Cmd::ExitTree(seq, tx)).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match rx.await {
+            Ok(Ok(t)) => Json(ExitTreeJson {
+                batch_seq: seq,
+                exit_root: hex(&t.root()),
+                entries: t
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(k, e)| ExitLeafJson {
+                        account: hex(&e.account),
+                        token: hex(&e.token),
+                        domain: e.domain,
+                        available: e.available.to_string(),
+                        locked: e.locked.to_string(),
+                        proof: t.proof(k).iter().map(|h| hex(h)).collect(),
+                    })
+                    .collect(),
+            })
+            .into_response(),
+            Ok(Err(r)) => refused(r),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     let app = Router::new()
         .route("/v1/status", routing::get(status))
+        .route("/v1/exit/{batch}", routing::get(exit_tree))
         .route(
             "/v1/window/propose",
             routing::post(propose).layer(axum::extract::DefaultBodyLimit::max(1024)),

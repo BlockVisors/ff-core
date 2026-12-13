@@ -914,3 +914,22 @@ Tests: 225 Rust tests pass and 5 Hardhat tests are ignored by default. 34 Hardha
 - **Gas figures are dev-VM measurements** with the stand-in verifier, so they exclude real proof verification.
 
 Tests: 225 Rust tests pass and 7 Hardhat tests are ignored by default (all pass against a local Hardhat node). fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: Exit Mode drill from live nodes, on local Hardhat (2026-12-13)
+
+**What changed.** A node can now serve the exit tree, with every leaf's proof, as of any committed batch on record. That includes the batch ending the verifier's last window, after the node has moved on past it. With that, Exit Mode was run end to end from what live nodes settled. This ran on local Hardhat (chain 31337) only.
+
+- **Past exit trees.** After each batch, the replica records how its exit tree changed: some leaves set to new balances, or the whole tree rebuilt (rare: a registration, or a first deposit from a new address). `exit_tree_at(seq)` starts from the nearest whole tree at or before the batch and applies the leaf changes after it. As records age out, a base tree is advanced with their changes, so every batch on record stays reachable. The result is refused unless its root equals the one on record for that batch.
+- **API.** `GET /v1/exit/{batch}` returns the exit root and every leaf (account, token, domain, available, locked) with its proof.
+- **Drill script.** `contracts/scripts/l1-exit-drill.js` checks the tree is the verifier's (last batch, exit root). It checks activation is refused while proofs are fresh, lets T_force pass, and activates Exit Mode. It claims every leaf: a tampered balance is refused, the payout must be exact, and a replay is refused. It reclaims each deposit no window consumed (a second reclaim is refused) and checks that a consumed deposit is never reclaimed.
+
+**How it was checked.**
+- **New ignored test against Hardhat.** Node 0 submits windows until every batch so far is settled (with a withdrawal paid), then stops. Nodes 1 to 3 keep going: 10 more orders, and a 700 deposit from Bob that no window will consume. So the settled tree is no longer their latest. Node 1 serves the tree at the settled batch. Its root equals the verifier's exit root, and its leaves hold exactly 3,900, everything the bridge holds for settled state. The drill paid 2 claims totalling 3,900, reclaimed Bob's 700, and refused 7 bad attempts. The bridge ended at exactly 0. It passed 3 runs.
+- **Replica test.** With records kept for 4, 8 and 4,096 batches, a replica rebuilds the exit tree of every batch on record, including those folded into the base. Each leaf proves under that batch's root, the latest tree's root is the live one, and two replicas agree on every batch. A batch no longer on record, or not yet committed, is refused.
+- **All 8 Hardhat-backed ignored tests** pass in one sequential run on a fresh Hardhat node.
+
+**Open items.**
+- **Records bound the window.** A node serves trees only for batches still on record (`keep_batches`, default 4,096). A node that has moved more than that past the last window can no longer serve its tree. Archiving each accepted window's tree is not built.
+- **The drill stops the submitter, not every node.** Someone has to serve proofs in Exit Mode. Here that is a live node; a separate archive or indexer is not built.
+
+Tests: 226 Rust tests pass and 8 Hardhat tests are ignored by default (all pass against a local Hardhat node). 34 Hardhat contract tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
