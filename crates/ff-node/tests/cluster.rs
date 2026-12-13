@@ -1589,6 +1589,154 @@ async fn two_submitters_settle_each_window_once() {
     let _ = std::fs::remove_dir_all(&c.dir);
 }
 
+/// Exit Mode from what live nodes settled: node 0 submits windows until every batch so far is
+/// settled, then stops. Nodes 1 to 3 keep going (more orders, and a deposit no window will
+/// consume), so the tree under the verifier's last window is no longer their latest. Node 1
+/// serves that tree from its records; once T_force passes on L1, every leaf is claimed with
+/// its proof and the late deposit is reclaimed, which empties the bridge exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a local Hardhat node"]
+async fn exit_mode_pays_out_what_live_nodes_settled() {
+    use serde_json::{json, Value};
+    let net = hardhat_net("exit-hardhat", &[Some(submitter(None))]).await;
+    let (c, http) = (&net.c, &net.http);
+    submit(http, &c.api_addrs, &withdrawal_from_3(0)).await;
+    for k in 0..20u64 {
+        submit(http, &c.api_addrs, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    let st = wait_for(http, &c.api_addrs, "every batch settled on L1", |s| {
+        s.iter().all(|x| x.committed_requests >= 21)
+            && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+            && s[0]
+                .windows
+                .as_ref()
+                .is_some_and(|w| w.last_batch_seq == s[0].committed_seq)
+    })
+    .await;
+    let settled = st[0].committed_seq;
+    let HardhatNet {
+        c,
+        mut nodes,
+        http,
+        want,
+        settlement,
+        ..
+    } = net;
+    nodes.remove(0).stop().await;
+    let rest = &c.api_addrs[1..];
+
+    // Bob deposits 700 more; the nodes take it, but no window will.
+    let bridge = want["bridge"].as_str().unwrap().to_string();
+    let prev_head = eth_call_word(&http, &bridge, "depositHead()", "").await;
+    let id = u64::from_str_radix(
+        &eth_call_word(&http, &bridge, "depositCount()", "").await,
+        16,
+    )
+    .unwrap()
+        + 1;
+    let mut args = format!("{:064x}{:064x}", 3, 700);
+    args.insert_str(
+        0,
+        &hex(&ff_settle::eth::keccak(&[b"deposit(uint32,uint256)"])[..4]),
+    );
+    let rpc = |method: &'static str, params: Value| {
+        let http = http.clone();
+        async move {
+            let v: Value = http
+                .post("http://127.0.0.1:8545")
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(v.get("error").is_none(), "{method}: {v}");
+            v["result"].clone()
+        }
+    };
+    rpc(
+        "eth_sendTransaction",
+        json!([{"from": want["bob"], "to": bridge, "data": format!("0x{args}")}]),
+    )
+    .await;
+    for _ in 0..3 {
+        rpc("evm_mine", json!([])).await;
+    }
+    for k in 20..30u64 {
+        submit(&http, rest, &order(1 + (k % 2) as u32, k / 2)).await;
+    }
+    let st = wait_for(
+        &http,
+        rest,
+        "the nodes moved on past the settled batch",
+        |s| {
+            s.iter().all(|x| x.committed_requests >= 30)
+                && s.iter().all(|x| x.committed_seq == s[0].committed_seq)
+                && s.iter()
+                    .all(|x| x.l1.as_ref().is_some_and(|l| l.deposits_consumed == id))
+        },
+    )
+    .await;
+    assert!(st[0].committed_seq > settled);
+
+    // The tree under the verifier's last window, from node 1's records.
+    let tree: ff_node::node::ExitTreeJson = http
+        .get(format!("http://{}/v1/exit/{settled}", rest[0]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tree.exit_root,
+        eth_call_word(&http, &settlement, "exitRoot()", "").await
+    );
+    let total: u128 = tree
+        .entries
+        .iter()
+        .map(|e| e.available.parse::<u128>().unwrap() + e.locked.parse::<u128>().unwrap())
+        .sum();
+    assert_eq!(
+        total, 3_900,
+        "every unit the bridge holds for settled state"
+    );
+    let input = c.dir.join("exit.json");
+    let output = c.dir.join("exit-out.json");
+    std::fs::write(
+        &input,
+        json!({
+            "settlement": settlement,
+            "tree": tree,
+            "reclaim": [{"prev_head": prev_head, "id": id, "account": want["bob"],
+                "domain": 3, "amount": "700"}],
+            "consumed": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    hardhat_script(
+        "scripts/l1-exit-drill.js",
+        &[
+            ("FF_EXIT", &input.display().to_string()),
+            ("FF_EXIT_OUT", &output.display().to_string()),
+        ],
+    );
+    let got: Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+    assert_eq!(got["claimed"], "3900");
+    assert_eq!(got["reclaimed"], "700");
+    assert_eq!(got["reserves_after"], "0", "the bridge is emptied exactly");
+    eprintln!(
+        "Exit Mode at window {}: {} claims paid 3,900, 700 reclaimed, {} bad attempts refused",
+        got["exit_epoch"], got["claims"], got["refused"]
+    );
+    for n in nodes {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
+
 /// Node 0 proposes the window, a tampered copy is refused, every node signs the real one, and
 /// the script submits it. The verifier's state after it is in `dir/window-out.json`.
 async fn settle_one(
