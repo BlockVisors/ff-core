@@ -27,7 +27,8 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use k256::ecdsa::signature::{Signer, Verifier};
 use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -37,6 +38,23 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Messages queued for one peer while its link is down or slow; more are dropped (the protocol
 /// tolerates loss: view changes and sync requests recover).
 pub const SEND_QUEUE: usize = 4096;
+
+/// A message for a peer, and when the event loop queued it.
+pub type Outbound = (Wire, Instant);
+/// A message from a peer, and when its link decoded it.
+pub type Inbound = (u32, Wire, Instant);
+/// Where a node's link tasks record their timing.
+pub type LinkTimes = Arc<Mutex<crate::timing::LinkTiming>>;
+
+fn note(t: &LinkTimes, f: impl FnOnce(&mut crate::timing::LinkTiming)) {
+    if let Ok(mut g) = t.lock() {
+        f(&mut g);
+    }
+}
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
 /// The AEAD tag on every frame.
 pub const TAG: usize = 16;
 
@@ -120,6 +138,12 @@ impl Sealer {
     }
 
     pub async fn read(&mut self, s: &mut TcpStream) -> Result<Vec<u8>, LinkError> {
+        let (len, c) = Self::read_sealed(s).await?;
+        self.open(len, &c)
+    }
+
+    /// One sealed frame off the stream, not yet opened.
+    async fn read_sealed(s: &mut TcpStream) -> Result<(u32, Vec<u8>), LinkError> {
         let len = s.read_u32().await?;
         let n = len as usize;
         if !(TAG..=MAX_FRAME + TAG).contains(&n) {
@@ -127,7 +151,7 @@ impl Sealer {
         }
         let mut c = vec![0; n];
         s.read_exact(&mut c).await?;
-        self.open(len, &c)
+        Ok((len, c))
     }
 }
 
@@ -254,7 +278,8 @@ pub async fn serve(
     network: [u8; 32],
     key: SigningKey,
     peers: Vec<VerifyingKey>,
-    inbound: mpsc::Sender<(u32, Wire)>,
+    inbound: mpsc::Sender<Inbound>,
+    times: LinkTimes,
 ) {
     loop {
         let Ok((mut s, addr)) = listener.accept().await else {
@@ -263,6 +288,7 @@ pub async fn serve(
         let peers = peers.clone();
         let key = key.clone();
         let inbound = inbound.clone();
+        let times = times.clone();
         tokio::spawn(async move {
             let (from, mut link) = match accept_hello(&mut s, me, &network, &key, &peers).await {
                 Ok(f) => f,
@@ -272,7 +298,7 @@ pub async fn serve(
                 }
             };
             loop {
-                let frame = match link.read(&mut s).await {
+                let (len, sealed) = match Sealer::read_sealed(&mut s).await {
                     Ok(f) => f,
                     Err(LinkError::Io(_)) => return,
                     Err(e) => {
@@ -280,9 +306,19 @@ pub async fn serve(
                         return;
                     }
                 };
+                let t = Instant::now();
+                let frame = match link.open(len, &sealed) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("ff-node {me}: closing link from peer {from}: {e:?}");
+                        return;
+                    }
+                };
                 match codec::decode_wire(&frame) {
                     Ok(m) => {
-                        if inbound.send((from, m)).await.is_err() {
+                        let done = Instant::now();
+                        note(&times, |x| x.recv_decode.record(ns(done - t)));
+                        if inbound.send((from, m, done)).await.is_err() {
                             return;
                         }
                     }
@@ -298,6 +334,7 @@ pub async fn serve(
 
 /// Dials peer `to` at `addr` and writes every message from `rx`, reconnecting with backoff.
 /// A message whose write fails is lost; the protocol recovers it.
+#[allow(clippy::too_many_arguments)]
 pub async fn dial(
     me: u32,
     to: u32,
@@ -305,7 +342,8 @@ pub async fn dial(
     network: [u8; 32],
     key: SigningKey,
     peer: VerifyingKey,
-    mut rx: mpsc::Receiver<Wire>,
+    mut rx: mpsc::Receiver<Outbound>,
+    times: LinkTimes,
 ) {
     let mut backoff = Duration::from_millis(50);
     loop {
@@ -328,7 +366,8 @@ pub async fn dial(
             }
         };
         backoff = Duration::from_millis(50);
-        while let Some(m) = rx.recv().await {
+        while let Some((m, queued)) = rx.recv().await {
+            note(&times, |x| x.send_queue_wait.record(ns(queued.elapsed())));
             let mut failed = false;
             let parts = match m {
                 Wire::Msg(m) => codec::split_for_send(m)
@@ -338,14 +377,20 @@ pub async fn dial(
                 w => vec![w],
             };
             for part in parts {
-                if link
-                    .write(&mut s, &codec::encode_wire(&part))
-                    .await
-                    .is_err()
-                {
+                let t = Instant::now();
+                let Ok(f) = link.seal(&codec::encode_wire(&part)) else {
+                    failed = true;
+                    break;
+                };
+                let sealed = Instant::now();
+                if s.write_all(&f).await.is_err() {
                     failed = true;
                     break;
                 }
+                note(&times, |x| {
+                    x.send_encode.record(ns(sealed - t));
+                    x.send_write.record(ns(sealed.elapsed()));
+                });
             }
             if failed {
                 break;

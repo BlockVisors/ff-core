@@ -889,7 +889,8 @@ pub fn start_with(
     let me = cfg.id;
     let mut tasks = Vec::new();
 
-    let (in_tx, mut in_rx) = mpsc::channel::<(u32, crate::codec::Wire)>(net::SEND_QUEUE);
+    let (in_tx, mut in_rx) = mpsc::channel::<net::Inbound>(net::SEND_QUEUE);
+    let link_times: net::LinkTimes = Default::default();
     tasks.push(tokio::spawn(net::serve(
         peer_listener,
         me,
@@ -897,8 +898,9 @@ pub fn start_with(
         key.clone(),
         peers.clone(),
         in_tx,
+        link_times.clone(),
     )));
-    let mut out_tx: Vec<Option<mpsc::Sender<crate::codec::Wire>>> = Vec::new();
+    let mut out_tx: Vec<Option<mpsc::Sender<net::Outbound>>> = Vec::new();
     for (i, pc) in cfg.peers.iter().enumerate() {
         if i as u32 == me {
             out_tx.push(None);
@@ -914,6 +916,7 @@ pub fn start_with(
             key.clone(),
             peers[i],
             rx,
+            link_times.clone(),
         )));
     }
 
@@ -973,18 +976,22 @@ pub fn start_with(
         let mut arrived: std::collections::HashMap<[u8; 32], u64> = Default::default();
         loop {
             tokio::select! {
-                Some((from, w)) = in_rx.recv() => {
+                Some((from, w, decoded)) = in_rx.recv() => {
+                    timing.recv_loop_wait.record(elapsed_ns(decoded));
                     let m = match w {
                         crate::codec::Wire::Msg(m) => m,
                         crate::codec::Wire::WindowAsk(pi) => {
                             // Signed only if every public input matches this node's state.
                             if let Ok(sig) = replica.attest_window(&pi) {
                                 if let Some(Some(tx)) = out_tx.get(from as usize) {
-                                    let _ = tx.try_send(crate::codec::Wire::WindowSig {
-                                        window_id: pi.window_id,
-                                        pi_hash: pi.hash(),
-                                        sig,
-                                    });
+                                    let _ = tx.try_send((
+                                        crate::codec::Wire::WindowSig {
+                                            window_id: pi.window_id,
+                                            pi_hash: pi.hash(),
+                                            sig,
+                                        },
+                                        std::time::Instant::now(),
+                                    ));
                                 }
                             }
                             continue;
@@ -1028,7 +1035,21 @@ pub fn start_with(
                                 }
                             }
                         }
-                        replica.handle(now_ns(), from, m, &mut out)
+                        let kind = match &m {
+                            Msg::Propose { .. } => 0,
+                            Msg::Vote(_) => 1,
+                            Msg::PrepareQc(_) | Msg::CommitQc(_) => 2,
+                            _ => 3,
+                        };
+                        let t = std::time::Instant::now();
+                        replica.handle(now_ns(), from, m, &mut out);
+                        let took = elapsed_ns(t);
+                        match kind {
+                            0 => timing.handle_propose.record(took),
+                            1 => timing.handle_vote.record(took),
+                            2 => timing.handle_qc.record(took),
+                            _ => timing.handle_other.record(took),
+                        }
                     }
                 }
                 Some(ev) = feed_rx.recv() => match ev {
@@ -1117,7 +1138,10 @@ pub fn start_with(
                                 records: a.records() as u64,
                             }),
                             windows: driver.as_ref().map(|d| d.status.clone()),
-                            timing: timing.clone(),
+                            timing: crate::timing::TimingStatus {
+                                links: link_times.lock().map(|l| l.clone()).unwrap_or_default(),
+                                ..timing.clone()
+                            },
                         });
                     }
                 },
@@ -1175,7 +1199,7 @@ pub fn start_with(
                 d.step(&mut replica, now, &mut asks, &mut jobs);
                 for w in asks {
                     for tx in out_tx.iter().flatten() {
-                        let _ = tx.try_send(w.clone());
+                        let _ = tx.try_send((w.clone(), std::time::Instant::now()));
                     }
                 }
                 for j in jobs {
@@ -1197,7 +1221,10 @@ pub fn start_with(
                 }
                 if let Some(Some(tx)) = out_tx.get(to as usize) {
                     if tx
-                        .try_send(crate::codec::Wire::Checkpoint(Box::new(c.clone())))
+                        .try_send((
+                            crate::codec::Wire::Checkpoint(Box::new(c.clone())),
+                            std::time::Instant::now(),
+                        ))
                         .is_ok()
                     {
                         shipped.insert(to, (seq, std::time::Instant::now()));
@@ -1222,7 +1249,7 @@ fn continue_after_event(
     replica: &mut Replica,
     store: &mut Option<crate::store::Store>,
     out: &mut Vec<(To, Msg)>,
-    out_tx: &[Option<mpsc::Sender<crate::codec::Wire>>],
+    out_tx: &[Option<mpsc::Sender<net::Outbound>>],
     me: u32,
     safety: &mut ((u64, u64), u64),
     timing: &mut crate::timing::TimingStatus,
@@ -1255,7 +1282,7 @@ fn continue_after_event(
         let send = |p: usize, m: Msg| {
             if let Some(Some(tx)) = out_tx.get(p) {
                 // A full queue drops the message; the protocol recovers.
-                let _ = tx.try_send(crate::codec::Wire::Msg(m));
+                let _ = tx.try_send((crate::codec::Wire::Msg(m), std::time::Instant::now()));
             }
         };
         match to {

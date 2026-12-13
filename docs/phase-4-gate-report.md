@@ -1008,3 +1008,51 @@ Tests: 228 Rust tests pass and 9 are ignored by default (the Hardhat tests and t
 - **The safety write and the batch-log sync are still two separate syncs.** When both happen in one event they could share one. That is a possible next step, along with timing the ~4 ms of message passing.
 
 Tests: 232 Rust tests pass and 9 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
+
+## Follow-up: where the message passing goes (2026-12-13)
+
+**What changed.** The node's `timing` block now also times each peer message, from the moment the event loop queues it to the moment the replica on the other node has handled it. Nothing the node or the protocol decides reads these figures. The new stages:
+
+- **Send, queued until the link takes it:** the event loop queues a message for a peer, and that peer's link task picks it up.
+- **Send, encode and seal:** the codec, then ChaCha20-Poly1305.
+- **Send, socket write.**
+- **Receive, open and decode:** once all of a frame's bytes have arrived.
+- **Receive, decoded until the event loop takes it:** the wait in the inbound queue while the loop is busy with other work.
+- **Handle:** the replica handling one message on the event loop. This is split into a proposal, a vote, a prepare or commit certificate, and everything else.
+
+The time a frame spends in the kernel between the socket write and the read is not measured. Measuring it would need a timestamp on the wire.
+
+**Measurements (dev VM, not reference hardware).** These come from the same harness: fsync on, encrypted links, batches of up to 64. The figures are ranges over 4 runs of mean per stage, with the samples of all 4 nodes pooled.
+
+| Stage | One at a time | 100 req/s | 500 req/s | 2,000 req/s |
+|---|---|---|---|---|
+| End to end p50 | 4.2 to 4.7 ms | 4.8 to 5.0 ms | 6.5 to 6.8 ms | 9.8 to 10.2 ms |
+| Batch proposed to committed | 3.7 to 4.2 ms | 4.1 to 4.5 ms | 4.2 to 4.4 ms | 6.3 to 6.6 ms |
+| Send: queued until the link takes it | 57 to 65 µs | 66 to 72 µs | 78 to 81 µs | 119 to 125 µs |
+| Send: encode and seal | 8 to 9 µs | 8 to 9 µs | 8 to 9 µs | 12 to 13 µs |
+| Send: socket write | 10 to 11 µs | 10 to 12 µs | 7 to 8 µs | 7 to 8 µs |
+| Receive: open and decode | 5 to 6 µs | 6 µs | 5 µs | 8 µs |
+| Receive: decoded until the loop takes it | 199 to 227 µs | 208 to 222 µs | 247 to 257 µs | 320 to 331 µs |
+| Handle a proposal | 61 to 65 µs | 66 to 69 µs | 88 to 91 µs | 331 to 351 µs |
+| Handle a vote | 195 to 215 µs | 197 to 210 µs | 200 to 207 µs | 219 to 223 µs |
+| Handle a prepare or commit certificate | 342 to 365 µs | 344 to 366 µs | 344 to 359 µs | 374 to 385 µs |
+
+A probe on the same VM: one secp256k1 signature check takes 78 µs at p50, and one signature takes 41 µs.
+
+**What the numbers say.**
+- **The links themselves are cheap.** Encoding, encryption, the socket write, and opening and decoding together come to about 25 to 35 µs per message.
+- **The event loop is the bottleneck.** A message waits 0.2 to 0.33 ms after its link decodes it before the loop takes it, because the loop is busy handling other messages and writing to disk. Handling is the other large cost:
+  - A vote takes about 0.2 ms.
+  - A certificate takes about 0.35 ms. A certificate carries 3 signatures, so signature checks (about 80 µs each) account for about two thirds of that.
+  - A proposal mostly costs its execution.
+- **On one commit's path.** A batch passes through about five of these steps in turn: a follower handles the proposal, the leader handles prepare votes, a follower handles the prepare certificate, the leader handles commit votes, and a follower handles the commit certificate. Each step costs a loop wait plus its handling, roughly 0.3 to 0.6 ms. Add two safety writes, one disk write and execution, and that accounts for most of the 3.7 to 4.5 ms from proposed to committed at low load. The rest is the kernel and task wake-ups.
+
+**Open items.**
+- **The figures are dev-VM measurements, not targets met.**
+- **Possible next steps.** These follow from the numbers above:
+  - Check signatures off the event loop, in parallel. This includes the 3 in each certificate.
+  - Skip re-checking certificate signatures that this node has already checked as votes.
+  - Find the other ~120 µs in each vote and certificate beyond the signature checks.
+- **Kernel transit is not measured.** It needs a timestamp in the frame, which is a wire-format change.
+
+Tests: 232 Rust tests pass and 9 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
