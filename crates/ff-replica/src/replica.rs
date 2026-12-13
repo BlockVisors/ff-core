@@ -264,6 +264,10 @@ pub struct Replica {
     l1: Option<std::sync::Arc<dyn crate::bridge::L1View>>,
     /// Signed requests whose digests a client queued (or may queue) for forced inclusion.
     forced_held: BTreeMap<[u8; 32], SignedRequest>,
+    /// Wall time of each batch body this replica executed, `(as leader, ns)`, oldest first,
+    /// for the node to drain into its timing figures; at most [`EXEC_TIMES_MAX`] are kept.
+    /// Observation only: nothing the protocol decides reads it.
+    pub exec_times: Vec<(bool, u64)>,
     /// Ops keys that sign governed config records; `None`: no records accepted.
     ops: Option<crate::config::OpsKeys>,
     /// Signed config records offered to this replica, by proposal id, until consumed.
@@ -350,6 +354,8 @@ pub fn verdict_with(
 
 /// Forced requests a replica holds at most.
 pub const FORCED_HELD_MAX: usize = 4_096;
+/// Execution times a replica keeps until its node drains them.
+pub const EXEC_TIMES_MAX: usize = 4_096;
 
 pub fn quorum(n: u32) -> usize {
     (2 * ((n - 1) / 3) + 1) as usize
@@ -393,6 +399,7 @@ impl Replica {
             attestor: None,
             l1: None,
             forced_held: BTreeMap::new(),
+            exec_times: Vec::new(),
             ops: None,
             config_held: BTreeMap::new(),
             engine,
@@ -523,7 +530,22 @@ impl Replica {
     }
 
     fn execute(&mut self, body: &BatchBody, batch_time_ns: u64) -> Vec<Outcome> {
-        crate::bridge::execute_body(&mut self.engine, body, batch_time_ns, self.memo.as_deref())
+        let t = std::time::Instant::now();
+        let o = crate::bridge::execute_body(
+            &mut self.engine,
+            body,
+            batch_time_ns,
+            self.memo.as_deref(),
+        );
+        self.note_exec(false, t);
+        o
+    }
+
+    fn note_exec(&mut self, leader: bool, t: std::time::Instant) {
+        if self.exec_times.len() < EXEC_TIMES_MAX {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.exec_times.push((leader, ns));
+        }
     }
 
     /// Sets the replica's view of the L1 bridge. Without one it proposes no deposits and
@@ -739,12 +761,14 @@ impl Replica {
         };
         let mark = self.engine.journal.producer_idx();
         let first_seq_no = mark;
+        let t = std::time::Instant::now();
         let (outcomes, verdicts) = crate::bridge::execute_body_with_verdicts(
             &mut self.engine,
             &body,
             batch_time,
             self.memo.as_deref(),
         );
+        self.note_exec(true, t);
         for (f, v) in body.forced.iter_mut().zip(verdicts) {
             f.verdict = v;
         }
@@ -1110,12 +1134,14 @@ impl Replica {
         }
         let mark = self.engine.journal.producer_idx();
         // Re-verifies every signature (D2).
+        let t = std::time::Instant::now();
         let (outcomes, verdicts) = crate::bridge::execute_body_with_verdicts(
             &mut self.engine,
             &body,
             header.batch_time_ns,
             self.memo.as_deref(),
         );
+        self.note_exec(false, t);
         let rc = self
             .engine
             .result_commitment(mark, self.engine.journal.producer_idx());
