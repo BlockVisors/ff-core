@@ -110,6 +110,31 @@ pub struct TimingStatus {
     pub disk_write: Stage,
     /// Writing the view, votes and lock before a vote leaves.
     pub safety_write: Stage,
+    /// The replica handling one peer message on the event loop, by kind: a proposal
+    /// (verifying and executing it, then voting), a vote, a quorum certificate (prepare or
+    /// commit), and everything else.
+    pub handle_propose: Stage,
+    pub handle_vote: Stage,
+    pub handle_qc: Stage,
+    pub handle_other: Stage,
+    /// A peer message decoded by its link until the event loop takes it.
+    pub recv_loop_wait: Stage,
+    /// The peer links' own work.
+    pub links: LinkTiming,
+}
+
+/// Time spent in this node's peer links, per frame (a message split for sending counts once
+/// per frame on the sending side).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkTiming {
+    /// Queued by the event loop until the link to that peer takes it.
+    pub send_queue_wait: Stage,
+    /// Encoding and sealing a frame.
+    pub send_encode: Stage,
+    /// Writing a sealed frame to the socket.
+    pub send_write: Stage,
+    /// Opening and decoding a frame once all its bytes have arrived.
+    pub recv_decode: Stage,
 }
 
 #[cfg(test)]

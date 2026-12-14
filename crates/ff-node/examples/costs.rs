@@ -240,6 +240,21 @@ async fn main() {
         println!();
     }
 
+    // One replica signature check (a vote; a commit certificate carries 2f+1 of them).
+    {
+        use k256::ecdsa::signature::{Signer, Verifier};
+        let sk = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let vk = *sk.verifying_key();
+        let msg = [0x42u8; 120];
+        let sig: k256::ecdsa::Signature = sk.sign(&msg);
+        time(200, || assert!(vk.verify(&msg, &sig).is_ok()))
+            .line("replica signature verify (secp256k1 ECDSA)");
+        time(200, || {
+            let _: k256::ecdsa::Signature = sk.sign(&msg);
+        })
+        .line("replica signature sign (secp256k1 ECDSA)");
+    }
+
     // Safety state and log: the two fsyncs on the vote and commit paths.
     let mut store =
         ff_node::store::Store::open(&dir.join("store"), [1; 32], 0, |_| Ok(())).unwrap();

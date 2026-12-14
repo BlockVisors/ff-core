@@ -1957,13 +1957,22 @@ async fn statuses(http: &reqwest::Client, all: &[SocketAddr]) -> Vec<Status> {
 fn print_stages(before: &[Status], after: &[Status]) {
     use ff_node::timing::{Stage, TimingStatus};
     type Pick = fn(&TimingStatus) -> &Stage;
-    let pick: [(&str, Pick); 6] = [
+    let pick: [(&str, Pick); 15] = [
         ("waiting for a batch", |t| &t.queue_wait),
         ("batch proposed -> committed", |t| &t.propose_to_commit),
         ("execute as leader", |t| &t.execute_leader),
         ("execute as follower", |t| &t.execute_follower),
         ("disk write + fsync", |t| &t.disk_write),
         ("safety state write", |t| &t.safety_write),
+        ("handle: proposal", |t| &t.handle_propose),
+        ("handle: vote", |t| &t.handle_vote),
+        ("handle: prepare/commit QC", |t| &t.handle_qc),
+        ("handle: other", |t| &t.handle_other),
+        ("send: queued -> link takes", |t| &t.links.send_queue_wait),
+        ("send: encode + seal", |t| &t.links.send_encode),
+        ("send: socket write", |t| &t.links.send_write),
+        ("recv: open + decode", |t| &t.links.recv_decode),
+        ("recv: decoded -> loop takes", |t| &t.recv_loop_wait),
     ];
     for (name, f) in pick {
         let mut pooled = Stage::default();
