@@ -866,7 +866,16 @@ impl Replica {
                 self.safety_gen += 1;
             }
         }
-        Some(Vote::sign(phase, header, self.id, &self.key))
+        let v = Vote::sign(phase, header, self.id, &self.key);
+        if let Some(m) = &self.memo {
+            m.own_vote(&v);
+        }
+        Some(v)
+    }
+
+    /// The replicas' public keys, in replica order.
+    pub fn peer_keys(&self) -> &[VerifyingKey] {
+        &self.peers
     }
 
     /// What this replica must remember across a crash so that it never contradicts itself:

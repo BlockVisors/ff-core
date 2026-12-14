@@ -272,6 +272,7 @@ pub async fn dial_hello(
 
 /// Accepts peer connections forever; every message read goes to `inbound` as `(from, msg)`.
 /// A connection that fails the handshake, or sends a frame that does not decode, is closed.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     me: u32,
@@ -280,6 +281,7 @@ pub async fn serve(
     peers: Vec<VerifyingKey>,
     inbound: mpsc::Sender<Inbound>,
     times: LinkTimes,
+    memo: Arc<ff_replica::memo::VerifyMemo>,
 ) {
     loop {
         let Ok((mut s, addr)) = listener.accept().await else {
@@ -289,6 +291,7 @@ pub async fn serve(
         let key = key.clone();
         let inbound = inbound.clone();
         let times = times.clone();
+        let memo = memo.clone();
         tokio::spawn(async move {
             let (from, mut link) = match accept_hello(&mut s, me, &network, &key, &peers).await {
                 Ok(f) => f,
@@ -316,8 +319,16 @@ pub async fn serve(
                 };
                 match codec::decode_wire(&frame) {
                     Ok(m) => {
+                        let decoded = Instant::now();
+                        note(&times, |x| x.recv_decode.record(ns(decoded - t)));
+                        // Signatures the replica will check, checked here first on worker
+                        // threads (several at once); the replica finds the results in the memo.
+                        let m = match prefill(&memo, &peers, m).await {
+                            Some(m) => m,
+                            None => return,
+                        };
                         let done = Instant::now();
-                        note(&times, |x| x.recv_decode.record(ns(done - t)));
+                        note(&times, |x| x.recv_verify.record(ns(done - decoded)));
                         if inbound.send((from, m, done)).await.is_err() {
                             return;
                         }
@@ -330,6 +341,42 @@ pub async fn serve(
             }
         });
     }
+}
+
+/// Checks the signatures in `m` that the replica will check (a vote, a certificate's votes,
+/// a proposal's requests) into `memo`, off the async workers. Each link checks its own
+/// messages, so messages from different peers are checked at the same time; one message's
+/// checks run on one thread (splitting them over threads was slower on a 4-vCPU dev VM
+/// running 4 nodes, and requests are mostly checked already when clients submit them). Returns `m`; `None` only if
+/// the blocking pool is gone (the node is stopping).
+async fn prefill(
+    memo: &Arc<ff_replica::memo::VerifyMemo>,
+    peers: &[VerifyingKey],
+    m: Wire,
+) -> Option<Wire> {
+    use ff_replica::Msg;
+    let busy = match &m {
+        Wire::Msg(Msg::Vote(_) | Msg::PrepareQc(_) | Msg::CommitQc(_)) => true,
+        Wire::Msg(Msg::Propose { body, .. }) => !body.requests.is_empty(),
+        _ => false,
+    };
+    if !busy {
+        return Some(m);
+    }
+    let (memo, peers) = (memo.clone(), peers.to_vec());
+    tokio::task::spawn_blocking(move || {
+        match &m {
+            Wire::Msg(Msg::Vote(v)) => memo.prefill_votes(std::slice::from_ref(v), &peers, 1),
+            Wire::Msg(Msg::PrepareQc(q) | Msg::CommitQc(q)) => {
+                memo.prefill_votes(&q.votes, &peers, 1)
+            }
+            Wire::Msg(Msg::Propose { body, .. }) => memo.prefill_requests(&body.requests, 1),
+            _ => {}
+        }
+        m
+    })
+    .await
+    .ok()
 }
 
 /// Dials peer `to` at `addr` and writes every message from `rx`, reconnecting with backoff.

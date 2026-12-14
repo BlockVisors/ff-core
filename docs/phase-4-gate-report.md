@@ -1056,3 +1056,41 @@ A probe on the same VM: one secp256k1 signature check takes 78 µs at p50, and o
 - **Kernel transit is not measured.** It needs a timestamp in the frame, which is a wire-format change.
 
 Tests: 232 Rust tests pass and 9 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
+
+## Follow-up: signature checks off the event loop (2026-12-14)
+
+**What changed.** The last step showed that each node's event loop spent most of its time checking signatures. Those checks now happen before a message reaches the loop, and a node no longer re-checks its own votes.
+
+- **In the links.** As a vote, a certificate or a proposal arrives, its link checks the signatures it carries on a blocking-pool thread, then hands the message on. These are the vote's signature, the certificate's votes, and the requests' signatures. The results go into a per-node memo, which is the same `VerifyMemo` the simulator uses, and the replica on the loop finds them there. Each link checks its own messages, so messages from different peers are checked at the same time.
+- **In the API.** A submitted request's signature was already checked when the node admitted it. That result now goes into the memo, so executing the batch does not check it again. Clients post to every node, so every node has usually checked a request before any proposal carries it.
+- **Own votes.** A replica records each vote it signs as valid. A certificate that carries its own vote is not checked against that vote again. On a follower, that saves one of the three checks in each certificate.
+- **The memo cannot change an outcome.** It is keyed by everything a check reads, and a hit returns exactly what the check returned. The replica still checks anything it does not find there.
+- **Status.** The link timing gains `recv_verify`, the time each message spends in these checks.
+
+**One thread per message.** Splitting one certificate's checks over several threads was tried. It was slower on this dev VM: on 4 vCPUs running 4 nodes, the threads compete with the other nodes' work. In one run with that split, a commit took about 4.4 ms from proposed to committed, and with one thread per message it took about 3.0 ms. On reference hardware, with one node per machine, splitting may pay off. It needs measuring there.
+
+**Measurements (dev VM, not reference hardware).** These come from the same harness. The figures are ranges over 4 runs, against the 4 runs of the last step.
+
+| Stage (mean) | One at a time | 100 req/s | 500 req/s | 2,000 req/s |
+|---|---|---|---|---|
+| End to end p50, before → after | 4.2–4.7 → 3.6–4.6 ms | 4.8–5.0 → 4.3–4.5 ms | 6.5–6.8 → 5.7–6.8 ms | 9.8–10.2 → 7.2–8.7 ms |
+| Proposed to committed | 3.7–4.2 → 3.5–4.4 ms | 4.1–4.5 → 3.8–4.2 ms | 4.2–4.4 → 3.9–4.6 ms | 6.3–6.6 → 5.2–6.2 ms |
+| Handle a vote (loop) | 195–215 → 25–33 µs | 197–210 → 27–29 µs | 200–207 → 29–34 µs | 219–223 → 39–45 µs |
+| Handle a certificate (loop) | 342–365 → 66–78 µs | 344–366 → 70–75 µs | 344–359 → 75–88 µs | 374–385 → 107–124 µs |
+| Execute a batch (leader) | 59–65 → 3–4 µs | 60–67 → 3–4 µs | 106–113 → 3–5 µs | 611–649 → 8–11 µs |
+| Decoded until the loop takes it | 199–227 → 98–124 µs | 208–222 → 98–108 µs | 247–257 → 128–152 µs | 320–331 → 204–241 µs |
+| Signature checks in the link (new) | 215–281 µs | 238–260 µs | 231–284 µs | 257–308 µs |
+
+**What the numbers say.**
+- **The event loop is much freer.** On the loop, a vote now takes about a seventh of its old time and a certificate about a fifth. Executing a batch no longer checks request signatures, so a full batch at 2,000 req/s executes in about 10 µs instead of about 0.63 ms. Messages wait up to half as long for the loop.
+- **Latency improves most under load.** The median at 2,000 req/s fell from about 10 ms to 7.2 to 8.7 ms. At low load the gain is within run-to-run noise. The checks still sit on each message's path; they have moved off the loop, but they have not gone away.
+- **The checks cost more in the link than inline.** At 0.22 to 0.31 ms per message, they take longer than a signature check alone (78 µs). The gap is the hand-off to the blocking pool and contention for the VM's 4 vCPUs. Reference hardware will show how much of it is the VM.
+
+**Open items.**
+- **The figures are dev-VM measurements, not targets met.** The one-thread choice needs a rerun on reference hardware.
+- **Possible next steps.**
+  - Batch-verify the votes in a certificate.
+  - Use a signature scheme with aggregation, so a certificate carries one check instead of three. This is a protocol change.
+  - Find the remaining loop cost of a certificate beyond its signature checks.
+
+Tests: 233 Rust tests pass and 9 are ignored by default. A new memo test covers prefilled and own votes, a forged vote, and a vote checked against the wrong key. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.

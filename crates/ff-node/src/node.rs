@@ -816,6 +816,9 @@ pub fn start_with(
         engine,
     );
     replica.set_ops_keys(ops.clone());
+    // Signature checks done off the event loop (links, API) land here for the replica.
+    let memo = std::sync::Arc::new(ff_replica::memo::VerifyMemo::default());
+    replica.set_verify_memo(memo.clone());
     // Before the replay from disk, so replayed batches are on record too.
     if let Some(a) = attestor {
         replica.set_attestor(a);
@@ -899,6 +902,7 @@ pub fn start_with(
         peers.clone(),
         in_tx,
         link_times.clone(),
+        memo.clone(),
     )));
     let mut out_tx: Vec<Option<mpsc::Sender<net::Outbound>>> = Vec::new();
     for (i, pc) in cfg.peers.iter().enumerate() {
@@ -954,7 +958,7 @@ pub fn start_with(
         }
     };
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(1024);
-    tasks.push(tokio::spawn(api_serve(api_listener, cmd_tx)));
+    tasks.push(tokio::spawn(api_serve(api_listener, cmd_tx, memo)));
 
     tasks.push(tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(1));
@@ -1411,7 +1415,29 @@ async fn feed_loop(
     }
 }
 
-async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
+#[derive(Clone)]
+struct ApiState {
+    cmd: mpsc::Sender<Cmd>,
+    memo: std::sync::Arc<ff_replica::memo::VerifyMemo>,
+}
+
+impl axum::extract::FromRef<ApiState> for mpsc::Sender<Cmd> {
+    fn from_ref(s: &ApiState) -> Self {
+        s.cmd.clone()
+    }
+}
+
+impl axum::extract::FromRef<ApiState> for std::sync::Arc<ff_replica::memo::VerifyMemo> {
+    fn from_ref(s: &ApiState) -> Self {
+        s.memo.clone()
+    }
+}
+
+async fn api_serve(
+    listener: TcpListener,
+    cmd: mpsc::Sender<Cmd>,
+    memo: std::sync::Arc<ff_replica::memo::VerifyMemo>,
+) {
     use axum::{
         body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing, Json,
         Router,
@@ -1426,11 +1452,16 @@ async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
-    async fn submit(State(cmd): State<mpsc::Sender<Cmd>>, body: Bytes) -> axum::response::Response {
+    async fn submit(
+        State(cmd): State<mpsc::Sender<Cmd>>,
+        State(memo): State<std::sync::Arc<ff_replica::memo::VerifyMemo>>,
+        body: Bytes,
+    ) -> axum::response::Response {
         let Some(r) = decode_signed_request(&body) else {
             return (StatusCode::BAD_REQUEST, "malformed request").into_response();
         };
-        if !r.verify() {
+        // Checked here, off the event loop; the replica finds the result when it executes.
+        if !memo.request(&r) {
             return (StatusCode::BAD_REQUEST, "bad signature").into_response();
         }
         let (tx, rx) = oneshot::channel();
@@ -1560,7 +1591,7 @@ async fn api_serve(listener: TcpListener, cmd: mpsc::Sender<Cmd>) {
             "/v1/requests",
             routing::post(submit).layer(axum::extract::DefaultBodyLimit::max(SIGNED_REQUEST_BYTES)),
         )
-        .with_state(cmd);
+        .with_state(ApiState { cmd, memo });
     let _ = axum::serve(listener, app).await;
 }
 

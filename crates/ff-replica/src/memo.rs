@@ -1,4 +1,4 @@
-//! Signature-verification memo for the simulation harness (P5-5).
+//! Signature-verification memo for the simulation harness (P5-5), and for each node.
 //!
 //! In the soak, four replicas, a follower and the shadow executions run in one process, and
 //! each verifies the same request and vote signatures again: request (ed25519) and vote
@@ -15,7 +15,15 @@
 //! the voter's public key, so one memo serves only replicas that share one peer-key set (one
 //! simulated neighborhood). Memory is bounded: two generations of at most `GEN_MAX` entries;
 //! an entry that has aged out is simply checked again.
+//!
+//! A node keeps its own memo, for its own peer keys. Its links check the signatures in a vote,
+//! a certificate or a proposal's requests as the message arrives, on blocking-pool threads
+//! (each link its own messages, so different peers' at the same time), before the event loop
+//! takes it; its API checks a submitted request's signature
+//! as it admits it. The replica on the event loop then finds the results. A replica also
+//! records its own votes, so a certificate holding them is not checked against them again.
 
+use crate::msg::Vote;
 use ff_wire::SignedRequest;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -77,6 +85,46 @@ impl VerifyMemo {
         self.check(Self::request_key(r), || r.verify())
     }
 
+    pub fn vote_key(v: &Vote) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ff-memo/vote");
+        h.update(Vote::message(
+            v.phase,
+            v.epoch,
+            v.batch_seq,
+            &v.header_hash,
+            &v.result_commitment,
+            &v.batch_chain_commitment,
+            v.voter,
+        ));
+        h.update(&v.sig);
+        h.finalize().into()
+    }
+
+    /// Records a vote this replica signed itself: checking it would return true.
+    pub fn own_vote(&self, v: &Vote) {
+        self.put(Self::vote_key(v), true);
+    }
+
+    /// Verify `votes` against `keys`, each not yet in the memo on its own thread (up to
+    /// `threads`), and store the results, so later checks hit.
+    pub fn prefill_votes(
+        &self,
+        votes: &[Vote],
+        keys: &[k256::ecdsa::VerifyingKey],
+        threads: usize,
+    ) {
+        let todo: Vec<(&Vote, [u8; 32])> = votes
+            .iter()
+            .map(|v| (v, Self::vote_key(v)))
+            .filter(|(_, k)| self.get(k).is_none())
+            .collect();
+        let results = run_on(&todo, threads, |v| v.verify(keys));
+        for (k, v) in results {
+            self.put(k, v);
+        }
+    }
+
     /// Verify `rs` on up to `threads` threads and store the results, so later checks hit.
     pub fn prefill_requests(&self, rs: &[SignedRequest], threads: usize) {
         let todo: Vec<(&SignedRequest, [u8; 32])> = rs
@@ -84,30 +132,37 @@ impl VerifyMemo {
             .map(|r| (r, Self::request_key(r)))
             .filter(|(_, k)| self.get(k).is_none())
             .collect();
-        if todo.is_empty() {
-            return;
-        }
-        let threads = threads.clamp(1, todo.len());
-        let chunk = todo.len().div_ceil(threads);
-        let results: Vec<([u8; 32], bool)> = if threads == 1 {
-            todo.iter().map(|(r, k)| (*k, r.verify())).collect()
-        } else {
-            std::thread::scope(|s| {
-                let hs: Vec<_> = todo
-                    .chunks(chunk)
-                    .map(|c| {
-                        s.spawn(move || c.iter().map(|(r, k)| (*k, r.verify())).collect::<Vec<_>>())
-                    })
-                    .collect();
-                hs.into_iter()
-                    .flat_map(|h| h.join().expect("verify worker"))
-                    .collect()
-            })
-        };
+        let results = run_on(&todo, threads, |r| r.verify());
         for (k, v) in results {
             self.put(k, v);
         }
     }
+}
+
+/// `check` on each item, split over up to `threads` scoped threads (one: on this thread).
+fn run_on<T: Sync>(
+    todo: &[(&T, [u8; 32])],
+    threads: usize,
+    check: impl Fn(&T) -> bool + Sync,
+) -> Vec<([u8; 32], bool)> {
+    if todo.is_empty() {
+        return Vec::new();
+    }
+    let threads = threads.clamp(1, todo.len());
+    if threads == 1 {
+        return todo.iter().map(|(x, k)| (*k, check(x))).collect();
+    }
+    let chunk = todo.len().div_ceil(threads);
+    let check = &check;
+    std::thread::scope(|s| {
+        let hs: Vec<_> = todo
+            .chunks(chunk)
+            .map(|c| s.spawn(move || c.iter().map(|(x, k)| (*k, check(x))).collect::<Vec<_>>()))
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().expect("verify worker"))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -172,5 +227,59 @@ mod tests {
         }
         let g = m.g.lock().unwrap();
         assert!(g.cur.len() <= GEN_MAX && g.prev.len() <= GEN_MAX);
+    }
+
+    #[test]
+    fn prefilled_votes_and_own_votes_give_what_the_check_gives() {
+        use crate::msg::{BatchHeader, Phase, Qc};
+        // ff:synthetic-begin: synthetic replica keys.
+        let keys: Vec<k256::ecdsa::SigningKey> = (1..=4u8)
+            .map(|i| k256::ecdsa::SigningKey::from_slice(&[i; 32]).unwrap())
+            .collect();
+        // ff:synthetic-end
+        let peers: Vec<_> = keys.iter().map(|k| *k.verifying_key()).collect();
+        let h = BatchHeader {
+            epoch: 2,
+            batch_seq: 9,
+            prev_header_hash: [1; 32],
+            first_seq_no: 0,
+            request_count: 0,
+            batch_time_ns: 5,
+            state_machine_version: 1,
+            requests_hash: [2; 32],
+            result_commitment: [3; 32],
+            batch_chain_commitment: [4; 32],
+            neighbor_refs: vec![],
+        };
+        let votes: Vec<_> = (0..3u32)
+            .map(|i| crate::msg::Vote::sign(Phase::Prepare, &h, i, &keys[i as usize]))
+            .collect();
+        let mut forged = votes[2].clone();
+        forged.sig[5] ^= 1;
+        let qc = |vs: Vec<crate::msg::Vote>| Qc {
+            phase: Phase::Prepare,
+            epoch: 2,
+            batch_seq: 9,
+            header_hash: h.hash(),
+            votes: vs,
+        };
+        let good = qc(votes.clone());
+        let bad = qc(vec![votes[0].clone(), votes[1].clone(), forged.clone()]);
+
+        let m = VerifyMemo::default();
+        m.own_vote(&votes[0]);
+        m.prefill_votes(&bad.votes, &peers, 2);
+        // The own vote was not checked again; the others were, once each.
+        assert_eq!(m.get(&VerifyMemo::vote_key(&votes[0])), Some(true));
+        assert_eq!(m.get(&VerifyMemo::vote_key(&votes[1])), Some(true));
+        assert_eq!(m.get(&VerifyMemo::vote_key(&forged)), Some(false));
+        // Through the memo, each certificate checks out exactly as it does without it.
+        assert!(good.verify(&peers, 3) && good.verify_with(&peers, 3, Some(&m)));
+        assert!(!bad.verify(&peers, 3) && !bad.verify_with(&peers, 3, Some(&m)));
+        // A vote checked against the wrong voter's key is refused either way.
+        let mut wrong = votes[1].clone();
+        wrong.voter = 3;
+        m.prefill_votes(std::slice::from_ref(&wrong), &peers, 1);
+        assert!(!wrong.verify(&peers) && !wrong.verify_with(&peers, Some(&m)));
     }
 }
