@@ -382,22 +382,12 @@ async fn prefill(
 /// A message that waited this long for its link is dropped instead of sent.
 pub const STALE_AFTER: Duration = Duration::from_secs(2);
 
-/// Drops every message queued for a peer this node cannot reach.
-fn drop_queued(rx: &mut mpsc::Receiver<Outbound>, times: &LinkTimes) {
-    let mut n = 0;
-    while rx.try_recv().is_ok() {
-        n += 1;
-    }
-    if n > 0 {
-        note(times, |x| x.dropped += n);
-    }
-}
-
 /// Dials peer `to` at `addr` and writes every message from `rx`, reconnecting with backoff.
-/// A message whose write fails is lost; the protocol recovers it. So are the messages queued
-/// while the peer cannot be reached, and any message that waited [`STALE_AFTER`]: they are
-/// dropped rather than held (a peer that comes back would otherwise get thousands of stale
-/// proposals and votes before anything current, and the queue holds every one in memory).
+/// A message whose write fails is lost; the protocol recovers it. A message that waited
+/// [`STALE_AFTER`] for its link (the peer was down, or the link is that far behind) is dropped
+/// unsent: a peer that comes back would otherwise get thousands of stale proposals and votes
+/// before anything current. Messages queued while a peer is briefly unreachable, as when the
+/// nodes of a cluster start one after another, are still delivered once it connects.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial(
     me: u32,
@@ -414,7 +404,6 @@ pub async fn dial(
         let mut s = match TcpStream::connect(&addr).await {
             Ok(s) => s,
             Err(_) => {
-                drop_queued(&mut rx, &times);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
                 continue;
@@ -425,7 +414,6 @@ pub async fn dial(
             Ok(l) => l,
             Err(e) => {
                 eprintln!("ff-node {me}: handshake with peer {to} failed: {e:?}");
-                drop_queued(&mut rx, &times);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
                 continue;

@@ -1112,11 +1112,8 @@ The first runs found two faults, both on restart. Both are fixed here.
   - A sync response now carries at most 64 batches (`SYNC_BATCHES_MAX`, the same as the disk path), and the requester asks again for more.
   - A replica does not ask the same peer for the same batches again within 50 ms (`SYNC_ASK_EVERY_NS`, on the replica's own clock).
   - After the fix, the same restart added about 18 MB, and the node caught up in about 1 s.
-- **Links queued everything for a peer that was down.** Each link held up to 4,096 messages for an unreachable peer. When the peer came back, the link sent them all, stale, before anything current. The fixes:
-  - A link now drops what is queued while it cannot connect.
-  - On any link, a message that has waited 2 s (`STALE_AFTER`) is dropped unsent.
-  - The protocol already recovers lost messages, as it does when a full queue drops one.
-  - The link timing gains a `dropped` count.
+- **Links queued everything for a peer that was down.** Each link held up to 4,096 messages for an unreachable peer. When the peer came back, the link sent them all, stale, before anything current. A link now drops unsent any message that has waited 2 s (`STALE_AFTER`). The protocol already recovers lost messages, as it does when a full queue drops one. The link timing gains a `dropped` count.
+  - **A first version also dropped everything queued while a link could not connect.** CI caught a stall with it. The nodes start one after another, so a proposal and the votes for it were dropped before every peer was up. The only pending work was the governed config records, and the replica does not count those as waiting. So no node timed out into a new view, and nothing committed for 60 s. Messages queued during a short outage are now delivered again. The 4-node cluster tests then ran 40 times in a row with no failure.
 
 **The soak (dev VM, not reference hardware).** It ran 4 nodes at 300 req/s for 16 minutes, with a restart every minute: 15 in all, 7 of them the leader.
 
@@ -1142,8 +1139,9 @@ The first runs found two faults, both on restart. Both are fixed here.
 - The 4-node cluster tests ran 30 times in a row.
 
 **Open items.**
+- **A liveness gap the CI stall showed.** A replica holding only governed config records, with an empty mempool and no batch in flight, does not count itself as waiting. If every message of a round is lost, no view change starts, and that work waits until a client request arrives. Counting held records as waiting is a protocol change and needs its own simulator runs.
 - **The soak does not yet prove that no accepted request was lost.** The test counts committed requests per node since its last start. A node that installs a checkpoint skips the batches before it, so these counts cannot be compared with what was sent. Checking every request's digest against the committed batches would settle it.
 - **Memory over hours.** A run of an hour or more would show whether the last minutes' slow growth levels off.
 - **The figures are dev-VM measurements, not targets met.**
 
-Tests: 233 Rust tests pass and 10 are ignored by default (the Hardhat tests, the latency harness and the soak). 34 Hardhat contract tests and 9 TypeScript SDK tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+Tests: 233 Rust tests pass and 10 are ignored by default (the Hardhat tests, the latency harness and the soak). 34 Hardhat contract tests and 9 TypeScript SDK tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 40 times in a row after the link change. A 2-minute soak with 5 restarts passed after it: memory peaked at 197 MiB, and the longest commit gap was 1.45 s, on the node that had just restarted. No contract code changed.
