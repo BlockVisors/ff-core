@@ -268,6 +268,8 @@ pub struct Replica {
     /// for the node to drain into its timing figures; at most [`EXEC_TIMES_MAX`] are kept.
     /// Observation only: nothing the protocol decides reads it.
     pub exec_times: Vec<(bool, u64)>,
+    /// The last sync request this replica sent on seeing it was behind: (to, have_seq, when).
+    last_sync_ask: Option<(u32, u64, u64)>,
     /// Ops keys that sign governed config records; `None`: no records accepted.
     ops: Option<crate::config::OpsKeys>,
     /// Signed config records offered to this replica, by proposal id, until consumed.
@@ -354,6 +356,10 @@ pub fn verdict_with(
 
 /// Forced requests a replica holds at most.
 pub const FORCED_HELD_MAX: usize = 4_096;
+/// Committed batches one sync response carries, at most; the requester asks again for more.
+pub const SYNC_BATCHES_MAX: usize = 64;
+/// A replica asks a peer for the same batches again no sooner than this.
+pub const SYNC_ASK_EVERY_NS: u64 = 50_000_000;
 /// Execution times a replica keeps until its node drains them.
 pub const EXEC_TIMES_MAX: usize = 4_096;
 
@@ -400,6 +406,7 @@ impl Replica {
             l1: None,
             forced_held: BTreeMap::new(),
             exec_times: Vec::new(),
+            last_sync_ask: None,
             ops: None,
             config_held: BTreeMap::new(),
             engine,
@@ -1058,13 +1065,7 @@ impl Replica {
             return;
         }
         if header.batch_seq > self.committed_seq() + 1 {
-            out.push((
-                To::One(from),
-                Msg::SyncRequest {
-                    from: self.id,
-                    have_seq: self.committed_seq(),
-                },
-            ));
+            self.ask_sync(from, out);
             return;
         }
         if header.batch_seq <= self.committed_seq() {
@@ -1270,13 +1271,7 @@ impl Replica {
                 .is_some_and(|s| s.header.hash() == qc.header_hash);
         if !ready {
             self.revert_spec();
-            out.push((
-                To::One(from),
-                Msg::SyncRequest {
-                    from: self.id,
-                    have_seq: self.committed_seq(),
-                },
-            ));
+            self.ask_sync(from, out);
             return;
         }
         let s = self.spec.take().expect("spec");
@@ -1476,12 +1471,36 @@ impl Replica {
         }
     }
 
+    /// Asks `to` for the batches after this replica's last committed one, unless it asked the
+    /// same peer for the same batches within [`SYNC_ASK_EVERY_NS`]. A replica behind sees a
+    /// proposal and a certificate for every batch it is missing; without this it would ask
+    /// again on each one while the first answer is still on its way.
+    fn ask_sync(&mut self, to: u32, out: &mut Vec<(To, Msg)>) {
+        let have_seq = self.committed_seq();
+        let now = self.now_hint;
+        if let Some((t, h, at)) = self.last_sync_ask {
+            if t == to && h == have_seq && now < at.saturating_add(SYNC_ASK_EVERY_NS) {
+                return;
+            }
+        }
+        self.last_sync_ask = Some((to, have_seq, now));
+        out.push((
+            To::One(to),
+            Msg::SyncRequest {
+                from: self.id,
+                have_seq,
+            },
+        ));
+    }
+
     fn on_sync_request(&mut self, from: u32, have_seq: u64, out: &mut Vec<(To, Msg)>) {
         if have_seq >= self.log_base {
+            // At most SYNC_BATCHES_MAX: the requester asks again once it has applied them.
             let batches = self
                 .log
                 .iter()
                 .skip((have_seq - self.log_base) as usize)
+                .take(SYNC_BATCHES_MAX)
                 .cloned()
                 .collect::<Vec<_>>();
             if !batches.is_empty() {

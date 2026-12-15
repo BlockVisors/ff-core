@@ -379,8 +379,15 @@ async fn prefill(
     .ok()
 }
 
+/// A message that waited this long for its link is dropped instead of sent.
+pub const STALE_AFTER: Duration = Duration::from_secs(2);
+
 /// Dials peer `to` at `addr` and writes every message from `rx`, reconnecting with backoff.
-/// A message whose write fails is lost; the protocol recovers it.
+/// A message whose write fails is lost; the protocol recovers it. A message that waited
+/// [`STALE_AFTER`] for its link (the peer was down, or the link is that far behind) is dropped
+/// unsent: a peer that comes back would otherwise get thousands of stale proposals and votes
+/// before anything current. Messages queued while a peer is briefly unreachable, as when the
+/// nodes of a cluster start one after another, are still delivered once it connects.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial(
     me: u32,
@@ -414,7 +421,12 @@ pub async fn dial(
         };
         backoff = Duration::from_millis(50);
         while let Some((m, queued)) = rx.recv().await {
-            note(&times, |x| x.send_queue_wait.record(ns(queued.elapsed())));
+            let waited = queued.elapsed();
+            if waited >= STALE_AFTER {
+                note(&times, |x| x.dropped += 1);
+                continue;
+            }
+            note(&times, |x| x.send_queue_wait.record(ns(waited)));
             let mut failed = false;
             let parts = match m {
                 Wire::Msg(m) => codec::split_for_send(m)

@@ -2001,3 +2001,262 @@ fn print_stages(before: &[Status], after: &[Status]) {
 async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
     status(http, a).await.map_or(0, |s| s.committed_requests)
 }
+
+/// Resident memory of this test process (all 4 nodes), in KiB, from /proc (Linux only).
+fn rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Four disk nodes (fsync on, encrypted links, batches of up to 64) under steady load for
+/// `FF_SOAK_SECS` seconds (default 60). Every `FF_SOAK_RESTART_SECS` (default 60) one node is
+/// stopped and restarted from its disk, alternating between a follower and the leader. Every
+/// 5 s it prints the commit rate, the time since each node last committed, mempools, the
+/// process's resident memory and the stage timing. It checks that commits never stall for
+/// long, that the nodes agree at the end and that memory stops growing. Run with
+/// `--ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn four_nodes_soak_with_restarts() {
+    let secs: u64 = std::env::var("FF_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let restart_every: u64 = std::env::var("FF_SOAK_RESTART_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let rate: u64 = 300;
+    let c = Arc::new(Cluster::with("soak", true).await);
+    let cfg = |c: &Cluster, i: u32| {
+        let mut cfg = c.config(i);
+        cfg.replica.batch_max = 64;
+        cfg.storage.fsync = true;
+        cfg.storage.retain_batches = 1_000;
+        cfg.storage.snapshot_every = 100;
+        cfg
+    };
+    let mut nodes: Vec<Option<NodeHandle>> = vec![];
+    for i in 0..4 {
+        nodes.push(Some(c.try_start(cfg(&c, i)).await.expect("node starts")));
+    }
+    let http = reqwest::Client::new();
+    let all = c.api_addrs.clone();
+    wait_for(&http, &all, "records consumed", |v| {
+        agree(v) && v[0].committed_seq >= 1 && v.iter().all(|s| s.records_consumed == vec![1, 2, 3])
+    })
+    .await;
+
+    // Load: `rate` requests a second, each posted to every node that is up.
+    let up: Arc<std::sync::Mutex<Vec<bool>>> = Arc::new(std::sync::Mutex::new(vec![true; 4]));
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicU64::new(0));
+    let loader = {
+        let (http, all, up, stop, accepted) = (
+            http.clone(),
+            all.clone(),
+            up.clone(),
+            stop.clone(),
+            accepted.clone(),
+        );
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let mut nonces = [0u64; 4];
+            let mut k = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let at = Duration::from_micros(k * 1_000_000 / rate);
+                if let Some(w) = at.checked_sub(start.elapsed()) {
+                    tokio::time::sleep(w).await;
+                }
+                let t = 1 + (k % 3) as u32;
+                let r = order(t, nonces[t as usize]);
+                nonces[t as usize] += 1;
+                k += 1;
+                let targets: Vec<SocketAddr> = {
+                    let u = up.lock().unwrap();
+                    (0..4).filter(|&i| u[i]).map(|i| all[i]).collect()
+                };
+                let (http, accepted) = (http.clone(), accepted.clone());
+                tokio::spawn(async move {
+                    let mut ok = false;
+                    for a in targets {
+                        if let Ok(resp) = http
+                            .post(format!("http://{a}/v1/requests"))
+                            .body(encode_signed_request(&r))
+                            .send()
+                            .await
+                        {
+                            ok |= resp.status().is_success();
+                        }
+                    }
+                    if ok {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            k
+        })
+    };
+
+    println!(
+        "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, a restart every {restart_every} s"
+    );
+    println!(
+        "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>10} {:>10}",
+        "t(s)",
+        "commits",
+        "req/s",
+        "since last commit (ms)",
+        "mempool",
+        "rss MiB",
+        "p2c mean",
+        "queue mean"
+    );
+    let start = Instant::now();
+    let mut last_seen: Vec<(u64, Instant)> = vec![(0, Instant::now()); 4];
+    let mut worst_gap = Duration::ZERO;
+    let mut prev: Option<Vec<Status>> = None;
+    let mut prev_t = Instant::now();
+    let mut rss_samples: Vec<(u64, u64)> = vec![];
+    let mut next_restart = restart_every;
+    let mut restarts = 0u32;
+    let mut next_print = 5u64;
+    while start.elapsed() < Duration::from_secs(secs) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let el = start.elapsed().as_secs();
+        // Commit gaps, per node that is up.
+        let ups = up.lock().unwrap().clone();
+        let mut now_status: Vec<Option<Status>> = vec![None; 4];
+        for i in 0..4 {
+            if !ups[i] {
+                continue;
+            }
+            if let Some(s) = status(&http, all[i]).await {
+                if s.committed_seq > last_seen[i].0 {
+                    last_seen[i] = (s.committed_seq, Instant::now());
+                } else {
+                    worst_gap = worst_gap.max(last_seen[i].1.elapsed());
+                }
+                now_status[i] = Some(s);
+            }
+        }
+        if el >= next_restart && el + 5 < secs {
+            next_restart += restart_every;
+            let s0 = now_status
+                .iter()
+                .flatten()
+                .next()
+                .cloned()
+                .expect("a node is up");
+            let leader = (s0.epoch % 4) as usize;
+            let victim = if restarts % 2 == 0 {
+                (leader + 1) % 4
+            } else {
+                leader
+            };
+            restarts += 1;
+            println!(
+                "  {el:>5} restart node {victim} ({})",
+                if victim == leader {
+                    "leader"
+                } else {
+                    "follower"
+                }
+            );
+            up.lock().unwrap()[victim] = false;
+            nodes[victim].take().unwrap().stop().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            nodes[victim] = Some(c.try_start(cfg(&c, victim as u32)).await.expect("restarts"));
+            up.lock().unwrap()[victim] = true;
+            last_seen[victim].1 = Instant::now();
+            prev = None;
+            continue;
+        }
+        if el >= next_print {
+            next_print += 5;
+            let v: Vec<Status> = now_status.into_iter().flatten().collect();
+            if v.len() < 4 {
+                continue;
+            }
+            let rss = rss_kib();
+            rss_samples.push((el, rss));
+            let gaps: Vec<String> = last_seen
+                .iter()
+                .map(|(_, t)| t.elapsed().as_millis().to_string())
+                .collect();
+            let (rate_now, p2c, qw) = match &prev {
+                Some(p) => {
+                    let dt = prev_t.elapsed().as_millis().max(1) as u64;
+                    let dc = v[0]
+                        .committed_requests
+                        .saturating_sub(p[0].committed_requests);
+                    let pc = v[0]
+                        .timing
+                        .propose_to_commit
+                        .since(&p[0].timing.propose_to_commit);
+                    let q = v[0].timing.queue_wait.since(&p[0].timing.queue_wait);
+                    (dc * 1_000 / dt, pc.mean_ns(), q.mean_ns())
+                }
+                None => (0, 0, 0),
+            };
+            println!(
+                "  {el:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>10.2?} {:>10.2?}",
+                v[0].committed_seq,
+                rate_now,
+                gaps.join("/"),
+                v.iter().map(|s| s.mempool).max().unwrap(),
+                rss / 1024,
+                Duration::from_nanos(p2c),
+                Duration::from_nanos(qw),
+            );
+            prev = Some(v);
+            prev_t = Instant::now();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let sent = loader.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let v = wait_for(&http, &all, "nodes agree after the soak", |v| {
+        agree(v) && v.iter().all(|s| s.mempool == 0)
+    })
+    .await;
+    let accepted = accepted.load(Ordering::Relaxed);
+    println!(
+        "  end: {} batches, {} requests committed (node 0 since its last start), {sent} sent, \
+         {accepted} accepted by a node, {restarts} restarts, longest commit gap on a running \
+         node {worst_gap:.2?}",
+        v[0].committed_seq, v[0].committed_requests
+    );
+    // Memory: the last third of the run against the middle third.
+    if rss_samples.len() >= 6 {
+        let n = rss_samples.len();
+        let mid = rss_samples[n / 3..2 * n / 3]
+            .iter()
+            .map(|x| x.1)
+            .max()
+            .unwrap();
+        let end = rss_samples[2 * n / 3..].iter().map(|x| x.1).max().unwrap();
+        println!(
+            "  rss: first {} MiB, middle-third max {} MiB, last-third max {} MiB",
+            rss_samples[0].1 / 1024,
+            mid / 1024,
+            end / 1024
+        );
+        assert!(
+            end <= mid + mid / 4,
+            "memory still growing: {mid} KiB -> {end} KiB"
+        );
+    }
+    // A running node never went 10 s without committing (a leader restart costs a view change).
+    assert!(worst_gap < Duration::from_secs(10), "stalled {worst_gap:?}");
+    for n in nodes.into_iter().flatten() {
+        n.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(&c.dir);
+}
