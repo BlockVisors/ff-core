@@ -1252,6 +1252,32 @@ fn signed_config_records_provision_accounts_on_every_replica_at_their_batch() {
     assert!(carried[0] >= 6, "applied at batch {}", carried[0]);
 }
 
+/// The first round is lost while the only pending work is a config record (no client
+/// requests): replicas still count it as waiting, time out into a new view and commit it.
+#[test]
+fn a_lost_round_with_only_config_records_pending_still_commits_them() {
+    let mut s = sim(37, &[]);
+    for r in &mut s.replicas {
+        r.set_ops_keys(ops_keys());
+        assert!(r.offer_config(provision_record(1, 40, 1, &[0, 2])));
+    }
+    // Every message of the first 50 ms is lost (peers not up yet, say).
+    s.drop_per_million = 1_000_000;
+    s.run_until(s.now + 50 * MS, 250_000);
+    assert!(s.replicas.iter().all(|r| r.committed_seq() == 0));
+    s.drop_per_million = 0;
+    s.run_until(s.now + 2_000 * MS, 250_000);
+    assert_eq!(assert_safety(&s), 0);
+    for r in &s.replicas {
+        assert!(
+            r.engine.account_exists(40),
+            "replica {} never committed the record",
+            r.id
+        );
+        assert_eq!(r.config_held(), 0);
+    }
+}
+
 #[test]
 fn followers_refuse_bad_or_withheld_config_records() {
     let e = engine();

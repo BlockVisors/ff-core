@@ -1145,3 +1145,19 @@ The first runs found two faults, both on restart. Both are fixed here.
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 233 Rust tests pass and 10 are ignored by default (the Hardhat tests, the latency harness and the soak). 34 Hardhat contract tests and 9 TypeScript SDK tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 40 times in a row after the link change. A 2-minute soak with 5 restarts passed after it: memory peaked at 197 MiB, and the longest commit gap was 1.45 s, on the node that had just restarted. No contract code changed.
+
+## Follow-up: config records count as pending work (2026-12-15)
+
+**What changed.** A replica now counts a governed config record that is due at its next batch as work waiting. If no batch commits within the view-change timeout while such a record is held, it moves to a new view, as it already did for client requests, a batch in flight, a lock, an overdue forced entry or a confirmed deposit.
+
+**Why.** The soak work in the last step found the gap through a CI stall. The first round of a fresh cluster was lost, and the only pending work was the 3 config records from the feed. With an empty mempool, no batch in flight and no lock, no replica counted itself as waiting. So none timed out into a new view, and nothing committed until a client request arrived. The link change that exposed it was reverted in that step, but message loss can produce the same state at any time.
+
+**Effects.**
+- **A leader that leaves out a due record is replaced.** This mirrors deposits. Followers already refuse a body that withholds a due record.
+- **A leader whose own feed has not yet delivered a record can be replaced by followers that hold it.** This lasts until the feeds agree. It costs a view change, never safety.
+- **The simulator's runs are unchanged.** The L1-trace golden and the exit-path golden did not move, because no simulated run hits this state.
+
+**How it was checked.**
+- **New simulator test, `a_lost_round_with_only_config_records_pending_still_commits_them`.** Every message of the first 50 ms is lost while each replica holds one record due at batch 1. It failed before the change ("replica 0 never committed the record"). Now every replica commits the record, with safety checks passing.
+
+Tests: 234 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

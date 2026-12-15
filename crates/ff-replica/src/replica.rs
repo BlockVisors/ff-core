@@ -662,7 +662,11 @@ impl Replica {
             || self.forced_overdue(now)
             // A deposit this replica's own L1 view confirms and no batch has taken: a leader
             // that leaves it out (or a proposal refused for it) ends in a view change.
-            || self.deposits_waiting(now);
+            || self.deposits_waiting(now)
+            // Likewise a governed config record due at the next batch. Without this, a round
+            // lost while records were the only pending work (no client requests) would never
+            // time out, and nothing would commit until a request arrived.
+            || !self.ready_config(self.committed_seq() + 1).is_empty();
         if waiting && now.saturating_sub(self.last_progress_ns) > self.cfg.t_vc_ns * self.vc_backoff
         {
             self.start_view_change(self.epoch + 1, now, out);
