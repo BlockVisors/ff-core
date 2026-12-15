@@ -1957,7 +1957,7 @@ async fn statuses(http: &reqwest::Client, all: &[SocketAddr]) -> Vec<Status> {
 fn print_stages(before: &[Status], after: &[Status]) {
     use ff_node::timing::{Stage, TimingStatus};
     type Pick = fn(&TimingStatus) -> &Stage;
-    let pick: [(&str, Pick); 15] = [
+    let pick: [(&str, Pick); 16] = [
         ("waiting for a batch", |t| &t.queue_wait),
         ("batch proposed -> committed", |t| &t.propose_to_commit),
         ("execute as leader", |t| &t.execute_leader),
@@ -1972,6 +1972,7 @@ fn print_stages(before: &[Status], after: &[Status]) {
         ("send: encode + seal", |t| &t.links.send_encode),
         ("send: socket write", |t| &t.links.send_write),
         ("recv: open + decode", |t| &t.links.recv_decode),
+        ("recv: signature checks", |t| &t.links.recv_verify),
         ("recv: decoded -> loop takes", |t| &t.recv_loop_wait),
     ];
     for (name, f) in pick {

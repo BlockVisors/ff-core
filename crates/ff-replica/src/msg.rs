@@ -250,19 +250,7 @@ impl Vote {
         let Some(m) = memo else {
             return self.verify(keys);
         };
-        let mut h = Sha256::new();
-        h.update(b"ff-memo/vote");
-        h.update(Self::message(
-            self.phase,
-            self.epoch,
-            self.batch_seq,
-            &self.header_hash,
-            &self.result_commitment,
-            &self.batch_chain_commitment,
-            self.voter,
-        ));
-        h.update(&self.sig);
-        m.check(h.finalize().into(), || self.verify(keys))
+        m.check(VerifyMemo::vote_key(self), || self.verify(keys))
     }
 }
 

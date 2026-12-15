@@ -135,6 +135,8 @@ pub struct LinkTiming {
     pub send_write: Stage,
     /// Opening and decoding a frame once all its bytes have arrived.
     pub recv_decode: Stage,
+    /// Checking the signatures a message carries, before the event loop gets it.
+    pub recv_verify: Stage,
 }
 
 #[cfg(test)]
