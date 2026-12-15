@@ -1094,3 +1094,56 @@ Tests: 232 Rust tests pass and 9 are ignored by default. fmt, clippy (no new war
   - Find the remaining loop cost of a certificate beyond its signature checks.
 
 Tests: 233 Rust tests pass and 9 are ignored by default. A new memo test covers prefilled and own votes, a forged vote, and a vote checked against the wrong key. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. The Hardhat tests were not rerun, because nothing on the settlement path changed. No contract code changed.
+
+## Follow-up: a soak of 4 real nodes with restarts (2026-12-15)
+
+**What changed.** A new ignored test, `four_nodes_soak_with_restarts`, runs 4 disk nodes under steady load. The nodes use fsync, encrypted links and batches of up to 64. The test takes `FF_SOAK_SECS` and `FF_SOAK_RESTART_SECS` from the environment. At each restart interval it stops one node and restarts it from its disk, alternating between a follower and the leader. Every 5 s it prints:
+- the commit rate,
+- the time since each node last committed,
+- mempools,
+- the process's resident memory,
+- the propose-to-commit and batch-wait means.
+
+At the end it checks that no running node went 10 s without a commit, that the nodes agree, and that memory in the last third of the run is no more than a quarter above the middle third.
+
+The first runs found two faults, both on restart. Both are fixed here.
+
+- **A restarted node asked for missing batches on every message it saw.** While behind, it sent a sync request for each proposal and each commit certificate, about 230 a second. Each answer carried every batch the peer still held in memory, up to 1,000, with no limit. Catching up after a 2-second stop allocated about 0.7 GB in half a second. The allocator kept those pages, so process memory rose by 0.25 to 0.5 GB after each early restart. The fixes:
+  - A sync response now carries at most 64 batches (`SYNC_BATCHES_MAX`, the same as the disk path), and the requester asks again for more.
+  - A replica does not ask the same peer for the same batches again within 50 ms (`SYNC_ASK_EVERY_NS`, on the replica's own clock).
+  - After the fix, the same restart added about 18 MB, and the node caught up in about 1 s.
+- **Links queued everything for a peer that was down.** Each link held up to 4,096 messages for an unreachable peer. When the peer came back, the link sent them all, stale, before anything current. The fixes:
+  - A link now drops what is queued while it cannot connect.
+  - On any link, a message that has waited 2 s (`STALE_AFTER`) is dropped unsent.
+  - The protocol already recovers lost messages, as it does when a full queue drops one.
+  - The link timing gains a `dropped` count.
+
+**The soak (dev VM, not reference hardware).** It ran 4 nodes at 300 req/s for 16 minutes, with a restart every minute: 15 in all, 7 of them the leader.
+
+- **Throughput.** It committed at 296 to 303 req/s in every 5 s window between restarts. The one exception was a burst of 402 just after a restart, as the cluster cleared the backlog.
+- **No stalls.** The longest time a running node went without a commit was 0.22 s. The largest mempool was 33.
+- **Latency.** Over the 5 s windows, the median of the propose-to-commit means was 4.5 ms, and the median of the batch-wait means was 2.9 ms. The worst window right after a restart was 133 ms: the restarted node counted the batches it caught up on.
+- **Memory.** Resident memory for all 4 nodes in one process was:
+
+  | Time | Resident memory |
+  |---|---|
+  | 10 s | 86 MiB |
+  | 1 minute | 160 MiB |
+  | 5 minutes | 223 MiB |
+  | 10 minutes | 227 MiB |
+  | 16 minutes | 241 MiB |
+
+  The test's check passed: the last third peaked at 241 MiB against 234 MiB in the middle third. Growth slowed but had not stopped by the end, at about 2 MiB a minute over the last 6 minutes. A longer run will show whether it levels off.
+- **Agreement.** All 4 nodes agreed at the end, and every mempool was empty.
+
+**How it was checked.**
+- **Two goldens were regenerated, on purpose.** The deterministic simulator's L1 trace (`contracts/test/golden/soak-l1-trace.json`) and the exit-path golden built from it (`sdk/golden/exit-path.json`) changed. In the simulator, replicas that fall behind now send fewer sync requests and get shorter answers, so later batches form differently. They were regenerated with `FF_WRITE_GOLDEN=1`, and each reproduces on a second run. The contract replay of the new trace passes, along with the other 33 contract tests. So do the console API's exit-path test and the TypeScript SDK's 9 tests.
+- The other simulator and soak tests, and the replica tests, pass unchanged.
+- The 4-node cluster tests ran 30 times in a row.
+
+**Open items.**
+- **The soak does not yet prove that no accepted request was lost.** The test counts committed requests per node since its last start. A node that installs a checkpoint skips the batches before it, so these counts cannot be compared with what was sent. Checking every request's digest against the committed batches would settle it.
+- **Memory over hours.** A run of an hour or more would show whether the last minutes' slow growth levels off.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 233 Rust tests pass and 10 are ignored by default (the Hardhat tests, the latency harness and the soak). 34 Hardhat contract tests and 9 TypeScript SDK tests pass. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

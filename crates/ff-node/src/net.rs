@@ -379,8 +379,25 @@ async fn prefill(
     .ok()
 }
 
+/// A message that waited this long for its link is dropped instead of sent.
+pub const STALE_AFTER: Duration = Duration::from_secs(2);
+
+/// Drops every message queued for a peer this node cannot reach.
+fn drop_queued(rx: &mut mpsc::Receiver<Outbound>, times: &LinkTimes) {
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    if n > 0 {
+        note(times, |x| x.dropped += n);
+    }
+}
+
 /// Dials peer `to` at `addr` and writes every message from `rx`, reconnecting with backoff.
-/// A message whose write fails is lost; the protocol recovers it.
+/// A message whose write fails is lost; the protocol recovers it. So are the messages queued
+/// while the peer cannot be reached, and any message that waited [`STALE_AFTER`]: they are
+/// dropped rather than held (a peer that comes back would otherwise get thousands of stale
+/// proposals and votes before anything current, and the queue holds every one in memory).
 #[allow(clippy::too_many_arguments)]
 pub async fn dial(
     me: u32,
@@ -397,6 +414,7 @@ pub async fn dial(
         let mut s = match TcpStream::connect(&addr).await {
             Ok(s) => s,
             Err(_) => {
+                drop_queued(&mut rx, &times);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
                 continue;
@@ -407,6 +425,7 @@ pub async fn dial(
             Ok(l) => l,
             Err(e) => {
                 eprintln!("ff-node {me}: handshake with peer {to} failed: {e:?}");
+                drop_queued(&mut rx, &times);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
                 continue;
@@ -414,7 +433,12 @@ pub async fn dial(
         };
         backoff = Duration::from_millis(50);
         while let Some((m, queued)) = rx.recv().await {
-            note(&times, |x| x.send_queue_wait.record(ns(queued.elapsed())));
+            let waited = queued.elapsed();
+            if waited >= STALE_AFTER {
+                note(&times, |x| x.dropped += 1);
+                continue;
+            }
+            note(&times, |x| x.send_queue_wait.record(ns(waited)));
             let mut failed = false;
             let parts = match m {
                 Wire::Msg(m) => codec::split_for_send(m)

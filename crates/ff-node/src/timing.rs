@@ -129,6 +129,8 @@ pub struct TimingStatus {
 pub struct LinkTiming {
     /// Queued by the event loop until the link to that peer takes it.
     pub send_queue_wait: Stage,
+    /// Messages dropped unsent: queued while the peer could not be reached, or stale.
+    pub dropped: u64,
     /// Encoding and sealing a frame.
     pub send_encode: Stage,
     /// Writing a sealed frame to the socket.
