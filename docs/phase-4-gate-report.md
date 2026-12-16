@@ -1254,3 +1254,36 @@ Tests: 236 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 237 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row under jemalloc. No contract code changed.
+
+## Follow-up: network partitions on real nodes, and a link bug they found (2026-12-16)
+
+**What the soak now does.** With `FF_SOAK_FAULT=partition`, the soak cuts one node off from its peers for `FF_SOAK_CUT_SECS` (default 10 s) instead of restarting it. The node keeps running and keeps taking client requests while it is cut off. The cut goes through test-side relays: each node dials its peers through a relay the test can shut. The relays pass the handshake and the encrypted frames through untouched. The witness node is never cut. The no-loss check and the memory checks are the same as in the restart soak. A node that is cut off is left out of the commit-gap check while its links are down.
+
+**What the first run found.**
+- **The stall.** In a 3-minute run with a 10 s cut every 30 s, the three connected nodes stopped committing for about 10 s, longer than any cut. The longest gap was 10.1 s in one run and 14.1 s in another.
+- **The cause.** Every link was closing with `BadValue("checkpoint")`. The `Forward` message added in the "no accepted request is lost" step used frame tag 10, which the link framing already used for checkpoints. So every forwarded request reached the leader as a malformed checkpoint, and the link closed. A node that was behind could not catch up while its links kept closing. With one node cut off and another still catching up, only two of four nodes were voting, one short of a quorum.
+- **What it means for the earlier step.** The simulator test for forwarding passed, because the simulator does not use the link framing. On real nodes, forwarded requests never reached the leader. The hour of restarts still committed every accepted request, but through a different path. Each forward closed the link to the leader, the round in flight failed, and a view change moved the work to a leader that held the request. The no-loss result held. The reason given for it was wrong, and this step corrects it.
+
+**What changed.**
+- **`Forward` has its own tag, 13.** A comment by the tags notes that message tags and wire-only tags share one space.
+- **New test, `every_message_round_trips_through_the_wire_framing`.** Every message of a replica run, plus the hand-built set including `Forward`, goes through `encode_wire`/`decode_wire` and must come back as itself. It fails with the old tag ("was refused") and passes with the new one.
+- **A node that is not committing no longer forwards.** A follower forwards only if it committed within the last second. A node that is cut off or behind most likely holds requests that already committed elsewhere, and its links may be down. Before this change, a node cut off for 10 s queued about 10,000 forwards that went nowhere.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second).**
+
+| Run | Faults | Accepted | Committed by the witness | Links closed | Longest commit gap on a connected node | Memory, middle third / last third |
+|---|---|---|---|---|---|---|
+| 3 minutes, before the fix | a 10 s cut every 30 s (5) | 54,010 | 54,010 | 185 | 10.1 s (failed) | 192 / 192 MiB resident |
+| 3 minutes, after the fix | a 10 s cut every 30 s (5) | 54,013 | 54,013 | 0 | 1.94 s | 173 / 181 MiB resident |
+| An hour, after the fix | a 10 s cut every 60 s (59) | 1,080,018 | 1,080,018 | 0 | 2.98 s | 242 / 251 MiB resident; live heap 115 / 120 MiB |
+| 9 minutes of restarts, after the fix | a restart every 30 s (17) | 162,006 | 162,006 | 0 | 2.45 s | 193 / 187 MiB resident; live heap 83 / 81 MiB |
+
+- **No request expired in any run after the fix.** Forwards now reach the leader. 1,189 were sent over the hour of partitions, and 62 over the 9 minutes of restarts.
+- **The longest gaps are longer than in the restart runs of the "no accepted request is lost" step.** That step reported 0.31 s for the 9-minute run and 1.34 s for the hour. Here they are 1.94 to 2.98 s. A likely reason, not yet measured: when the leader is cut off, the others need a view change to replace it, and the view-change timeout backs off. In the earlier runs, the link resets from the forwarding bug may have set off view changes sooner.
+
+**Open items.**
+- **Queue wait on the witness rises during some cuts.** The mean wait for a request to enter its event loop reached about 0.46 s in some 5-second rows while a follower was cut off, against about 4 ms otherwise. It returns to normal once the cut ends. The likely cause is the work of answering the cut node's sync requests after it reconnects. This has not been confirmed.
+- **Only one node is cut at a time, and every cut is a full one.** A partition that splits the nodes two and two, or that drops only some links, is not covered yet.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

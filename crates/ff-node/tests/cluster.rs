@@ -2003,6 +2003,79 @@ async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
 }
 
 /// Resident memory of this test process (all 4 nodes), in KiB, from /proc (Linux only).
+/// Test-side relays for every link (dialer, peer), so a test can cut a node off from the others
+/// while it keeps running and answering clients. A node only writes on links it dialed and only
+/// reads on links it accepted, so relaying each dialer's connections covers all its traffic. The
+/// handshake and frames pass through untouched (the relay sees only ciphertext).
+struct Links {
+    /// `addr[i][p]`: where node `i` dials peer `p`.
+    addr: Vec<Vec<SocketAddr>>,
+    cut: Arc<std::sync::Mutex<[bool; 4]>>,
+    conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>>,
+}
+
+impl Links {
+    async fn new(peers: &[SocketAddr]) -> Self {
+        let cut = Arc::new(std::sync::Mutex::new([false; 4]));
+        let conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>> =
+            Default::default();
+        let mut addr = vec![vec![peers[0]; 4]; 4];
+        for i in 0..4 {
+            for p in 0..4 {
+                if i == p {
+                    addr[i][p] = peers[p];
+                    continue;
+                }
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr[i][p] = l.local_addr().unwrap();
+                let (to, cut, conns) = (peers[p], cut.clone(), conns.clone());
+                tokio::spawn(async move {
+                    while let Ok((mut a, _)) = l.accept().await {
+                        let off = {
+                            let c = cut.lock().unwrap();
+                            c[i] || c[p]
+                        };
+                        if off {
+                            continue; // dropped: the dial fails and the node retries later
+                        }
+                        let h = tokio::spawn(async move {
+                            if let Ok(mut b) = tokio::net::TcpStream::connect(to).await {
+                                let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                            }
+                        });
+                        let mut v = conns.lock().unwrap();
+                        v.retain(|x| !x.2.is_finished());
+                        v.push((i, p, h.abort_handle()));
+                    }
+                });
+            }
+        }
+        Self { addr, cut, conns }
+    }
+
+    /// Cut node `x` off: its open links close and new ones are refused until [`Links::heal`].
+    fn cut(&self, x: usize) {
+        self.cut.lock().unwrap()[x] = true;
+        for (i, p, h) in self.conns.lock().unwrap().iter() {
+            if *i == x || *p == x {
+                h.abort();
+            }
+        }
+    }
+
+    fn heal(&self, x: usize) {
+        self.cut.lock().unwrap()[x] = false;
+    }
+
+    /// Node `i`'s configuration, dialing its peers through the relays.
+    fn route(&self, cfg: &mut NodeConfig) {
+        let i = cfg.id as usize;
+        for (p, peer) in cfg.peers.iter_mut().enumerate() {
+            peer.addr = self.addr[i][p].to_string();
+        }
+    }
+}
+
 // The soak tells live heap (what the program holds) apart from what the allocator keeps, so the
 // cluster tests run under jemalloc, whose statistics say both.
 #[global_allocator]
@@ -2045,12 +2118,21 @@ async fn four_nodes_soak_with_restarts() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let rate: u64 = 300;
+    // `FF_SOAK_FAULT=partition`: instead of restarting a node, cut its links for
+    // `FF_SOAK_CUT_SECS` (default 10) while it keeps running and taking client requests.
+    let partition = std::env::var("FF_SOAK_FAULT").is_ok_and(|v| v == "partition");
+    let cut_secs: u64 = std::env::var("FF_SOAK_CUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
     // A node that runs throughout: it commits every batch itself, so its count of committed
     // requests covers the whole run.
     const WITNESS: usize = 0;
     let c = Arc::new(Cluster::with("soak", true).await);
+    let links = Links::new(&c.peer_addrs).await;
     let cfg = |c: &Cluster, i: u32| {
         let mut cfg = c.config(i);
+        links.route(&mut cfg);
         cfg.replica.batch_max = 64;
         cfg.storage.fsync = true;
         cfg.storage.retain_batches = 1_000;
@@ -2127,7 +2209,12 @@ async fn four_nodes_soak_with_restarts() {
     };
 
     println!(
-        "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, a restart every {restart_every} s"
+        "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, {} every {restart_every} s",
+        if partition {
+            format!("a {cut_secs} s partition")
+        } else {
+            "a restart".into()
+        }
     );
     println!(
         "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
@@ -2155,10 +2242,20 @@ async fn four_nodes_soak_with_restarts() {
     let mut next_restart = restart_every;
     let mut restarts = 0u32;
     let mut next_print = 5u64;
+    // The node cut off now, and when its links come back.
+    let mut cut_now: Option<(usize, u64)> = None;
     while start.elapsed() < Duration::from_secs(secs) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let el = start.elapsed().as_secs();
-        // Commit gaps, per node that is up.
+        if let Some((x, until)) = cut_now {
+            if el >= until {
+                links.heal(x);
+                cut_now = None;
+                println!("  {el:>5} heal node {x}");
+                last_seen[x].1 = Instant::now();
+            }
+        }
+        // Commit gaps, per node that is up (a node cut off cannot commit; it is left out).
         let ups = up.lock().unwrap().clone();
         let mut now_status: Vec<Option<Status>> = vec![None; 4];
         for i in 0..4 {
@@ -2166,7 +2263,7 @@ async fn four_nodes_soak_with_restarts() {
                 continue;
             }
             if let Some(s) = status(&http, all[i]).await {
-                if s.committed_seq > last_seen[i].0 {
+                if s.committed_seq > last_seen[i].0 || cut_now.is_some_and(|c| c.0 == i) {
                     last_seen[i] = (s.committed_seq, Instant::now());
                 } else {
                     worst_gap = worst_gap.max(last_seen[i].1.elapsed());
@@ -2174,7 +2271,7 @@ async fn four_nodes_soak_with_restarts() {
                 now_status[i] = Some(s);
             }
         }
-        if el >= next_restart && el + 5 < secs {
+        if el >= next_restart && el + 5 + if partition { cut_secs + 10 } else { 0 } < secs {
             next_restart += restart_every;
             let s0 = now_status
                 .iter()
@@ -2195,6 +2292,22 @@ async fn four_nodes_soak_with_restarts() {
                 follower
             };
             restarts += 1;
+            if partition {
+                println!(
+                    "  {el:>5} cut node {victim} ({}) for {cut_secs} s",
+                    if victim == leader {
+                        "leader"
+                    } else {
+                        "follower"
+                    }
+                );
+                if let Some((x, _)) = cut_now.take() {
+                    links.heal(x);
+                }
+                links.cut(victim);
+                cut_now = Some((victim, el + cut_secs));
+                continue;
+            }
             println!(
                 "  {el:>5} restart node {victim} ({})",
                 if victim == leader {
@@ -2275,9 +2388,11 @@ async fn four_nodes_soak_with_restarts() {
     let w = &v[WITNESS];
     println!(
         "  end: {} batches, {sent} requests sent, {accepted} accepted (queued by a node), {} \
-         committed (witness node {WITNESS}), {restarts} restarts, longest commit gap on a \
+         committed (witness node {WITNESS}), {restarts} {}, longest commit gap on a \
          running node {worst_gap:.2?}",
-        w.committed_seq, w.committed_requests
+        w.committed_seq,
+        w.committed_requests,
+        if partition { "partitions" } else { "restarts" }
     );
     // No accepted request was lost, and none committed twice: the witness committed every
     // batch itself (it never restarted and installed no checkpoint), and it counts each
