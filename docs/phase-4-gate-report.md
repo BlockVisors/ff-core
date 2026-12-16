@@ -1182,7 +1182,10 @@ Tests: 234 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 | Run | Restarts | Accepted | Committed by the witness | Forwarded | Expired | Longest commit gap | Memory, middle third / last third |
 |---|---|---|---|---|---|---|---|
 | 9 minutes, a restart every 30 s | 17 | 162,016 | 162,016 | 2 | 0 | 0.31 s | 233 / 252 MiB |
-HOUR_ROW
+| An hour, a restart every 60 s (stopped at 57 minutes, see below) | 56 | not reached | not reached | 1,490 at the last row | 0 throughout | reported only at the end | 250 / 258 MiB |
+
+- **The hour run with the fix was cut short.** The dev VM restarted at 57 minutes, before the end check ran. Up to then no request expired on any node, commits never paused for long, and after the first 5 minutes memory held between 211 and 258 MiB. The same run before the fix had expired requests within its first restarts. The full hour is being rerun for the end check.
+- **The forwarded and expired columns are counts since each node's last start**, summed over the running nodes, so they drop when a node restarts.
 
 **How it was checked.**
 - **New simulator test, `requests_only_followers_hold_reach_the_leader_and_commit`.** For the first 1.5 s, one valid request in ten is submitted to the followers but not the leader. Load runs for 3 s. Every request commits on every replica, nothing expires, and no view change happens. The leader takes exactly the requests it missed. The test fails without forwarding ("replica 0 lacks a forwarded request").
