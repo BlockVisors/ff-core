@@ -1287,3 +1287,30 @@ Tests: 237 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: split and partial partitions (2026-12-16)
+
+**What the soak now does.** The test relays now block links pair by pair, so the soak can inject three kinds of cut, each lasting `FF_SOAK_CUT_SECS` (default 10 s). Every node keeps running and keeps taking client requests throughout.
+- **`partition`:** one node is cut off from the other three, as in the last step.
+- **`split`:** the nodes split two and two. The witness and one other node are on one side, the remaining two on the other. Neither side holds a quorum of 3, so nothing commits until the split heals. What matters is that commits resume quickly once it heals, and that nothing is lost or committed twice.
+- **`link`:** only the link between two nodes drops, both ways. Every node can still reach a quorum, so commits should not pause.
+- **`mixed`:** the three kinds in turn.
+
+**How the checks treat each cut.**
+- **Commit gaps.** A node that cannot commit under the cut in force is left out of the gap check while the cut holds. That means the cut-off node in `partition` and every node in `split`. Once the cut heals, the time to each node's next commit counts as a gap, so a slow recovery after a split fails the 10 s limit.
+- **No-loss check.** Unchanged: the witness must commit exactly the requests some node accepted.
+
+**A change to the memory check.** The resident-memory check now compares the middle third's median with the last third's median, instead of their maximums. The maximums are still printed.
+- **Why.** A 200-second run failed the old check. Resident memory spiked to 263 MiB in the one 5-second sample after a split healed, when about 3,000 waiting requests committed at once. That spike fell in the last third.
+- **The run was not growing.** Its live heap held at about 104 MiB, and the medians of resident memory were 183 and 187 MiB.
+- **What the new check still catches.** Memory that keeps growing moves the median too. The live-heap check is unchanged.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
+
+MIXED_RESULTS
+
+**Open items.**
+- **Cuts that drop traffic one way only are not covered.** Every cut here blocks a link in both directions.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed. No code outside the cluster test changed.
