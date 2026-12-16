@@ -1200,3 +1200,19 @@ Tests: 234 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 235 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: proposals that arrive early are held (2026-12-16)
+
+**What changed.** A follower that gets a proposal for the batch after its next one now holds it, instead of dropping it. Once the batch before it commits, the follower takes the held proposal up as if it had just arrived. It holds at most one, and drops it when its slot has committed or a newer view has begun. A proposal further ahead is still dropped, and the follower asks to sync, as before.
+
+**Why.** The last step's open item. A leader proposes the next batch as soon as the previous one commits. When links reorder messages, that proposal can reach a follower before the previous batch's commit certificate. The follower dropped it and asked to sync the missing batch, but the proposal was never sent again. With too few votes, the round ended in a view change. TCP links deliver in order, so on real nodes this needs a reconnect between the two messages. In the simulator, whose links reorder, it happened often.
+
+**Effects in the simulator.**
+- **New test, `a_proposal_that_overtakes_the_previous_commit_is_held_not_dropped`.** One request per millisecond for 3 s, with up to 0.4 ms of delay jitter. Without the change, replica 0 ends in view 117: 117 view changes in 3 s. With it, no view change happens, and held proposals are taken up.
+- **The two simulator goldens moved, on purpose.** The simulated soak behind `contracts/test/golden/soak-l1-trace.json` now commits 3,105 batches by the last window, up from 1,954, because fewer rounds end in a view change. The exit-path golden built from it (`sdk/golden/exit-path.json`) moved with it. Both were regenerated with `FF_WRITE_GOLDEN=1` and each reproduces on a second run. The contract replay of the new trace passes with the other 33 contract tests, and the TypeScript SDK's 9 tests pass on the new exit path.
+
+**Open items.**
+- **Real nodes.** The change matters on real nodes only when a link reconnects between a commit certificate and the next proposal. The soak does not count those cases.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 236 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

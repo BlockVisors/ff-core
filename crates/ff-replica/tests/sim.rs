@@ -1503,3 +1503,24 @@ fn requests_only_followers_hold_reach_the_leader_and_commit() {
     assert!(s.replicas.iter().map(|r| r.forwarded).sum::<u64>() >= missed.len() as u64);
     assert_eq!(s.replicas[leader].forwards_taken, missed.len() as u64);
 }
+
+/// With reordering links, a leader's next proposal sometimes overtakes the previous batch's
+/// commit certificate. The follower holds it and takes it up once that batch commits, so the
+/// run needs no view change.
+#[test]
+fn a_proposal_that_overtakes_the_previous_commit_is_held_not_dropped() {
+    let mut s = sim(59, &[]);
+    s.delay_jitter_ns = 400_000;
+    let reqs = workload(3_000, 59);
+    feed(&mut s, &reqs, 1, 3_000);
+    assert_eq!(assert_safety(&s), 0);
+    let taken: u64 = s.replicas.iter().map(|r| r.early_taken).sum();
+    assert!(
+        taken > 0,
+        "no proposal overtook a commit; the test needs more reordering"
+    );
+    for r in &s.replicas {
+        assert_eq!(r.epoch, 0, "replica {} moved to a new view", r.id);
+        assert!(r.committed_seq() > 2_000);
+    }
+}

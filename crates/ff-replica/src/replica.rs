@@ -327,6 +327,12 @@ pub struct Replica {
     pub reverts: u64,
     pub state_transfers: u64,
     pending_alt: Option<(BatchHeader, BatchBody)>,
+    /// A proposal for the batch after the next one, from the leader that sent it: it overtook
+    /// the previous batch's commit. It is taken up once that commit lands, instead of being
+    /// dropped (which would leave the round to end in a view change).
+    early: Option<(u32, BatchHeader, BatchBody)>,
+    /// Proposals taken up after waiting in `early`.
+    pub early_taken: u64,
     awaiting_body: Option<Qc>,
     progress_mark: bool,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -458,6 +464,8 @@ impl Replica {
             reverts: 0,
             state_transfers: 0,
             pending_alt: None,
+            early: None,
+            early_taken: 0,
             awaiting_body: None,
             progress_mark: false,
             pending_ckpt_for: Vec::new(),
@@ -1085,6 +1093,27 @@ impl Replica {
     // ------------------------------------------------------------------ message handling
 
     pub fn handle(&mut self, now: u64, from: u32, msg: Msg, out: &mut Vec<(To, Msg)>) {
+        self.handle_msg(now, from, msg, out);
+        self.take_early(now, out);
+    }
+
+    /// Takes up a proposal held in `early` once the batch before it has committed; drops it once
+    /// it can no longer apply (its slot committed, or a newer view began).
+    fn take_early(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
+        let Some((_, h, _)) = &self.early else {
+            return;
+        };
+        let next = self.committed_seq() + 1;
+        if h.batch_seq < next || h.epoch < self.epoch {
+            self.early = None;
+        } else if h.batch_seq == next {
+            let (from, h, b) = self.early.take().expect("checked");
+            self.early_taken += 1;
+            self.on_propose(now, from, h, b, out);
+        }
+    }
+
+    fn handle_msg(&mut self, now: u64, from: u32, msg: Msg, out: &mut Vec<(To, Msg)>) {
         self.now_hint = now;
         match msg {
             Msg::Propose { header, body } => self.on_propose(now, from, header, body, out),
@@ -1147,6 +1176,10 @@ impl Replica {
             return;
         }
         if header.batch_seq > self.committed_seq() + 1 {
+            if header.batch_seq == self.committed_seq() + 2 {
+                // Most likely it overtook the previous batch's commit certificate: hold it.
+                self.early = Some((from, header, body));
+            }
             self.ask_sync(from, out);
             return;
         }
