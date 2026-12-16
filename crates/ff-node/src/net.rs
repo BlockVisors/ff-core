@@ -358,6 +358,7 @@ async fn prefill(
     let busy = match &m {
         Wire::Msg(Msg::Vote(_) | Msg::PrepareQc(_) | Msg::CommitQc(_)) => true,
         Wire::Msg(Msg::Propose { body, .. }) => !body.requests.is_empty(),
+        Wire::Msg(Msg::Forward { requests, .. }) => !requests.is_empty(),
         _ => false,
     };
     if !busy {
@@ -371,6 +372,7 @@ async fn prefill(
                 memo.prefill_votes(&q.votes, &peers, 1)
             }
             Wire::Msg(Msg::Propose { body, .. }) => memo.prefill_requests(&body.requests, 1),
+            Wire::Msg(Msg::Forward { requests, .. }) => memo.prefill_requests(requests, 1),
             _ => {}
         }
         m

@@ -392,4 +392,9 @@ pub enum Msg {
     SyncResponse {
         batches: Vec<(BatchHeader, BatchBody, Qc)>,
     },
+    /// Requests a follower has held too long with no batch taking them, sent to the leader.
+    Forward {
+        from: u32,
+        requests: Vec<SignedRequest>,
+    },
 }

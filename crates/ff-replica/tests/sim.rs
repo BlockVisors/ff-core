@@ -1441,3 +1441,65 @@ fn a_restarted_replica_does_not_sign_a_second_header_for_the_same_slot() {
     assert_eq!(later.epoch, 7);
     assert_eq!(prepare_votes(&mut later, proposal(&w[20..30])), 0);
 }
+
+/// Requests the leader never received (it was down when clients sent them, say) while the
+/// followers hold them: the leader keeps committing newer requests, so no view change comes. The
+/// followers forward what they have held for a second, and every request commits in the same view.
+#[test]
+fn requests_only_followers_hold_reach_the_leader_and_commit() {
+    let mut s = sim(53, &[]);
+    // Fixed delay: each link delivers in order, as the nodes' TCP links do. (With reordering, a
+    // proposal that overtakes the previous commit certificate is dropped and the round ends in a
+    // view change, which is a separate matter from this test's.)
+    s.delay_jitter_ns = 0;
+    let leader = s.replicas[0].leader_of(0) as usize;
+    // Load runs the whole time (with none, followers holding work would time out into a view
+    // change, which already rescues the requests); only the first half skips the leader.
+    let reqs = workload(3_000, 53);
+    let mut missed = Vec::new();
+    let mut i = 0;
+    let start = s.now;
+    while s.now < start + 3_000 * MS {
+        if i < reqs.len() {
+            // One in ten valid requests of the first half skips the leader.
+            let skip = i < 1_500 && i % 10 == 3 && reqs[i].verify();
+            for (k, rep) in s.replicas.iter_mut().enumerate() {
+                if !(skip && k == leader) {
+                    rep.submit(reqs[i]);
+                }
+            }
+            if skip {
+                missed.push(reqs[i].req.digest());
+            }
+            i += 1;
+        }
+        let t = s.now + MS;
+        s.run_until(t, 250_000);
+    }
+    assert!(missed.len() >= 100);
+    assert_eq!(assert_safety(&s), 0);
+    for r in &s.replicas {
+        assert_eq!(r.epoch, 0, "no view change was needed");
+        let committed: std::collections::BTreeSet<[u8; 32]> = (r.log_base() + 1
+            ..=r.committed_seq())
+            .flat_map(|q| {
+                r.batch(q)
+                    .unwrap()
+                    .1
+                    .requests
+                    .iter()
+                    .map(|x| x.req.digest())
+            })
+            .collect();
+        for d in &missed {
+            assert!(
+                committed.contains(d),
+                "replica {} lacks a forwarded request",
+                r.id
+            );
+        }
+        assert_eq!(r.mempool_expired, 0);
+    }
+    assert!(s.replicas.iter().map(|r| r.forwarded).sum::<u64>() >= missed.len() as u64);
+    assert_eq!(s.replicas[leader].forwards_taken, missed.len() as u64);
+}

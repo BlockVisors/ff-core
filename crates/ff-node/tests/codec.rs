@@ -264,6 +264,10 @@ fn hand_built() -> Vec<Msg> {
         Msg::SyncResponse {
             batches: vec![(header(), full_body(), qc()); 3],
         },
+        Msg::Forward {
+            from: 2,
+            requests: full_body().requests,
+        },
     ]
 }
 
@@ -318,6 +322,16 @@ fn malformed_frames_are_refused_without_panicking() {
     let mut b = vec![9];
     b.extend(u32::MAX.to_be_bytes());
     assert!(matches!(decode(&b), Err(CodecError::TooLong(_))));
+    // A forward carrying more requests than a leader takes from one is refused whole.
+    let r = full_body().requests[0];
+    let big = Msg::Forward {
+        from: 1,
+        requests: vec![r; ff_replica::replica::FORWARD_MAX + 1],
+    };
+    assert_eq!(
+        decode(&encode(&big)).unwrap_err(),
+        CodecError::TooLong("forwarded requests")
+    );
 }
 
 #[test]

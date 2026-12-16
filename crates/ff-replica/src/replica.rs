@@ -220,6 +220,13 @@ impl Checkpoint {
 }
 
 const EVICT_EVERY_NS: u64 = 100_000_000;
+/// A follower that has held a request this long without any batch taking it sends it to the
+/// leader, then again after each further wait. Normal commit latency is milliseconds, so a request
+/// still pending after this is one the leader most likely never received (it was down, or the
+/// client reached only some nodes).
+const FORWARD_AFTER_NS: u64 = 1_000_000_000;
+/// Most requests in one forward message (and most a leader takes from one).
+pub const FORWARD_MAX: usize = 256;
 
 /// What the replica did with a submitted request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +275,12 @@ pub struct Replica {
     /// for the node to drain into its timing figures; at most [`EXEC_TIMES_MAX`] are kept.
     /// Observation only: nothing the protocol decides reads it.
     pub exec_times: Vec<(bool, u64)>,
+    /// Requests dropped from the mempool because they expired before any batch took them.
+    pub mempool_expired: u64,
+    /// Requests this replica sent on to the leader after holding them for [`FORWARD_AFTER_NS`].
+    pub forwarded: u64,
+    /// Forwarded requests this replica took into its mempool (they were new to it).
+    pub forwards_taken: u64,
     /// The last sync request this replica sent on seeing it was behind: (to, have_seq, when).
     last_sync_ask: Option<(u32, u64, u64)>,
     /// Ops keys that sign governed config records; `None`: no records accepted.
@@ -296,6 +309,8 @@ pub struct Replica {
     snapshots: BTreeMap<u64, (Engine, [u8; 32], [u8; 32], Unspent)>,
     pub stable_checkpoint: Option<Checkpoint>,
     mempool: BTreeMap<[u8; 32], (u64, SignedRequest)>, // digest -> (arrival order, request)
+    /// Per mempool entry: the tick time it was first seen, or last forwarded to the leader.
+    mempool_seen: BTreeMap<[u8; 32], u64>,
     arrivals: u64,
     committed_digests: BTreeSet<[u8; 32]>,
     unspent: Unspent,
@@ -407,6 +422,9 @@ impl Replica {
             forced_held: BTreeMap::new(),
             exec_times: Vec::new(),
             last_sync_ask: None,
+            mempool_expired: 0,
+            forwarded: 0,
+            forwards_taken: 0,
             ops: None,
             config_held: BTreeMap::new(),
             engine,
@@ -425,6 +443,7 @@ impl Replica {
             snapshots: BTreeMap::new(),
             stable_checkpoint: None,
             mempool: BTreeMap::new(),
+            mempool_seen: BTreeMap::new(),
             arrivals: 0,
             committed_digests: BTreeSet::new(),
             unspent: Unspent::default(),
@@ -528,7 +547,64 @@ impl Replica {
 
     /// Drop mempool entries that expired before `now` (they could only be refused as expired).
     fn evict_expired(&mut self, now: u64) {
+        let before = self.mempool.len();
         self.mempool.retain(|_, (_, r)| r.req.expires_at_ns >= now);
+        self.mempool_expired += (before - self.mempool.len()) as u64;
+    }
+
+    /// Send the leader the requests this follower has held for [`FORWARD_AFTER_NS`] with no batch
+    /// taking them. Without this, a request the leader never received (sent while it was down, or
+    /// to only some nodes) waits until it expires, because the leader keeps committing newer
+    /// requests and so no view change ever comes.
+    fn forward_stale(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
+        let mempool = &self.mempool;
+        self.mempool_seen.retain(|d, _| mempool.contains_key(d));
+        for d in self.mempool.keys() {
+            self.mempool_seen.entry(*d).or_insert(now);
+        }
+        if self.is_leader() {
+            return;
+        }
+        let mut due: Vec<(u64, [u8; 32])> = self
+            .mempool_seen
+            .iter()
+            .filter(|(_, t)| now.saturating_sub(**t) >= FORWARD_AFTER_NS)
+            .map(|(d, _)| (self.mempool[d].0, *d))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        due.sort_unstable();
+        due.truncate(FORWARD_MAX);
+        let requests: Vec<SignedRequest> = due
+            .iter()
+            .map(|(_, d)| {
+                self.mempool_seen.insert(*d, now);
+                self.mempool[d].1
+            })
+            .collect();
+        self.forwarded += requests.len() as u64;
+        out.push((
+            To::One(self.leader_of(self.epoch)),
+            Msg::Forward {
+                from: self.id,
+                requests,
+            },
+        ));
+    }
+
+    /// Requests a follower forwarded: each enters the mempool like a client submission, once its
+    /// signature checks (a faulty follower cannot fill the mempool with requests nobody signed).
+    fn on_forward(&mut self, requests: Vec<SignedRequest>) {
+        for r in requests.into_iter().take(FORWARD_MAX) {
+            let ok = self
+                .memo
+                .as_deref()
+                .map_or_else(|| r.verify(), |m| m.request(&r));
+            if ok && self.submit(r) == Admission::Queued {
+                self.forwards_taken += 1;
+            }
+        }
     }
 
     /// Deterministic stand-in for the leader sequencer's τ_v decision.
@@ -650,6 +726,7 @@ impl Replica {
     pub fn tick(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
         if now >= self.next_evict_ns {
             self.evict_expired(now);
+            self.forward_stale(now, out);
             self.next_evict_ns = now + EVICT_EVERY_NS;
         }
         if self.last_progress_ns == 0 || self.progress_mark {
@@ -1042,6 +1119,7 @@ impl Replica {
             Msg::Checkpoint(cv) => self.on_checkpoint(cv),
             Msg::SyncRequest { from, have_seq } => self.on_sync_request(from, have_seq, out),
             Msg::SyncResponse { batches } => self.on_sync_response(batches, now, out),
+            Msg::Forward { requests, .. } => self.on_forward(requests),
         }
     }
 
