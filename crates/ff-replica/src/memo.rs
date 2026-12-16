@@ -45,6 +45,16 @@ pub struct VerifyMemo {
 }
 
 impl VerifyMemo {
+    /// Results held, over both generations.
+    pub fn len(&self) -> usize {
+        let g = self.g.lock().expect("memo lock");
+        g.cur.len() + g.prev.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn get(&self, k: &[u8; 32]) -> Option<bool> {
         let g = self.g.lock().expect("memo lock");
         g.cur.get(k).or_else(|| g.prev.get(k)).copied()

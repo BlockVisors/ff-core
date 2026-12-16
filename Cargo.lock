@@ -820,6 +820,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "x25519-dalek",
 ]

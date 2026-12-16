@@ -2003,6 +2003,18 @@ async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
 }
 
 /// Resident memory of this test process (all 4 nodes), in KiB, from /proc (Linux only).
+// The soak tells live heap (what the program holds) apart from what the allocator keeps, so the
+// cluster tests run under jemalloc, whose statistics say both.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Bytes the program holds on the heap, in KiB.
+fn heap_kib() -> u64 {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    let _ = epoch::advance();
+    stats::allocated::read().map_or(0, |b| b as u64 / 1024)
+}
+
 fn rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -2118,7 +2130,7 @@ async fn four_nodes_soak_with_restarts() {
         "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, a restart every {restart_every} s"
     );
     println!(
-        "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
+        "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
         "t(s)",
         "commits",
         "req/s",
@@ -2127,6 +2139,7 @@ async fn four_nodes_soak_with_restarts() {
         "forwarded",
         "expired",
         "rss MiB",
+        "heap MiB",
         "p2c mean",
         "queue mean"
     );
@@ -2136,6 +2149,9 @@ async fn four_nodes_soak_with_restarts() {
     let mut prev: Option<Vec<Status>> = None;
     let mut prev_t = Instant::now();
     let mut rss_samples: Vec<(u64, u64)> = vec![];
+    let mut heap_samples: Vec<u64> = vec![];
+    // The witness's in-memory table sizes, sampled with the memory.
+    let mut table_samples: Vec<(u64, std::collections::BTreeMap<String, usize>)> = vec![];
     let mut next_restart = restart_every;
     let mut restarts = 0u32;
     let mut next_print = 5u64;
@@ -2204,6 +2220,11 @@ async fn four_nodes_soak_with_restarts() {
             }
             let rss = rss_kib();
             rss_samples.push((el, rss));
+            let heap = heap_kib();
+            heap_samples.push(heap);
+            if let Some(w) = v.iter().find(|s| s.id as usize == WITNESS) {
+                table_samples.push((el, w.tables.clone()));
+            }
             let gaps: Vec<String> = last_seen
                 .iter()
                 .map(|(_, t)| t.elapsed().as_millis().to_string())
@@ -2224,7 +2245,7 @@ async fn four_nodes_soak_with_restarts() {
                 None => (0, 0, 0),
             };
             println!(
-                "  {el:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>10.2?} {:>10.2?}",
+                "  {el:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10.2?} {:>10.2?}",
                 v[0].committed_seq,
                 rate_now,
                 gaps.join("/"),
@@ -2232,6 +2253,7 @@ async fn four_nodes_soak_with_restarts() {
                 v.iter().map(|s| s.forwarded).sum::<u64>(),
                 v.iter().map(|s| s.mempool_expired).sum::<u64>(),
                 rss / 1024,
+                heap / 1024,
                 Duration::from_nanos(p2c),
                 Duration::from_nanos(qw),
             );
@@ -2277,6 +2299,29 @@ async fn four_nodes_soak_with_restarts() {
             .max()
             .unwrap();
         let end = rss_samples[2 * n / 3..].iter().map(|x| x.1).max().unwrap();
+        // Each table at the start of the middle third, the start of the last third and the end:
+        // a table that only grows is the first suspect for memory that keeps rising.
+        if table_samples.len() >= 3 {
+            let k = table_samples.len();
+            let at = |i: usize| &table_samples[i];
+            let (a, b, c) = (at(k / 3), at(2 * k / 3), at(k - 1));
+            println!(
+                "  witness tables at {} s / {} s / {} s (largest over the run):",
+                a.0, b.0, c.0
+            );
+            for name in c.1.keys() {
+                let get = |m: &std::collections::BTreeMap<String, usize>| {
+                    m.get(name).copied().unwrap_or(0)
+                };
+                let max = table_samples.iter().map(|x| get(&x.1)).max().unwrap_or(0);
+                println!(
+                    "    {name:<18} {:>9} {:>9} {:>9} ({max})",
+                    get(&a.1),
+                    get(&b.1),
+                    get(&c.1)
+                );
+            }
+        }
         println!(
             "  rss: first {} MiB, middle-third max {} MiB, last-third max {} MiB",
             rss_samples[0].1 / 1024,
@@ -2286,6 +2331,24 @@ async fn four_nodes_soak_with_restarts() {
         assert!(
             end <= mid + mid / 4,
             "memory still growing: {mid} KiB -> {end} KiB"
+        );
+        // Live heap, the same way: a leak or an unbounded table shows here even when the
+        // allocator's own overhead hides it in (or adds to) the resident figure.
+        let hmid = heap_samples[n / 3..2 * n / 3]
+            .iter()
+            .max()
+            .copied()
+            .unwrap();
+        let hend = heap_samples[2 * n / 3..].iter().max().copied().unwrap();
+        println!(
+            "  heap: first {} MiB, middle-third max {} MiB, last-third max {} MiB",
+            heap_samples[0] / 1024,
+            hmid / 1024,
+            hend / 1024
+        );
+        assert!(
+            hend <= hmid + hmid / 4,
+            "live heap still growing: {hmid} KiB -> {hend} KiB"
         );
     }
     // A running node never went 10 s without committing (a leader restart costs a view change).
