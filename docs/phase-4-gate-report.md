@@ -1216,3 +1216,41 @@ Tests: 235 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 236 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: what the slow memory rise is (2026-12-16)
+
+**Finding.** The program does not leak. Its live heap stays flat over an hour of restarts. Every in-memory table stays bounded except one, the replica's list of faults it has seen, which is now capped. The slow rise in resident memory that earlier hour runs showed comes from the default allocator keeping freed memory. Under jemalloc it disappears.
+
+**What changed.**
+- **Node status reports each in-memory table's size** under `tables`.
+  - Replica tables: log, committed digests, receipts, roots, signed slots, votes, view changes, checkpoint votes, snapshots, mempool, unspent set, held config records, faults and the signature cache.
+  - Node tables: arrival times, shipped receipts and the store's offset index.
+- **The soak measures live heap.** The cluster test binary now runs under jemalloc, as the simulator's `heap_growth` example already does. The 5-second table gains a "heap MiB" column, which is the bytes the program holds.
+  - At the end, the soak prints the witness's tables at the start of the middle third, at the start of the last third and at the end, along with each table's largest value.
+  - The soak now checks live heap the same way it checks resident memory: the last third may not exceed the middle third by more than a quarter.
+- **The fault list is capped.** A replica keeps its 256 most recent faults and counts all of them in `faults_total`. Before, the list grew by one entry for every fault it saw. Over the hour, the witness's list went from 0 to 2 to 7 entries.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a restart every 60 s, one hour, jemalloc).**
+
+| | First third | Middle third | Last third |
+|---|---|---|---|
+| Live heap, median | 76 MiB | 76 MiB | 78 MiB |
+| Live heap, max | 101 MiB | 91 MiB | 97 MiB |
+| Resident memory, max | | 237 MiB | 239 MiB |
+
+- **The heap's peaks follow restarts.** A restarted node rebuilds its state and catches up. The medians show no trend.
+- **No accepted request was lost.** 1,080,005 were accepted and 1,080,005 were committed by the witness, over 59 restarts. The longest commit gap on a running node was 1.98 s.
+- **Tables at 20 / 40 / 60 minutes on the witness:**
+  - log: 1,007 / 1,000 / 1,008
+  - committed digests and receipts: 1,515 / 1,227 / 1,282
+  - unspent: 8,999 / 9,000 / 9,000
+  - signature cache: 52,763 / 35,116 / 41,914. It is bounded at 65,536 by design and cycles.
+  - store index: 27 / 80 / 38
+  - The rest held at 0 to 3.
+- **Before this step,** the last hour run, under the default allocator, peaked at 251 MiB of resident memory in the middle third and 264 MiB in the last third.
+
+**Open items.**
+- **The node binary still uses the default allocator.** Switching it to jemalloc, or capping the default allocator's arenas, would likely remove most of the resident rise on real deployments too. That choice should be made with the reference hardware in hand.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 237 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row under jemalloc. No contract code changed.

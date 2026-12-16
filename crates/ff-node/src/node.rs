@@ -484,6 +484,9 @@ pub struct Status {
     pub mempool: usize,
     /// Requests dropped from the mempool because they expired before any batch took them.
     pub mempool_expired: u64,
+    /// Entry counts of the replica's in-memory tables (see `Replica::table_sizes`).
+    #[serde(default)]
+    pub tables: std::collections::BTreeMap<String, usize>,
     /// Requests this node sent on to the leader after holding them a second with no batch taking
     /// them, and forwarded requests it took in as leader.
     pub forwarded: u64,
@@ -1109,6 +1112,19 @@ pub fn start_with(
                             genesis_root: hex(&genesis_root),
                             mempool: replica.mempool_len(),
                             mempool_expired: replica.mempool_expired,
+                            tables: replica
+                                .table_sizes()
+                                .into_iter()
+                                .chain([
+                                    ("arrivals", arrived.len()),
+                                    ("shipped", shipped.len()),
+                                    (
+                                        "store_index",
+                                        store.as_ref().map_or(0, |s| s.index_len()),
+                                    ),
+                                ])
+                                .map(|(k, v)| (k.to_string(), v))
+                                .collect(),
                             forwarded: replica.forwarded,
                             forwards_taken: replica.forwards_taken,
                             config_held: replica.config_held(),

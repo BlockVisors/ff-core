@@ -220,6 +220,8 @@ impl Checkpoint {
 }
 
 const EVICT_EVERY_NS: u64 = 100_000_000;
+/// Most recent faults a replica keeps for inspection.
+pub const FAULTS_KEPT: usize = 256;
 /// A follower that has held a request this long without any batch taking it sends it to the
 /// leader, then again after each further wait. Normal commit latency is milliseconds, so a request
 /// still pending after this is one the leader most likely never received (it was down, or the
@@ -320,7 +322,11 @@ pub struct Replica {
     last_progress_ns: u64,
     vc_backoff: u64,
     pub behavior: Behavior,
-    pub faults_seen: Vec<ReplicaFault>,
+    /// The most recent faults this replica saw, at most [`FAULTS_KEPT`] (older ones leave as new
+    /// ones arrive, so a long run with occasional faults does not grow it without end).
+    pub faults_seen: std::collections::VecDeque<ReplicaFault>,
+    /// Every fault seen since start, including those no longer in `faults_seen`.
+    pub faults_total: u64,
     /// (batch_seq, state_root) after each commit, for divergence checks.
     pub roots: Vec<(u64, [u8; 32])>,
     pub receipts_released: u64,
@@ -458,7 +464,8 @@ impl Replica {
             last_progress_ns: 0,
             vc_backoff: 1,
             behavior: Behavior::Honest,
-            faults_seen: Vec::new(),
+            faults_seen: Default::default(),
+            faults_total: 0,
             roots: Vec::new(),
             receipts_released: 0,
             reverts: 0,
@@ -512,6 +519,28 @@ impl Replica {
     pub fn header_hashes(&self) -> Vec<[u8; 32]> {
         self.log.iter().map(|b| b.0.hash()).collect()
     }
+    /// Entry counts of the replica's in-memory tables, for spotting one that keeps growing.
+    pub fn table_sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("log", self.log.len()),
+            ("committed_digests", self.committed_digests.len()),
+            ("receipts", self.receipts.len()),
+            ("roots", self.roots.len()),
+            ("signed", self.signed.len()),
+            ("votes", self.votes.len()),
+            ("view_changes", self.view_changes.len()),
+            ("ckpt_votes", self.ckpt_votes.len()),
+            ("snapshots", self.snapshots.len()),
+            ("mempool", self.mempool.len()),
+            ("mempool_seen", self.mempool_seen.len()),
+            ("unspent", self.unspent.by_key.len()),
+            ("config_held", self.config_held.len()),
+            ("faults_seen", self.faults_seen.len()),
+            ("pending_ckpt_for", self.pending_ckpt_for.len()),
+            ("verify_memo", self.memo.as_ref().map_or(0, |m| m.len())),
+        ]
+    }
+
     pub fn mempool_len(&self) -> usize {
         self.mempool.len()
     }
@@ -613,6 +642,14 @@ impl Replica {
                 self.forwards_taken += 1;
             }
         }
+    }
+
+    fn note_fault(&mut self, f: ReplicaFault) {
+        if self.faults_seen.len() >= FAULTS_KEPT {
+            self.faults_seen.pop_front();
+        }
+        self.faults_seen.push_back(f);
+        self.faults_total += 1;
     }
 
     /// Deterministic stand-in for the leader sequencer's τ_v decision.
@@ -952,8 +989,7 @@ impl Replica {
         let hh = header.hash();
         match self.signed.get(&key) {
             Some(prev) if *prev != hh => {
-                self.faults_seen
-                    .push(ReplicaFault::BadProposal("already signed another header"));
+                self.note_fault(ReplicaFault::BadProposal("already signed another header"));
                 return None;
             }
             Some(_) => {}
@@ -1171,8 +1207,7 @@ impl Replica {
             self.epoch = header.epoch;
         }
         if from != self.leader_of(header.epoch) {
-            self.faults_seen
-                .push(ReplicaFault::BadProposal("not leader"));
+            self.note_fault(ReplicaFault::BadProposal("not leader"));
             return;
         }
         if header.batch_seq > self.committed_seq() + 1 {
@@ -1204,7 +1239,7 @@ impl Replica {
             self.revert_spec();
         }
         let bad = |s: &mut Self, why: &'static str| {
-            s.faults_seen.push(ReplicaFault::BadProposal(why));
+            s.note_fault(ReplicaFault::BadProposal(why));
         };
         if header.prev_header_hash != self.last_header_hash {
             return bad(self, "prev_header_hash");
@@ -1275,7 +1310,7 @@ impl Replica {
         if rc != header.result_commitment || cc != header.batch_chain_commitment || !verdicts_ok {
             self.engine.revert_to(mark);
             self.reverts += 1;
-            self.faults_seen.push(ReplicaFault::CommitmentMismatch);
+            self.note_fault(ReplicaFault::CommitmentMismatch);
             out.push((
                 To::All,
                 Msg::Fault {
@@ -1667,7 +1702,7 @@ impl Replica {
                 || chain_commitment(&self.chain, &b, &rc) != h.batch_chain_commitment
             {
                 self.engine.revert_to(mark);
-                self.faults_seen.push(ReplicaFault::CommitmentMismatch);
+                self.note_fault(ReplicaFault::CommitmentMismatch);
                 return;
             }
             self.commit(h, b, qc, outs, out);
@@ -1763,6 +1798,32 @@ mod tests {
         );
         e.config_credit(1, 1, 1_000_000);
         e
+    }
+
+    /// A long run with occasional faults keeps only the most recent ones, and counts them all.
+    #[test]
+    fn the_fault_list_keeps_the_most_recent_and_counts_all() {
+        let key = SigningKey::from_slice(&[1; 32]).unwrap();
+        let cfg = Config {
+            n: 4,
+            batch_max: 8,
+            t_vc_ns: 20_000_000,
+            max_skew_ns: 50_000_000,
+            checkpoint_every: 25,
+            retain_batches: u64::MAX,
+        };
+        let peers = vec![*key.verifying_key(); 4];
+        let mut r = Replica::new(0, cfg, key, peers, engine());
+        for _ in 0..FAULTS_KEPT + 10 {
+            r.note_fault(ReplicaFault::CommitmentMismatch);
+        }
+        r.note_fault(ReplicaFault::BadProposal("last"));
+        assert_eq!(r.faults_seen.len(), FAULTS_KEPT);
+        assert_eq!(r.faults_total, FAULTS_KEPT as u64 + 11);
+        assert_eq!(
+            r.faults_seen.back(),
+            Some(&ReplicaFault::BadProposal("last"))
+        );
     }
 
     /// Regression from the Phase 5 soak (seed 0x5eed, ~70 virtual seconds, rotating

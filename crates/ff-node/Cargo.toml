@@ -30,6 +30,8 @@ hkdf = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 
 [lints]
 workspace = true

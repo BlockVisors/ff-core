@@ -505,6 +505,11 @@ impl Store {
         Ok(true)
     }
 
+    /// Batches the log's in-memory offset index covers.
+    pub fn index_len(&self) -> usize {
+        self.index.len()
+    }
+
     /// The snapshot at `seq` is durable: start the log after it and drop older snapshots.
     fn snapshot_written(&mut self, seq: u64) -> std::io::Result<()> {
         self.snapshot_seq = seq;
