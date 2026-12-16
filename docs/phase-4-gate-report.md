@@ -1161,3 +1161,42 @@ Tests: 233 Rust tests pass and 10 are ignored by default (the Hardhat tests, the
 - **New simulator test, `a_lost_round_with_only_config_records_pending_still_commits_them`.** Every message of the first 50 ms is lost while each replica holds one record due at batch 1. It failed before the change ("replica 0 never committed the record"). Now every replica commits the record, with safety checks passing.
 
 Tests: 234 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: no accepted request is lost (2026-12-16)
+
+**What changed.** A follower that has held a request for a second without any batch taking it now sends it to the current leader (a new `Forward` message, at most 256 requests each). The leader checks each signature and takes the request into its mempool like a client submission. A follower sends a request again after each further second it stays pending.
+
+**Why.** The soak now checks that every request a node accepted was committed exactly once, and the first one-hour run failed that check.
+- **What the hour showed.** Memory stayed flat at about 233 to 251 MiB over 59 restarts, and the longest commit gap on a running node was 0.82 s. But the node that never restarted committed 1,078,781 of 1,080,007 accepted requests. 1,226 were missing.
+- **What was happening.** A 9-minute run with a restart every 30 s reproduced it. After the leader restarted, 615 requests sat in two followers' mempools for 30 s and then expired. The restarted node came back as leader without the requests clients had sent while it was down. It kept committing newer requests, so the followers saw progress and never timed out into a new view. Nothing passed the missing requests to the leader.
+- **Why forwarding rather than a view change.** A follower that alone holds a request would move to a new view by itself and stop voting with the others. Forwarding needs no view change, and a request one node holds is enough.
+
+**The soak's no-loss check.**
+- **Accepted** means some node answered that it queued the request. The other nodes answer that it is already pending.
+- **One witness node never restarts.** On its turn as leader a follower restarts instead. It installs no checkpoint, so it commits every batch itself.
+- **At the end** the test waits for every client call to finish and for every mempool to drain. It then requires the witness's count of committed requests to equal the accepted count. A lost request or a request committed twice would break the equality.
+- The 5-second table now shows requests forwarded and requests expired, summed over the running nodes.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second).**
+
+| Run | Restarts | Accepted | Committed by the witness | Forwarded | Expired | Longest commit gap | Memory, middle third / last third |
+|---|---|---|---|---|---|---|---|
+| 9 minutes, a restart every 30 s | 17 | 162,016 | 162,016 | 2 | 0 | 0.31 s | 233 / 252 MiB |
+| An hour, a restart every 60 s | 59 | 1,080,025 | 1,080,025 | 13,542 at the last row | 0 | 1.34 s | 251 / 264 MiB |
+
+- **The hour run before the fix lost 1,226 requests.** With the fix, none was lost and none expired. A first hour run with the fix was cut short at 57 minutes by a VM restart, also with nothing expired. The full rerun above passed the end check.
+- **Memory over the hour.** After the first 5 minutes it held between 216 and 264 MiB. The last third peaked 13 MiB above the middle third, inside the test's limit. A longer run would show whether that slow rise levels off.
+- **The 1.34 s commit gap** is the longest any running node went without a commit, across 59 restarts.
+- **The forwarded and expired columns are counts since each node's last start**, summed over the running nodes, so they drop when a node restarts.
+
+**How it was checked.**
+- **New simulator test, `requests_only_followers_hold_reach_the_leader_and_commit`.** For the first 1.5 s, one valid request in ten is submitted to the followers but not the leader. Load runs for 3 s. Every request commits on every replica, nothing expires, and no view change happens. The leader takes exactly the requests it missed. The test fails without forwarding ("replica 0 lacks a forwarded request").
+- **Codec.** The new message round-trips with the others. A forward carrying more than 256 requests is refused whole.
+- **Goldens.** The simulator's L1-trace golden and the exit-path golden did not move: no existing simulated run holds a request for a second.
+
+**Open items.**
+- **A proposal that overtakes the previous commit certificate is dropped.** The follower asks to sync the missing batch, but the proposal is not re-sent, so the round ends in a view change. The nodes' TCP links deliver in order, so this shows only in the simulator with reordering on. The new test uses in-order delivery for that reason.
+- **A leader that ignores forwarded requests is not replaced for it.** Censorship by the leader is the forced-entry path's job (L1), which already replaces a leader that leaves out an overdue forced entry.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 235 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.

@@ -258,6 +258,14 @@ pub fn encode(m: &Msg) -> Vec<u8> {
                 w.batch(b);
             }
         }
+        Msg::Forward { from, requests } => {
+            w.u8(10);
+            w.u32(*from);
+            w.len(requests.len());
+            for r in requests {
+                w.request(r);
+            }
+        }
     }
     w.0
 }
@@ -519,6 +527,18 @@ pub fn decode(b: &[u8]) -> Result<Msg, CodecError> {
                 let n = r.count(245, "batches")?;
                 (0..n)
                     .map(|_| Ok((r.header()?, r.body()?, r.qc()?)))
+                    .collect::<Result<_, CodecError>>()?
+            },
+        },
+        10 => Msg::Forward {
+            from: r.u32()?,
+            requests: {
+                let n = r.count(SIGNED_REQUEST_LEN, "forwarded requests")?;
+                if n > ff_replica::replica::FORWARD_MAX {
+                    return Err(CodecError::TooLong("forwarded requests"));
+                }
+                (0..n)
+                    .map(|_| r.request())
                     .collect::<Result<_, CodecError>>()?
             },
         },

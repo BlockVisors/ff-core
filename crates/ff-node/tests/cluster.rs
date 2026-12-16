@@ -2033,6 +2033,9 @@ async fn four_nodes_soak_with_restarts() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let rate: u64 = 300;
+    // A node that runs throughout: it commits every batch itself, so its count of committed
+    // requests covers the whole run.
+    const WITNESS: usize = 0;
     let c = Arc::new(Cluster::with("soak", true).await);
     let cfg = |c: &Cluster, i: u32| {
         let mut cfg = c.config(i);
@@ -2057,13 +2060,15 @@ async fn four_nodes_soak_with_restarts() {
     let up: Arc<std::sync::Mutex<Vec<bool>>> = Arc::new(std::sync::Mutex::new(vec![true; 4]));
     let stop = Arc::new(AtomicBool::new(false));
     let accepted = Arc::new(AtomicU64::new(0));
+    let inflight = Arc::new(AtomicU64::new(0));
     let loader = {
-        let (http, all, up, stop, accepted) = (
+        let (http, all, up, stop, accepted, inflight) = (
             http.clone(),
             all.clone(),
             up.clone(),
             stop.clone(),
             accepted.clone(),
+            inflight.clone(),
         );
         tokio::spawn(async move {
             let start = Instant::now();
@@ -2082,8 +2087,10 @@ async fn four_nodes_soak_with_restarts() {
                     let u = up.lock().unwrap();
                     (0..4).filter(|&i| u[i]).map(|i| all[i]).collect()
                 };
-                let (http, accepted) = (http.clone(), accepted.clone());
+                let (http, accepted, inflight) = (http.clone(), accepted.clone(), inflight.clone());
+                inflight.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
+                    // Accepted: some node queued it (the others answer that it is pending).
                     let mut ok = false;
                     for a in targets {
                         if let Ok(resp) = http
@@ -2092,12 +2099,15 @@ async fn four_nodes_soak_with_restarts() {
                             .send()
                             .await
                         {
-                            ok |= resp.status().is_success();
+                            if let Ok(j) = resp.json::<serde_json::Value>().await {
+                                ok |= j["admission"] == "Queued";
+                            }
                         }
                     }
                     if ok {
                         accepted.fetch_add(1, Ordering::Relaxed);
                     }
+                    inflight.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             k
@@ -2108,12 +2118,14 @@ async fn four_nodes_soak_with_restarts() {
         "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, a restart every {restart_every} s"
     );
     println!(
-        "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>10} {:>10}",
+        "  {:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
         "t(s)",
         "commits",
         "req/s",
         "since last commit (ms)",
         "mempool",
+        "forwarded",
+        "expired",
         "rss MiB",
         "p2c mean",
         "queue mean"
@@ -2155,10 +2167,16 @@ async fn four_nodes_soak_with_restarts() {
                 .cloned()
                 .expect("a node is up");
             let leader = (s0.epoch % 4) as usize;
-            let victim = if restarts % 2 == 0 {
-                (leader + 1) % 4
+            // The witness never restarts; on its turn as leader a follower goes instead.
+            let follower = if (leader + 1) % 4 == WITNESS {
+                (leader + 2) % 4
             } else {
+                (leader + 1) % 4
+            };
+            let victim = if restarts % 2 == 1 && leader != WITNESS {
                 leader
+            } else {
+                follower
             };
             restarts += 1;
             println!(
@@ -2206,11 +2224,13 @@ async fn four_nodes_soak_with_restarts() {
                 None => (0, 0, 0),
             };
             println!(
-                "  {el:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>10.2?} {:>10.2?}",
+                "  {el:>5} {:>8} {:>9} {:>22} {:>9} {:>9} {:>9} {:>9} {:>10.2?} {:>10.2?}",
                 v[0].committed_seq,
                 rate_now,
                 gaps.join("/"),
                 v.iter().map(|s| s.mempool).max().unwrap(),
+                v.iter().map(|s| s.forwarded).sum::<u64>(),
+                v.iter().map(|s| s.mempool_expired).sum::<u64>(),
                 rss / 1024,
                 Duration::from_nanos(p2c),
                 Duration::from_nanos(qw),
@@ -2221,17 +2241,32 @@ async fn four_nodes_soak_with_restarts() {
     }
     stop.store(true, Ordering::Relaxed);
     let sent = loader.await.unwrap();
+    while inflight.load(Ordering::Relaxed) > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::time::sleep(Duration::from_secs(1)).await;
     let v = wait_for(&http, &all, "nodes agree after the soak", |v| {
         agree(v) && v.iter().all(|s| s.mempool == 0)
     })
     .await;
     let accepted = accepted.load(Ordering::Relaxed);
+    let w = &v[WITNESS];
     println!(
-        "  end: {} batches, {} requests committed (node 0 since its last start), {sent} sent, \
-         {accepted} accepted by a node, {restarts} restarts, longest commit gap on a running \
-         node {worst_gap:.2?}",
-        v[0].committed_seq, v[0].committed_requests
+        "  end: {} batches, {sent} requests sent, {accepted} accepted (queued by a node), {} \
+         committed (witness node {WITNESS}), {restarts} restarts, longest commit gap on a \
+         running node {worst_gap:.2?}",
+        w.committed_seq, w.committed_requests
+    );
+    // No accepted request was lost, and none committed twice: the witness committed every
+    // batch itself (it never restarted and installed no checkpoint), and it counts each
+    // committed batch's requests once.
+    assert_eq!(
+        w.storage.checkpoints_installed, 0,
+        "the witness skipped batches"
+    );
+    assert_eq!(
+        w.committed_requests, accepted,
+        "accepted requests and commits differ"
     );
     // Memory: the last third of the run against the middle third.
     if rss_samples.len() >= 6 {

@@ -482,6 +482,12 @@ pub struct Status {
     pub committed_root: String,
     pub genesis_root: String,
     pub mempool: usize,
+    /// Requests dropped from the mempool because they expired before any batch took them.
+    pub mempool_expired: u64,
+    /// Requests this node sent on to the leader after holding them a second with no batch taking
+    /// them, and forwarded requests it took in as leader.
+    pub forwarded: u64,
+    pub forwards_taken: u64,
     pub config_held: usize,
     /// Governed records this node's book has consumed, by proposal id (applied or refused),
     /// including in a batch it has executed and not yet committed.
@@ -1020,6 +1026,7 @@ pub fn start_with(
                     let named = match &m {
                         Msg::ViewChange { from: f, .. }
                         | Msg::SyncRequest { from: f, .. }
+                        | Msg::Forward { from: f, .. }
                         | Msg::Fault { from: f, .. } => Some(*f),
                         _ => None,
                     };
@@ -1101,6 +1108,9 @@ pub fn start_with(
                             ),
                             genesis_root: hex(&genesis_root),
                             mempool: replica.mempool_len(),
+                            mempool_expired: replica.mempool_expired,
+                            forwarded: replica.forwarded,
+                            forwards_taken: replica.forwards_taken,
                             config_held: replica.config_held(),
                             records_consumed: replica
                                 .engine
