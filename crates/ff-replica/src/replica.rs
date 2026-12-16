@@ -341,6 +341,8 @@ pub struct Replica {
     pub early_taken: u64,
     awaiting_body: Option<Qc>,
     progress_mark: bool,
+    /// Tick time of the last commit this replica saw.
+    last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
     pub checkpoint_installs: u64,
     /// Test instrumentation: compare the state root after every revert with the last committed root.
@@ -475,6 +477,7 @@ impl Replica {
             early_taken: 0,
             awaiting_body: None,
             progress_mark: false,
+            last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
             receipts: Vec::new(),
@@ -599,7 +602,10 @@ impl Replica {
         for d in self.mempool.keys() {
             self.mempool_seen.entry(*d).or_insert(now);
         }
-        if self.is_leader() {
+        // A follower that is not committing is the one cut off or behind: what it holds has
+        // most likely committed elsewhere already, and its links may be down. Forward only
+        // while in step with the others.
+        if self.is_leader() || now.saturating_sub(self.last_commit_ns) > FORWARD_AFTER_NS {
             return;
         }
         let mut due: Vec<(u64, [u8; 32])> = self
@@ -776,6 +782,9 @@ impl Replica {
         }
         if self.last_progress_ns == 0 || self.progress_mark {
             self.last_progress_ns = now;
+            if self.progress_mark {
+                self.last_commit_ns = now;
+            }
             self.progress_mark = false;
         }
         let waiting = self.spec.is_some()

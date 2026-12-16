@@ -259,7 +259,7 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             }
         }
         Msg::Forward { from, requests } => {
-            w.u8(10);
+            w.u8(TAG_FORWARD);
             w.u32(*from);
             w.len(requests.len());
             for r in requests {
@@ -530,7 +530,7 @@ pub fn decode(b: &[u8]) -> Result<Msg, CodecError> {
                     .collect::<Result<_, CodecError>>()?
             },
         },
-        10 => Msg::Forward {
+        TAG_FORWARD => Msg::Forward {
             from: r.u32()?,
             requests: {
                 let n = r.count(SIGNED_REQUEST_LEN, "forwarded requests")?;
@@ -568,6 +568,9 @@ pub enum Wire {
     },
 }
 
+// One tag space for every frame: message tags (0..=9, and TAG_FORWARD) and the wire-only
+// tags below must never overlap, or a frame decodes as the wrong kind and the link closes.
+const TAG_FORWARD: u8 = 13;
 const TAG_CHECKPOINT: u8 = 10;
 const TAG_WINDOW_ASK: u8 = 11;
 const TAG_WINDOW_SIG: u8 = 12;

@@ -428,3 +428,23 @@ fn window_asks_and_signatures_round_trip_and_damage_is_refused() {
     assert!(decode_wire(&forged).is_err());
 }
 // ff:synthetic-end
+
+/// Every replica message reaches the peer as itself through the link's framing
+/// (`encode_wire`/`decode_wire`), not only through `encode`/`decode`. A forward once shared its
+/// tag with checkpoints: it decoded as a bad checkpoint and closed the link.
+#[test]
+fn every_message_round_trips_through_the_wire_framing() {
+    use ff_node::codec::{decode_wire, encode_wire, Wire};
+    let (c, _) = corpus();
+    let mut all = c;
+    all.extend(hand_built());
+    assert!(all.iter().any(|m| matches!(m, Msg::Forward { .. })));
+    for m in all {
+        let b = encode_wire(&Wire::Msg(m.clone()));
+        match decode_wire(&b) {
+            Ok(Wire::Msg(d)) => assert_eq!(format!("{d:?}"), format!("{m:?}")),
+            Ok(_) => panic!("{m:?} came back as another kind of frame"),
+            Err(e) => panic!("{m:?} was refused: {e:?}"),
+        }
+    }
+}
