@@ -17,6 +17,8 @@ pub struct Sim {
     pub partitioned: BTreeSet<u32>,
     /// Links that drop every message, as (from, to): for splits and single cut links.
     pub blocked: BTreeSet<(u32, u32)>,
+    /// Extra delay on a link, as (from, to) -> ns: for slow nodes. Added to every message on it.
+    pub slow: BTreeMap<(u32, u32), u64>,
     pub delivered: u64,
     pub dropped: u64,
     /// Bulk state transfers (checkpoint shipping) in flight: (due, target, checkpoint).
@@ -40,6 +42,7 @@ impl Sim {
             drop_per_million: 0,
             partitioned: BTreeSet::new(),
             blocked: BTreeSet::new(),
+            slow: BTreeMap::new(),
             delivered: 0,
             dropped: 0,
             transfers: Vec::new(),
@@ -68,7 +71,9 @@ impl Sim {
             self.dropped += 1;
             return;
         }
-        let d = self.delay_min_ns + self.rand() % self.delay_jitter_ns.max(1);
+        let d = self.delay_min_ns
+            + self.rand() % self.delay_jitter_ns.max(1)
+            + self.slow.get(&(from, to)).copied().unwrap_or(0);
         self.seq += 1;
         self.queue.insert((self.now + d, self.seq), (to, from, msg));
     }

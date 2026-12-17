@@ -472,6 +472,30 @@ impl L1Settings {
     }
 }
 
+/// View changes and recoveries, counted since the node started.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConsensusStatus {
+    /// Faults this replica noted in proposals or commits (a refused proposal, say).
+    pub faults: u64,
+    /// The latest of them, if any.
+    pub last_fault: Option<String>,
+    /// Views joined because f+1 peers had moved on.
+    pub views_joined: u64,
+    /// Views led and handed on because a proposal went stale before the view formed.
+    pub views_handed_on: u64,
+    /// Proposals sent again when their view formed after them.
+    pub proposals_resent: u64,
+    /// Batches applied from peers' logs rather than through a round.
+    pub batches_synced: u64,
+    /// Times the last committed header was swapped for a peer's certified header of the same
+    /// batch (certified in one view, proposed again in the next).
+    #[serde(default)]
+    pub headers_adopted: u64,
+    /// First bytes of the last committed batch's header hash, in hex.
+    #[serde(default)]
+    pub last_header: String,
+}
+
 /// What `GET /v1/status` returns. No secrets.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
@@ -499,6 +523,9 @@ pub struct Status {
     pub storage: StorageStatus,
     /// Peer messages dropped because the sender they name is not the peer that sent them.
     pub peer_msgs_refused: u64,
+    /// How this replica's view changes and recoveries went since it started.
+    #[serde(default)]
+    pub consensus: ConsensusStatus,
     /// Client requests in batches this node has committed since it started.
     pub committed_requests: u64,
     /// The L1 watcher, when the node has one.
@@ -1147,6 +1174,19 @@ pub fn start_with(
                                 ..storage.clone()
                             },
                             peer_msgs_refused,
+                            consensus: ConsensusStatus {
+                                faults: replica.faults_total,
+                                last_fault: replica.faults_seen.back().map(|f| format!("{f:?}")),
+                                views_joined: replica.views_joined,
+                                views_handed_on: replica.views_handed_on,
+                                proposals_resent: replica.proposals_resent,
+                                batches_synced: replica.state_transfers,
+                                headers_adopted: replica.headers_adopted,
+                                last_header: replica.last_header_hash()[..4]
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect(),
+                            },
                             committed_requests: counted.1,
                             l1: l1.as_ref().map(|w| {
                                 let s = w.snapshot();

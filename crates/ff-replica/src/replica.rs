@@ -18,6 +18,19 @@ pub enum Behavior {
 pub enum ReplicaFault {
     CommitmentMismatch,
     BadProposal(&'static str),
+    /// A peer's sync answer that does not follow this replica's last committed batch: the
+    /// batch's sequence number, and the first bytes of the hash it names and of this
+    /// replica's own last header hash.
+    SyncMismatch {
+        seq: u64,
+        theirs: [u8; 4],
+        ours: [u8; 4],
+    },
+    /// A peer holds a certified batch at a height where this replica committed a different one
+    /// (not merely the same batch under another view's header).
+    ConflictingCommit {
+        seq: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -351,6 +364,10 @@ pub struct Replica {
     pub views_joined: u64,
     /// Proposals sent again when the view they were made in formed after them.
     pub proposals_resent: u64,
+    /// Times this replica swapped its last header for a peer's certified header of the same batch.
+    pub headers_adopted: u64,
+    /// Height and time of the last [`Replica::ask_reconcile`].
+    reconcile_asked: Option<(u64, u64)>,
     /// Tick time of the last commit this replica saw.
     last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -492,6 +509,8 @@ impl Replica {
             peer_views: BTreeMap::new(),
             views_joined: 0,
             proposals_resent: 0,
+            headers_adopted: 0,
+            reconcile_asked: None,
             last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
@@ -557,6 +576,11 @@ impl Replica {
             ("pending_ckpt_for", self.pending_ckpt_for.len()),
             ("verify_memo", self.memo.as_ref().map_or(0, |m| m.len())),
         ]
+    }
+
+    /// Hash of the header of the last batch this replica committed.
+    pub fn last_header_hash(&self) -> [u8; 32] {
+        self.last_header_hash
     }
 
     pub fn mempool_len(&self) -> usize {
@@ -1328,6 +1352,7 @@ impl Replica {
             s.note_fault(ReplicaFault::BadProposal(why));
         };
         if header.prev_header_hash != self.last_header_hash {
+            self.ask_reconcile(now, out);
             return bad(self, "prev_header_hash");
         }
         if header.state_machine_version != STATE_MACHINE_VERSION {
@@ -1766,6 +1791,71 @@ impl Replica {
         ));
     }
 
+    /// The batch after ours names a different header for our last batch. That happens when a
+    /// batch was certified in one view and, its commit not yet seen by the others, proposed again
+    /// in the next: same contents, but a header names its view, so a second hash. Asks every peer
+    /// for its own copy of our last batch (at most once per [`SYNC_ASK_EVERY_NS`]) so that
+    /// [`Replica::reconcile_last`] can compare them.
+    fn ask_reconcile(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
+        let seq = self.committed_seq();
+        if seq == 0 || self.log.is_empty() {
+            return;
+        }
+        if let Some((s, at)) = self.reconcile_asked {
+            if s == seq && now < at.saturating_add(SYNC_ASK_EVERY_NS) {
+                return;
+            }
+        }
+        self.reconcile_asked = Some((seq, now));
+        out.push((
+            To::All,
+            Msg::SyncRequest {
+                from: self.id,
+                have_seq: seq - 1,
+            },
+        ));
+    }
+
+    /// A peer's certified copy of the last batch this replica committed. If its header differs
+    /// from ours only in the view it names (same place in the chain, same requests, same result,
+    /// same chain commitment), both certify the same batch: adopt the peer's header, so that the
+    /// batches after it link to ours. A different batch at the same height would mean two
+    /// conflicting commits; it is refused and recorded.
+    fn reconcile_last(&mut self, h: BatchHeader, b: BatchBody, qc: Qc) {
+        let Some(ours) = self.log.last() else {
+            return;
+        };
+        let hh = h.hash();
+        if ours.0.hash() == hh {
+            return;
+        }
+        if qc.phase != Phase::Commit
+            || qc.header_hash != hh
+            || qc.batch_seq != h.batch_seq
+            || !qc.verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
+            || h.requests_hash != b.requests_hash()
+        {
+            return;
+        }
+        let o = &ours.0;
+        let same = o.batch_seq == h.batch_seq
+            && o.prev_header_hash == h.prev_header_hash
+            && o.requests_hash == h.requests_hash
+            && o.result_commitment == h.result_commitment
+            && o.batch_chain_commitment == h.batch_chain_commitment
+            && o.batch_time_ns == h.batch_time_ns
+            && o.first_seq_no == h.first_seq_no
+            && o.request_count == h.request_count;
+        if !same {
+            self.note_fault(ReplicaFault::ConflictingCommit { seq: h.batch_seq });
+            return;
+        }
+        let last = self.log.len() - 1;
+        self.log[last] = (h, b, qc);
+        self.last_header_hash = hh;
+        self.headers_adopted += 1;
+    }
+
     fn on_sync_request(&mut self, from: u32, have_seq: u64, out: &mut Vec<(To, Msg)>) {
         if have_seq >= self.log_base {
             // At most SYNC_BATCHES_MAX: the requester asks again once it has applied them.
@@ -1807,6 +1897,10 @@ impl Replica {
         out: &mut Vec<(To, Msg)>,
     ) {
         for (h, b, qc) in batches {
+            if h.batch_seq == self.committed_seq() && !self.log.is_empty() {
+                self.reconcile_last(h, b, qc);
+                continue;
+            }
             if h.batch_seq != self.committed_seq() + 1 {
                 continue;
             }
@@ -1816,7 +1910,17 @@ impl Replica {
             {
                 return;
             }
-            if h.prev_header_hash != self.last_header_hash || h.requests_hash != b.requests_hash() {
+            if h.prev_header_hash != self.last_header_hash {
+                let four = |x: &[u8; 32]| [x[0], x[1], x[2], x[3]];
+                self.note_fault(ReplicaFault::SyncMismatch {
+                    seq: h.batch_seq,
+                    theirs: four(&h.prev_header_hash),
+                    ours: four(&self.last_header_hash),
+                });
+                self.ask_reconcile(now, out);
+                return;
+            }
+            if h.requests_hash != b.requests_hash() {
                 return;
             }
             self.revert_spec();

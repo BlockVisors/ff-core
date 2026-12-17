@@ -1672,6 +1672,152 @@ fn split_heals_recover_whatever_views_and_proposals_were_left() {
     );
 }
 
+/// A replica whose links are slow (half a view-change timeout each way), leader or not, must
+/// not stop the others, and must keep up itself once its links are fast again.
+#[test]
+fn a_slow_replica_never_stalls_the_cluster() {
+    for seed in 0..12u64 {
+        let mut s = sim(500 + seed, &[]);
+        let reqs = workload(20_000, seed);
+        let mut i = 0;
+        let mut step = |s: &mut Sim, ms: u64| {
+            let end = s.now + ms * MS;
+            while s.now < end {
+                if i < reqs.len() {
+                    for rep in &mut s.replicas {
+                        rep.submit(reqs[i]);
+                    }
+                    i += 1;
+                }
+                let t = s.now + MS;
+                s.run_until(t, 250_000);
+            }
+        };
+        for round in 0..4u64 {
+            step(&mut s, 300);
+            let leader = (s.replicas[0].epoch % 4) as u32;
+            let x = if round % 2 == 0 {
+                leader
+            } else {
+                (leader + 1) % 4
+            };
+            for o in 0..4u32 {
+                if o != x {
+                    let d = (6 + (seed * 7 + round * 3) % 20) * MS;
+                    s.slow.insert((x, o), d);
+                    s.slow.insert((o, x), d);
+                }
+            }
+            let mut worst = 0u64;
+            let mut last: Vec<(u64, u64)> = s
+                .replicas
+                .iter()
+                .map(|r| (r.committed_seq(), s.now))
+                .collect();
+            for _ in 0..1_000 {
+                step(&mut s, 1);
+                for (k, r) in s.replicas.iter().enumerate() {
+                    if r.committed_seq() > last[k].0 {
+                        last[k] = (r.committed_seq(), s.now);
+                    } else if k as u32 != x {
+                        worst = worst.max((s.now - last[k].1) / MS);
+                    }
+                }
+            }
+            let slow_gap = (s.now - last[x as usize].1) / MS;
+            let slow_seq = s.replicas[x as usize].committed_seq();
+            let top = s.replicas.iter().map(|r| r.committed_seq()).max().unwrap();
+            s.slow.clear();
+            step(&mut s, 300);
+            let behind = top - slow_seq;
+            let after: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+            assert!(
+                worst <= 100,
+                "seed {seed} round {round}: a fast replica waited {worst} ms"
+            );
+            let lo = *after.iter().min().unwrap();
+            let hi = *after.iter().max().unwrap();
+            assert!(
+                hi - lo <= 5,
+                "seed {seed} round {round}: the slow replica did not catch up: {after:?}"
+            );
+        }
+        assert_eq!(assert_safety(&s), 0, "seed {seed}");
+    }
+}
+
+/// A leader that hears the commit votes for its batch but whose own messages stop getting out
+/// commits that batch alone. The others, locked on it, move to a new view whose leader proposes
+/// it again; a header names its view, so the same batch is committed there under a second hash.
+/// The old leader must adopt that header and catch up, not refuse every batch after it.
+#[test]
+fn a_leader_that_alone_committed_a_reproposed_batch_catches_up() {
+    let mut adopted = 0u64;
+    for seed in 0..10u64 {
+        let mut s = sim(700 + seed, &[]);
+        let reqs = workload(20_000, seed);
+        let mut i = 0;
+        // Advances `us` microseconds, submitting one request every millisecond.
+        let mut run = |s: &mut Sim, us: u64| {
+            let end = s.now + us * 1_000;
+            while s.now < end {
+                if s.now % MS < 10_000 && i < reqs.len() {
+                    for rep in &mut s.replicas {
+                        rep.submit(reqs[i]);
+                    }
+                    i += 1;
+                }
+                let t = s.now + 10_000;
+                s.run_until(t, 250_000);
+            }
+        };
+        for round in 0..6u64 {
+            run(&mut s, (200 + 7 * round + seed) * 1_000);
+            let l = (s.replicas[0].epoch % 4) as usize;
+            // Small steps until the leader holds a prepare certificate for its next batch (its
+            // followers then send their commit votes); cut its outgoing links there. It hears
+            // the commit votes, but its commit certificate never gets out.
+            for _ in 0..20_000 {
+                let r = &s.replicas[l];
+                let want = format!("locked=Some(({}, {}))", r.epoch, r.committed_seq() + 1);
+                if r.debug_state().contains(&want) {
+                    break;
+                }
+                run(&mut s, 10);
+            }
+            for o in 0..4u32 {
+                if o != l as u32 {
+                    s.blocked.insert((l as u32, o));
+                }
+            }
+            run(&mut s, 400_000);
+            s.blocked.clear();
+            run(&mut s, 400_000);
+            let seqs: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+            let (lo, hi) = (*seqs.iter().min().unwrap(), *seqs.iter().max().unwrap());
+            assert!(
+                hi - lo <= 5,
+                "seed {seed} round {round}: a replica is stuck: {seqs:?}"
+            );
+        }
+        assert_eq!(assert_safety(&s), 0, "seed {seed}");
+        for r in &s.replicas {
+            assert!(
+                !r.faults_seen.iter().any(|f| matches!(
+                    f,
+                    ff_replica::replica::ReplicaFault::ConflictingCommit { .. }
+                )),
+                "seed {seed}: conflicting commits"
+            );
+        }
+        adopted += s.replicas.iter().map(|r| r.headers_adopted).sum::<u64>();
+    }
+    assert!(
+        adopted > 0,
+        "no leader was left alone with a re-proposed batch"
+    );
+}
+
 /// With one replica cut off, the other three hold a quorum and must keep committing, whatever
 /// the cut replica was doing (leader or follower, mid-round or between rounds).
 #[test]
