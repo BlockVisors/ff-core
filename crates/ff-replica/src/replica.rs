@@ -368,6 +368,8 @@ pub struct Replica {
     pub headers_adopted: u64,
     /// Height and time of the last [`Replica::ask_reconcile`].
     reconcile_asked: Option<(u64, u64)>,
+    /// The prepare certificate the leader of a view announced with it, by view.
+    view_qc: Option<(u64, Qc)>,
     /// Tick time of the last commit this replica saw.
     last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -511,6 +513,7 @@ impl Replica {
             proposals_resent: 0,
             headers_adopted: 0,
             reconcile_asked: None,
+            view_qc: None,
             last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
@@ -1282,7 +1285,18 @@ impl Replica {
                     self.join_peer_views(now, out);
                 }
             }
-            Msg::NewView { epoch, .. } => {
+            Msg::NewView { epoch, high_qc } => {
+                // The certificate the new view's leader will propose again: keep it, so that
+                // proposal is not refused for its batch time (see `reproposes_certified`).
+                if let Some(qc) = high_qc.filter(|q| {
+                    from == self.leader_of(epoch)
+                        && epoch >= self.epoch
+                        && q.phase == Phase::Prepare
+                        && q.batch_seq == self.committed_seq() + 1
+                        && q.verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
+                }) {
+                    self.view_qc = Some((epoch, qc));
+                }
                 if epoch > self.epoch || (epoch == self.epoch && self.spec.is_none()) {
                     if epoch > self.epoch {
                         self.revert_spec();
@@ -1329,6 +1343,13 @@ impl Replica {
             return;
         }
         if header.batch_seq <= self.committed_seq() {
+            // The leader is behind: it is proposing a batch this replica already committed (the
+            // others committed it while this leader was cut off, say, and it now proposes its
+            // locked copy again). It can only gather votes from replicas as far behind as it is,
+            // so send it what it is missing instead of leaving it to time out.
+            if header.batch_seq + SYNC_BATCHES_MAX as u64 > self.committed_seq() {
+                self.on_sync_request(from, header.batch_seq - 1, out);
+            }
             return;
         }
         if let Some(s) = &self.spec {
@@ -1363,6 +1384,7 @@ impl Replica {
                 .locked
                 .as_ref()
                 .is_none_or(|l| l.1.batch_time_ns != header.batch_time_ns)
+            && !self.reproposes_certified(&header)
         {
             return bad(self, "batch_time skew");
         }
@@ -1706,9 +1728,15 @@ impl Replica {
             // proposal's batch time can be too old for them to accept, and it may not propose
             // another for the same slot. It hands the view on at once instead of leaving the
             // others to time out.
+            // A re-proposed locked batch keeps its first batch time on purpose, however old;
+            // handing the view on would only make the next leader propose it again.
             if self.spec.as_ref().is_some_and(|sp| {
                 sp.header.epoch == new_epoch
                     && now.saturating_sub(sp.header.batch_time_ns) > self.cfg.max_skew_ns
+                    && self
+                        .locked
+                        .as_ref()
+                        .is_none_or(|l| l.1.batch_time_ns != sp.header.batch_time_ns)
             }) {
                 self.views_handed_on += 1;
                 self.start_view_change(new_epoch + 1, now, out);
@@ -1789,6 +1817,24 @@ impl Replica {
                 have_seq,
             },
         ));
+    }
+
+    /// Whether `header` is the batch certified by the prepare certificate its view's leader
+    /// announced, proposed again in this view: the same header but for the view it names. Such
+    /// a proposal keeps the batch time it was first made with, which can be well in the past (a
+    /// split, say), and a replica that did not lock it must still accept it.
+    fn reproposes_certified(&self, header: &BatchHeader) -> bool {
+        let Some((epoch, qc)) = &self.view_qc else {
+            return false;
+        };
+        if *epoch != header.epoch || qc.batch_seq != header.batch_seq {
+            return false;
+        }
+        let first = BatchHeader {
+            epoch: qc.epoch,
+            ..header.clone()
+        };
+        first.hash() == qc.header_hash
     }
 
     /// The batch after ours names a different header for our last batch. That happens when a

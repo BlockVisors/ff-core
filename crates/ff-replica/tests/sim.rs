@@ -1823,6 +1823,77 @@ fn a_leader_that_alone_committed_a_reproposed_batch_catches_up() {
     );
 }
 
+/// A split that starts while a batch is certified but not yet committed. After the heal the
+/// next leader must propose that batch again with its first batch time, long past by then. The
+/// others accept it as the certified batch, and the leader does not take it for a stale
+/// proposal of its own and hand the view on (which made every next leader do the same: about
+/// 365 views in 2 s on real nodes).
+#[test]
+fn a_split_during_a_certified_batch_recovers_without_a_view_storm() {
+    let mut worst_views = 0u64;
+    let mut worst_ms = 0u64;
+    for seed in 0..10u64 {
+        let mut s = sim(900 + seed, &[]);
+        let reqs = workload(20_000, seed);
+        let mut i = 0;
+        let mut run = |s: &mut Sim, us: u64| {
+            let end = s.now + us * 1_000;
+            while s.now < end {
+                if s.now % MS < 10_000 && i < reqs.len() {
+                    for rep in &mut s.replicas {
+                        rep.submit(reqs[i]);
+                    }
+                    i += 1;
+                }
+                let t = s.now + 10_000;
+                s.run_until(t, 250_000);
+            }
+        };
+        for round in 0..4u64 {
+            run(&mut s, (200 + 7 * round + seed) * 1_000);
+            let l = (s.replicas[0].epoch % 4) as usize;
+            for _ in 0..20_000 {
+                let r = &s.replicas[l];
+                let want = format!("locked=Some(({}, {}))", r.epoch, r.committed_seq() + 1);
+                if r.debug_state().contains(&want) {
+                    break;
+                }
+                run(&mut s, 10);
+            }
+            let side = [l as u32, ((l + 1 + round as usize) % 4) as u32];
+            for a in 0..4u32 {
+                for b in 0..4u32 {
+                    if side.contains(&a) != side.contains(&b) {
+                        s.blocked.insert((a, b));
+                    }
+                }
+            }
+            run(&mut s, 1_000_000);
+            let epoch0 = s.replicas.iter().map(|r| r.epoch).max().unwrap();
+            let before: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+            s.blocked.clear();
+            let healed = s.now;
+            while s
+                .replicas
+                .iter()
+                .zip(&before)
+                .any(|(r, b)| r.committed_seq() <= *b + 1)
+                && s.now - healed < 2_000 * MS
+            {
+                run(&mut s, 1_000);
+            }
+            worst_ms = worst_ms.max((s.now - healed) / MS);
+            let epoch1 = s.replicas.iter().map(|r| r.epoch).max().unwrap();
+            worst_views = worst_views.max(epoch1 - epoch0);
+        }
+        assert_eq!(assert_safety(&s), 0, "seed {seed}");
+    }
+    assert!(
+        worst_views <= 8 && worst_ms <= 200,
+        "after a heal: up to {worst_views} view changes, {worst_ms} ms to commit again"
+    );
+}
+
 /// With one replica cut off, the other three hold a quorum and must keep committing, whatever
 /// the cut replica was doing (leader or follower, mid-round or between rounds).
 #[test]
