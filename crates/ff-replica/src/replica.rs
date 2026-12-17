@@ -1789,8 +1789,12 @@ impl Replica {
                     out.push((To::One(from), Msg::Checkpoint(v.clone())));
                 }
             }
-            // Far behind, or behind what we still hold: ship the checkpoint (state transfer).
-            if have_seq + self.cfg.checkpoint_every < c.batch_seq || have_seq < self.log_base {
+            // Behind what we still hold: ship the checkpoint (state transfer). A replica we can
+            // still serve from the log replays it instead, even if it is a checkpoint interval or
+            // more behind: installing a checkpoint skips the batches in between, so that replica
+            // would never apply them itself. (It used to be shipped one at 100 batches behind,
+            // under half a second at full load, which a dropped link easily causes.)
+            if have_seq < self.log_base {
                 self.pending_ckpt_for.push((from, c.batch_seq));
             }
         }

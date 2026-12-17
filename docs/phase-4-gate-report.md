@@ -1327,6 +1327,20 @@ Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **`one_cut_off_replica_never_stalls_the_others`:** passes, over 8 seeds.
 - **The L1-trace golden moved, on purpose.** The simulated soak's view changes now go differently. It was regenerated with `FF_WRITE_GOLDEN=1` and reproduces on a second run. The contract replay passes (34 of 34). The exit-path golden did not move, and the SDK tests pass (9 of 9).
 
+**A second hour on real nodes, and what it still found.** With the changes above, most splits recovered within a second. One gap still reached 8.9 s, and the witness again installed a checkpoint. A 15-minute run of splits only, with every node's view and last commit logged each second around each cut, showed two more causes:
+- **The two sides came out of a split in different views.** For example, two nodes sat in view 129 and two in view 130 for about 5 s after the heal. Each side asked its own view's leader, so neither leader reached a quorum until the lower side's timer fired. By then that timer had backed off to its limit, 16 view-change timeouts (4.8 s on the nodes).
+- **A leader's proposal made before its view formed was not sent again.** The simulator showed this once a test staggered the cuts, so the two sides' timers run out of step as they do on real links. The leader proposed while the others could not hear it. When they joined, the proposal was still fresh, so the leader did not hand the view on, but the others had never received it. Recovery waited 330 ms for a backed-off timer.
+
+**What changed (consensus, second part).**
+- **Replicas join a later view once f+1 peers ask for it.** A replica now sends its view-change request to every peer, not only to the new view's leader. Copies to anyone but the leader leave out the locked batch, so they stay small. When f+1 peers (2 of 4) have asked for views later than a replica's own, at least one of them is honest, so the replica joins the latest view that f+1 of them have reached. This is the usual rule in BFT protocols of this family. A single cut-off or faulty replica cannot move the others this way, and `one_cut_off_replica_never_stalls_the_others` still passes. Requests from before a replica's last commit are forgotten. Counted in `views_joined`.
+- **A leader resends its proposal when its view forms.** If the leader already proposed in the view (and the proposal is still fresh, or it would hand the view on), it sends the proposal to everyone again just after announcing the new view. Counted in `proposals_resent`.
+
+**Simulator results for the second part.** A new test, `split_heals_recover_whatever_views_and_proposals_were_left`, runs 24 splits over 6 seeds. In each, one replica is cut off first for 30 to 63 ms, then the split takes hold for 1.5 to 2 s. Before the resend, the worst recovery was 330 ms. Now it is 21 ms, and the test allows 80 ms. In 5 to 6 of the splits the sides ended in different views. In the simulator those recovered quickly even without the join rule, so this test does not show that rule's effect. The 15-minute run on real nodes below does.
+
+**Splits only, 15 minutes on real nodes, after the second part.** 29 two-and-two splits of 10 s each, one every 30 s. 270,010 requests accepted and 270,010 committed by the witness, which installed no checkpoint. The longest commit gap on a running node was 1.54 s, against 8.92 s before. The per-second traces show every node in the same view and committing again 1 to 2 s after each heal. The remaining time is mostly the links redialling, which backs off up to 2 s.
+
+**The L1-trace golden moved again, on purpose,** and was regenerated the same way. The exit-path golden did not move.
+
 **Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
 
 MIXED_RESULTS
@@ -1335,4 +1349,4 @@ MIXED_RESULTS
 - **Cuts that drop traffic one way only are not covered.** Every cut here blocks a link in both directions.
 - **The figures are dev-VM measurements, not targets met.**
 
-Tests: 240 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed.
+Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed.
