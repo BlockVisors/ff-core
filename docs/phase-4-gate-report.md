@@ -1341,12 +1341,19 @@ Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 
 **The L1-trace golden moved again, on purpose,** and was regenerated the same way. The exit-path golden did not move.
 
+**Why the witness kept installing checkpoints.** A third hour of mixed cuts, with both parts of the consensus change, kept the longest commit gap to 3.18 s, but the witness still installed a checkpoint 11 times and saw 122 fewer requests commit than were accepted. The cause was not the pauses. A node answering a peer's sync request shipped it a checkpoint whenever the peer was more than one checkpoint interval (100 batches) behind the latest stable checkpoint, even though it still held every batch the peer needed in its log. At about 226 batches a second, 100 batches is under half a second, so a dropped link or a short view change was enough.
+- **What changed.** A node now ships a checkpoint only to a peer that is behind its retained log (1,000 batches here). Any peer it can still serve from the log replays the batches, 64 per round trip, and so applies every one of them itself.
+- **What it costs.** A replica that falls behind by more than a checkpoint interval but stays within the log now catches up by replay instead of a jump. That is slower for it, but nothing is skipped, and a replica further behind than the log still gets a checkpoint as before. All 241 Rust tests pass with the change, including the cluster tests that restart a node and expect it to catch up by checkpoint.
+
 **Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
 
-MIXED_RESULTS
+An hour of mixed cuts with all three changes: 59 cuts (20 one-node, 20 two-and-two splits, 19 single links), one every 60 s, each 10 s. The test passed.
+- **Nothing lost.** 1,080,016 requests accepted by a node and 1,080,016 committed by the witness, which installed no checkpoint.
+- **Commits resumed quickly.** The longest gap on a running node was 1.55 s, against 8.92 s in the first hour. That includes every heal after a split.
+- **Memory stayed flat.** Resident memory had a median of 179 MiB in the middle third and 180 MiB in the last third (peaks 197 and 201 MiB). Live heap peaked at 104 MiB in the middle third and 98 MiB in the last.
 
 **Open items.**
 - **Cuts that drop traffic one way only are not covered.** Every cut here blocks a link in both directions.
 - **The figures are dev-VM measurements, not targets met.**
 
-Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed.
+Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.
