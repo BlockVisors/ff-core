@@ -370,6 +370,8 @@ pub struct Replica {
     reconcile_asked: Option<(u64, u64)>,
     /// The prepare certificate the leader of a view announced with it, by view.
     view_qc: Option<(u64, Qc)>,
+    /// The last batch this replica proposed as leader.
+    last_proposal: Option<(BatchHeader, BatchBody)>,
     /// Tick time of the last commit this replica saw.
     last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -514,6 +516,7 @@ impl Replica {
             headers_adopted: 0,
             reconcile_asked: None,
             view_qc: None,
+            last_proposal: None,
             last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
@@ -958,6 +961,16 @@ impl Replica {
         now: u64,
         out: &mut Vec<(To, Msg)>,
     ) {
+        // A leader signs one header per view and height. If its proposal here was dropped (a
+        // certificate for a header it does not hold, say), a fresh one would have a new batch
+        // time and so a new header, which it and every replica that voted may not sign: that
+        // proposal could never be certified. It proposes the same batch again instead.
+        let reuse = reuse.or_else(|| {
+            self.last_proposal
+                .as_ref()
+                .filter(|(h, _)| h.epoch == self.epoch && h.batch_seq == self.committed_seq() + 1)
+                .cloned()
+        });
         let (mut body, batch_time) = match reuse {
             Some((h, b)) => (b, h.batch_time_ns),
             None => {
@@ -1033,6 +1046,7 @@ impl Replica {
             outcomes,
             chain_before: self.chain,
         });
+        self.last_proposal = Some((header.clone(), body.clone()));
         if self.behavior == Behavior::Equivocate && body.requests.len() > 1 {
             // Send a reordered batch to odd-numbered replicas.
             let mut alt = body.clone();
