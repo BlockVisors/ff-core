@@ -2010,10 +2010,26 @@ async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
 struct Links {
     /// `addr[i][p]`: where node `i` dials peer `p`.
     addr: Vec<Vec<SocketAddr>>,
-    /// `blocked[i][p]`: node `i` cannot reach peer `p` (kept symmetric).
-    blocked: Arc<std::sync::Mutex<[[bool; 4]; 4]>>,
+    /// `path[i][p]`: what happens to traffic node `i` sends to peer `p`. Each node sends to a
+    /// peer only on the connection it dialed, so each entry is one direction.
+    path: Arc<std::sync::Mutex<[[Path; 4]; 4]>>,
     conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>>,
 }
+
+/// What a relay does with one direction of traffic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Path {
+    Open,
+    /// Connections close and new ones are refused: the sender sees the link fail.
+    Refused,
+    /// Connections stay up but everything sent is discarded: the sender sees nothing wrong.
+    Silent,
+    /// Every chunk is delivered this many milliseconds late, in order.
+    Slow(u64),
+}
+
+/// Delay of a slow node's links, each way.
+const SLOW_MS: u64 = 150;
 
 /// One fault the partition soak injects.
 #[derive(Clone, Copy, Debug)]
@@ -2024,19 +2040,32 @@ enum Cut {
     Split([usize; 2]),
     /// The link between two nodes only, both ways.
     Link(usize, usize),
+    /// Everything the first node sends the second is silently lost; the other way works.
+    OneWay(usize, usize),
+    /// Every link to and from the node delivers [`SLOW_MS`] late.
+    Slow(usize),
 }
 
 impl Cut {
-    fn pairs(self) -> Vec<(usize, usize)> {
+    fn paths(self) -> Vec<(usize, usize, Path)> {
         let all = (0..4)
             .flat_map(|i| (0..4).map(move |p| (i, p)))
             .filter(|(i, p)| i != p);
         match self {
-            Cut::Node(x) => all.filter(|(i, p)| *i == x || *p == x).collect(),
+            Cut::Node(x) => all
+                .filter(|(i, p)| *i == x || *p == x)
+                .map(|(i, p)| (i, p, Path::Refused))
+                .collect(),
             Cut::Split(g) => all
                 .filter(|(i, p)| g.contains(i) != g.contains(p))
+                .map(|(i, p)| (i, p, Path::Refused))
                 .collect(),
-            Cut::Link(a, b) => vec![(a, b), (b, a)],
+            Cut::Link(a, b) => vec![(a, b, Path::Refused), (b, a, Path::Refused)],
+            Cut::OneWay(a, b) => vec![(a, b, Path::Silent)],
+            Cut::Slow(x) => all
+                .filter(|(i, p)| *i == x || *p == x)
+                .map(|(i, p)| (i, p, Path::Slow(SLOW_MS)))
+                .collect(),
         }
     }
 
@@ -2045,7 +2074,7 @@ impl Cut {
         match self {
             Cut::Node(x) => i != x,
             Cut::Split(_) => false,
-            Cut::Link(..) => true,
+            Cut::Link(..) | Cut::OneWay(..) | Cut::Slow(_) => true,
         }
     }
 }
@@ -2054,7 +2083,7 @@ impl Links {
     // `i` and `p` name the dialer and the peer in each relay task as well as index `addr`.
     #[allow(clippy::needless_range_loop)]
     async fn new(peers: &[SocketAddr]) -> Self {
-        let blocked = Arc::new(std::sync::Mutex::new([[false; 4]; 4]));
+        let path = Arc::new(std::sync::Mutex::new([[Path::Open; 4]; 4]));
         let conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>> =
             Default::default();
         let mut addr = vec![vec![peers[0]; 4]; 4];
@@ -2066,15 +2095,16 @@ impl Links {
                 }
                 let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr[i][p] = l.local_addr().unwrap();
-                let (to, blocked, conns) = (peers[p], blocked.clone(), conns.clone());
+                let (to, path, conns) = (peers[p], path.clone(), conns.clone());
                 tokio::spawn(async move {
-                    while let Ok((mut a, _)) = l.accept().await {
-                        if blocked.lock().unwrap()[i][p] {
+                    while let Ok((a, _)) = l.accept().await {
+                        if path.lock().unwrap()[i][p] == Path::Refused {
                             continue; // dropped: the dial fails and the node retries later
                         }
+                        let path = path.clone();
                         let h = tokio::spawn(async move {
-                            if let Ok(mut b) = tokio::net::TcpStream::connect(to).await {
-                                let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                            if let Ok(b) = tokio::net::TcpStream::connect(to).await {
+                                relay(a, b, move || path.lock().unwrap()[i][p]).await;
                             }
                         });
                         let mut v = conns.lock().unwrap();
@@ -2084,24 +2114,21 @@ impl Links {
                 });
             }
         }
-        Self {
-            addr,
-            blocked,
-            conns,
-        }
+        Self { addr, path, conns }
     }
 
-    /// Apply a cut: the links it names close, and new ones are refused until [`Links::heal`].
+    /// Apply a cut: refused links close and new ones are refused, silent ones discard what is
+    /// sent, slow ones delay it, until [`Links::heal`].
     fn cut(&self, c: Cut) {
-        let pairs = c.pairs();
+        let paths = c.paths();
         {
-            let mut b = self.blocked.lock().unwrap();
-            for (i, p) in &pairs {
-                b[*i][*p] = true;
+            let mut m = self.path.lock().unwrap();
+            for (i, p, x) in &paths {
+                m[*i][*p] = *x;
             }
         }
         for (i, p, h) in self.conns.lock().unwrap().iter() {
-            if pairs.contains(&(*i, *p)) {
+            if paths.contains(&(*i, *p, Path::Refused)) {
                 h.abort();
             }
         }
@@ -2109,7 +2136,7 @@ impl Links {
 
     /// Every link usable again.
     fn heal(&self) {
-        *self.blocked.lock().unwrap() = [[false; 4]; 4];
+        *self.path.lock().unwrap() = [[Path::Open; 4]; 4];
     }
 
     /// Node `i`'s configuration, dialing its peers through the relays.
@@ -2119,6 +2146,50 @@ impl Links {
             peer.addr = self.addr[i][p].to_string();
         }
     }
+}
+
+/// Relays one connection: the dialer's traffic `a` to `b` as `path` says at the moment each
+/// chunk arrives, and the replies (the handshake) back unchanged.
+async fn relay(
+    a: tokio::net::TcpStream,
+    b: tokio::net::TcpStream,
+    path: impl Fn() -> Path + Send + 'static,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut ar, mut aw) = a.into_split();
+    let (mut br, mut bw) = b.into_split();
+    let back = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut br, &mut aw).await;
+    });
+    // Chunks wait here until due, so a slow path keeps their order.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let writer = tokio::spawn(async move {
+        while let Some((due, chunk)) = rx.recv().await {
+            tokio::time::sleep_until(due.into()).await;
+            if bw.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match ar.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let due = match path() {
+            Path::Open => Instant::now(),
+            Path::Slow(ms) => Instant::now() + Duration::from_millis(ms),
+            Path::Silent => continue,
+            Path::Refused => break,
+        };
+        if tx.send((due, buf[..n].to_vec())).is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    let _ = writer.await;
+    back.abort();
 }
 
 // The soak tells live heap (what the program holds) apart from what the allocator keeps, so the
@@ -2165,9 +2236,13 @@ async fn four_nodes_soak_with_restarts() {
     let rate: u64 = 300;
     // `FF_SOAK_FAULT`: instead of restarting a node, cut links for `FF_SOAK_CUT_SECS` (default
     // 10) while every node keeps running and taking client requests. `partition`: one node cut
-    // off; `split`: two and two; `link`: the link between two nodes; `mixed`: those in turn.
+    // off; `split`: two and two; `link`: the link between two nodes; `oneway`: one direction of
+    // a link silently lost; `slow`: one node's links delayed; `mixed`: those in turn.
     let fault = std::env::var("FF_SOAK_FAULT").unwrap_or_default();
-    let partition = matches!(fault.as_str(), "partition" | "split" | "link" | "mixed");
+    let partition = matches!(
+        fault.as_str(),
+        "partition" | "split" | "link" | "oneway" | "slow" | "mixed"
+    );
     let cut_secs: u64 = std::env::var("FF_SOAK_CUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2293,7 +2368,7 @@ async fn four_nodes_soak_with_restarts() {
     let mut cut_now: Option<(Cut, u64)> = None;
     // Around each cut, every node's view and committed batch once a second.
     let (mut last_heal, mut last_trace) = (0u64, u64::MAX);
-    let mut cuts_of_kind = [0u32; 3];
+    let mut cuts_of_kind = [0u32; 5];
     while start.elapsed() < Duration::from_secs(secs) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let el = start.elapsed().as_secs();
@@ -2331,8 +2406,24 @@ async fn four_nodes_soak_with_restarts() {
             let v: Vec<String> = now_status
                 .iter()
                 .map(|s| {
-                    s.as_ref()
-                        .map_or("-".into(), |s| format!("v{}@{}", s.epoch, s.committed_seq))
+                    s.as_ref().map_or("-".into(), |s| {
+                        let k = &s.consensus;
+                        format!(
+                            "v{}@{}:{} (f{} j{} h{} r{} s{} a{}{})",
+                            s.epoch,
+                            s.committed_seq,
+                            k.last_header,
+                            k.faults,
+                            k.views_joined,
+                            k.views_handed_on,
+                            k.proposals_resent,
+                            k.batches_synced,
+                            k.headers_adopted,
+                            k.last_fault
+                                .as_ref()
+                                .map_or(String::new(), |f| format!(" {f}"))
+                        )
+                    })
                 })
                 .collect();
             println!("  {el:>5}   views {}", v.join(" "));
@@ -2363,23 +2454,31 @@ async fn four_nodes_soak_with_restarts() {
                     "partition" => 0,
                     "split" => 1,
                     "link" => 2,
-                    _ => (restarts as usize - 1) % 3,
+                    "oneway" => 3,
+                    "slow" => 4,
+                    _ => (restarts as usize - 1) % 5,
                 };
                 // The other node that is neither the victim nor the witness, for the split's
                 // far side and the dropped link's other end.
                 let other = (0..4).find(|&x| x != victim && x != WITNESS && x != leader);
+                let peer = if victim == leader {
+                    other.unwrap_or(follower)
+                } else {
+                    leader
+                };
                 let c = match kind {
                     0 => Cut::Node(victim),
                     // The witness and the victim on one side, the other two on the other.
                     1 => Cut::Split([WITNESS, victim]),
-                    _ => Cut::Link(
-                        victim,
-                        if victim == leader {
-                            other.unwrap_or(follower)
-                        } else {
-                            leader
-                        },
-                    ),
+                    2 => Cut::Link(victim, peer),
+                    // The victim alternates between leader and follower, so this covers each
+                    // direction from and to the leader.
+                    3 if (cuts_of_kind[3] / 2) % 2 == 0 => Cut::OneWay(victim, peer),
+                    3 => Cut::OneWay(peer, victim),
+                    // A slow node is not cut off, so the witness may be the slow one; every
+                    // other slow spell slows the leader, whoever it is.
+                    _ if cuts_of_kind[4] % 2 == 1 => Cut::Slow(leader),
+                    _ => Cut::Slow(follower),
                 };
                 cuts_of_kind[kind] += 1;
                 println!(
@@ -2483,8 +2582,8 @@ async fn four_nodes_soak_with_restarts() {
         w.committed_requests,
         if partition {
             format!(
-                "cuts (node {}, split {}, link {})",
-                cuts_of_kind[0], cuts_of_kind[1], cuts_of_kind[2]
+                "cuts (node {}, split {}, link {}, one-way {}, slow {})",
+                cuts_of_kind[0], cuts_of_kind[1], cuts_of_kind[2], cuts_of_kind[3], cuts_of_kind[4]
             )
         } else {
             "restarts".into()

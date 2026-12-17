@@ -1357,3 +1357,64 @@ An hour of mixed cuts with all three changes: 59 cuts (20 one-node, 20 two-and-t
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.
+
+## Follow-up: one-way cuts and slow links (2026-12-17)
+
+**What the soak now does.** The test relays used to refuse or close a link. Each relay now carries one direction of traffic and can also discard it silently or delay it, and the soak gains two kinds of cut:
+- **`oneway`:** everything one node sends another is discarded, while the connection stays up and the other direction works. The sender sees nothing wrong. Over four cuts this covers each direction to and from the leader.
+- **`slow`:** every link to and from one node delivers 150 ms late each way, in order (half the 300 ms view-change timeout). The slow node alternates between a follower and the leader, the witness included, since a slow node is not cut off.
+- **`mixed`:** now rotates through all five kinds: node, split, link, one-way, slow.
+
+**Node status gains a `consensus` section,** shown in the soak's per-second traces: faults noted and the latest one, views joined because f+1 peers moved on, views handed on, proposals resent, batches synced from peers, headers adopted (below) and the first bytes of the last committed header's hash. The fields default when absent, so older clients still parse the status.
+
+**What the first runs found.**
+- **One-way cuts behaved well.** 5 minutes of them: 90,007 of 90,007 requests committed, longest commit gap 207 ms.
+- **A slow leader is replaced quickly.** Within about a second the others time out and move to a view led by a fast node.
+- **A slowed former leader could stop committing.** In 2 of 3 five-minute runs, the node that had just been the slow leader stopped committing for about 9.6 s, just under the 10 s limit. The new traces showed why. Its last committed header had a different hash from the header the others committed at the same height, so it refused every later batch, both new proposals and its peers' sync answers.
+
+**The cause.** A header names the view it was proposed in.
+- The slow leader collected the commit votes for its batch and committed it. Its commit certificate reached no one before the others gave up on it.
+- The others were locked on that batch, so the next leader proposed it again in the new view, as it must. Same requests, same result, same chain commitment, but a new view number and so a new header hash. They committed it under that hash.
+- Both commits are certified and both are the same batch, so state agrees. But the old leader's header chain now differs from everyone else's, and the next batch names a previous header it does not have.
+- Until the last step, a node 100 batches behind was sent a checkpoint, which also reset its last header, so this was hidden. Shipping checkpoints only past the retained log (last step) made it visible.
+
+**What changed (consensus).**
+- **A replica adopts a peer's header for the same batch.** When a batch arrives whose previous header is not the replica's own last header, it asks its peers for their certified copy of its last batch, at most once every 50 ms. If that copy has a valid commit certificate and matches the replica's own in everything but the view (height, previous header, requests, result, chain commitment, batch time, first sequence number and request count), the replica swaps its header and certificate for the peer's. The batches after it then link.
+- **A different batch at the same height is refused.** That would be two conflicting commits. It is recorded as a `ConflictingCommit` fault, and no run so far has recorded one.
+- **Counted in `headers_adopted`.**
+- **Not yet covered.** The swap is in memory. The copy on disk keeps the old header, so after a restart the node adopts again on the first batch it sees. Writing the adopted header to disk is a follow-up.
+
+**Simulator.**
+- **Links can be slowed.** The simulator can add a fixed delay to chosen links.
+- **`a_slow_replica_never_stalls_the_cluster`:** over 12 seeds, each of four rounds slows the leader or a follower by 6 to 25 ms (the view-change timeout is 20 ms). The fast replicas never wait more than 100 ms, and the slow one keeps committing, at most 100 batches behind. It passes, but this did not reproduce the stall.
+- **`a_leader_that_alone_committed_a_reproposed_batch_catches_up`:** this reproduces the stall directly. It cuts a leader's outgoing links just after it holds a prepare certificate, so it hears the commit votes but cannot announce the commit. Over 10 seeds and 6 rounds each, every round ended with the leader holding the other header. Without the adoption, the leader stays stuck about 760 batches behind and the test fails. With it, every round catches up within 400 ms, safety holds, and no conflicting commit is recorded.
+
+**Slow nodes, 15 minutes on real nodes, with the fix.** 29 slow spells, one every 30 s, each 10 s. 270,008 requests accepted and 270,008 committed by the witness. The longest commit gap was 1.02 s. Two nodes each adopted a peer's header once. Resident-memory medians were 171 and 180 MiB, and live heap peaked at 92 then 89 MiB.
+
+**A five-minute run's heap check is not meaningful.** One 5-minute slow run failed the live-heap check (85 to 109 MiB), with only a few samples per third. The 15-minute and hour runs are the ones that count.
+
+**A first hour of all five kinds, and a view-change storm.** The first hour with every kind of cut in turn passed. 1,080,005 requests were accepted and 1,080,005 committed by the witness, and memory stayed flat. But the longest commit gap was 6.25 s, against 1.55 s for the previous hour, and the nodes went through 927 views. Counting views by cut showed that 2 of the 12 splits caused almost all of them, about 370 and 300 each. After those heals, leaders handed their views on about 365 times within 2 s.
+- **The cause.** Each split began while a batch was certified but not yet committed. After the heal, the next leader must propose that locked batch again, and it keeps the batch time it was first made with, which by then is 10 s old. The rule from the previous step, "a leader whose proposal went stale before its view formed hands the view on," took that old time for a stale proposal. So every next leader re-proposed the same batch and handed on again.
+- **What else the simulator showed.** A new simulator test starts a split right after a leader's batch is certified. It showed a second problem behind the storm. If the side with the old leader had already committed that batch, the new leader's re-proposal could gather only 2 votes. Nobody told the new leader that the batch was already committed, so it waited out a backed-off timer (323 ms here).
+
+**What changed (consensus, third part).**
+- **No hand-on for a re-proposed locked batch.** Its old batch time is expected, and handing on cannot help, since the next leader must propose the same batch.
+- **Followers accept that old batch time when the batch is the certified one.** A new view's leader already announces the prepare certificate it will re-propose. A follower now keeps that certificate if it verifies, and accepts a proposal at any batch time when the proposal is that certified batch under the new view's number. Before, only followers that had themselves locked the batch accepted it.
+- **A replica that receives a proposal for a batch it already committed answers with that batch.** It sends the leader its certified copy of that batch and the ones after it, if that is no more than 64 batches. The leader then commits them and moves on, instead of timing out.
+
+**Simulator for the third part.** `a_split_during_a_certified_batch_recovers_without_a_view_storm` runs 10 seeds with 4 rounds each. Each round cuts the nodes two and two at the moment a leader's batch is certified, holds the split for 1 s, then heals it. After each heal, every replica must commit again within 200 ms, with at most 8 view changes. With all three changes it passes, and no round took over 100 ms. Without the last change it fails at 323 ms. The simulator never showed the hand-on storm itself, so this test guards against it but did not reproduce it. The L1-trace golden moved again, on purpose, and was regenerated. The exit-path golden did not move, and the contract replay passes (34 of 34).
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).** A second hour of all five kinds, with every change above, passed.
+- **The cuts.** 59 cuts, each lasting 10 s: 12 one-node cuts, 12 splits, 12 single links, 12 one-way and 11 slow.
+- **Nothing lost.** 1,080,019 requests accepted by a node and 1,080,019 committed by the witness.
+- **Commits resumed quickly.** The longest gap on a running node was 1.55 s, against 6.25 s in the first hour.
+- **Far fewer view changes.** 376 views over the hour, against 927 in the first hour.
+- **Memory stayed flat.** Resident memory had a median of 169 MiB in the middle third and 177 MiB in the last third. Peaks were 339 and 335 MiB, right after splits healed. Live heap peaked at 102 MiB in the middle third and 100 MiB in the last.
+
+**Open items.**
+- **Adopted headers are not yet written to disk** (above).
+- **Some votes are still refused as "already signed another header".** In the second hour, one node recorded 669 of these and the others about 10 each. A replica refuses to sign a second header for the same view and height. That refusal is correct, but so many suggest some proposals reach a replica twice in different forms. It cost no commits here, and it is worth tracing next.
+- **Loss on a link is not modelled.** These links run over TCP, where loss shows up as delay, so the slow cut covers it in part.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.
