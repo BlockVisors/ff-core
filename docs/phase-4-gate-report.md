@@ -1305,6 +1305,28 @@ Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The run was not growing.** Its live heap held at about 104 MiB, and the medians of resident memory were 183 and 187 MiB.
 - **What the new check still catches.** Memory that keeps growing moves the median too. The live-heap check is unchanged.
 
+**What the first hour of mixed cuts found.**
+- **The one-node cuts and dropped links behaved well.** No connected node went long without a commit.
+- **Recovery after some splits was slow.** After 5 of the 20 two-and-two splits, the first commit came about 5 s after the split healed, and once 8.9 s after.
+- **The no-loss check could not complete.** During one of those pauses, the witness fell far enough behind that it installed a checkpoint twice, skipping the batches in between. Its committed count came out 11 short of the accepted count. Those 11 were most likely in the skipped batches, not lost, but the run could not prove it, so it failed as it should.
+
+**The cause, found in the simulator.** The simulator's links can now block messages between chosen pairs of replicas, so it can split replicas two and two. A new test splits four replicas two and two for 2 s, five times under load, and measures how long after each heal every replica commits again. On main this took 223 to 323 ms, with a 20 ms view-change timeout that backs off to 320 ms. Two things combined:
+- **A leader proposed in a view only its own timer had reached.** During the split, the replica that leads the next view times out into it and proposes at once, but only its own side receives the proposal. When the split heals and a quorum joins that view, the proposal's batch time is older than the replicas accept (`max_skew`). They refuse it, and the leader may not sign a different proposal for the same slot. The view is lost, and everyone waits for the next timeout, backed off.
+- **View-change messages lost during the split were never sent again.** Once links came back, a replica's request for a new view reached the leader only when its own backed-off timer fired again.
+
+**What changed (consensus).**
+- **A pending view change is announced again every view-change timeout,** without backoff, until a batch commits.
+- **A leader whose proposal went stale hands the view on.** When a quorum joins a view whose leader already proposed there, and that proposal's batch time is older than `max_skew`, the leader moves to the next view at once and tells every replica.
+- **The others follow at once.** A replica that hears its current view's leader ask for a later view moves there immediately. This needs no trust in that leader: a faulty leader can already stall its view by staying silent, and handing the view on only shortens that.
+- **Counted in `views_handed_on`.**
+
+**An approach that was tried and dropped.** The first fix made a leader propose only after a quorum had joined its view. In the simulator it cut split recovery to 2 ms, but a new probe showed it stalled the three connected replicas whenever one was cut off: their views drifted apart and never formed. Main does not stall that way. The probe became a test, `one_cut_off_replica_never_stalls_the_others`: over 8 seeds, each of four replicas in turn is cut off for 1 s under load, and the other three must keep committing. It passes on main and with the fix that stayed.
+
+**Simulator results.**
+- **`a_healed_two_two_split_recovers_within_a_few_timeouts`:** every replica commits again within 60 ms of each heal, against 223 to 323 ms on main. It fails on main.
+- **`one_cut_off_replica_never_stalls_the_others`:** passes, over 8 seeds.
+- **The L1-trace golden moved, on purpose.** The simulated soak's view changes now go differently. It was regenerated with `FF_WRITE_GOLDEN=1` and reproduces on a second run. The contract replay passes (34 of 34). The exit-path golden did not move, and the SDK tests pass (9 of 9).
+
 **Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
 
 MIXED_RESULTS
@@ -1313,4 +1335,4 @@ MIXED_RESULTS
 - **Cuts that drop traffic one way only are not covered.** Every cut here blocks a link in both directions.
 - **The figures are dev-VM measurements, not targets met.**
 
-Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed. No code outside the cluster test changed.
+Tests: 240 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER_LINE No contract code changed.

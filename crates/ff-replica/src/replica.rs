@@ -341,6 +341,16 @@ pub struct Replica {
     pub early_taken: u64,
     awaiting_body: Option<Qc>,
     progress_mark: bool,
+    /// Views this replica led and handed on because its proposal there went stale.
+    pub views_handed_on: u64,
+    /// When to announce the pending view change again; `None` once a batch has committed.
+    vc_resend_at: Option<u64>,
+    /// The latest view each peer has asked for, while later than this replica's own.
+    peer_views: BTreeMap<u32, u64>,
+    /// Views this replica joined because f+1 peers had already moved past it.
+    pub views_joined: u64,
+    /// Proposals sent again when the view they were made in formed after them.
+    pub proposals_resent: u64,
     /// Tick time of the last commit this replica saw.
     last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -477,6 +487,11 @@ impl Replica {
             early_taken: 0,
             awaiting_body: None,
             progress_mark: false,
+            views_handed_on: 0,
+            vc_resend_at: None,
+            peer_views: BTreeMap::new(),
+            views_joined: 0,
+            proposals_resent: 0,
             last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
@@ -784,6 +799,10 @@ impl Replica {
             self.last_progress_ns = now;
             if self.progress_mark {
                 self.last_commit_ns = now;
+                // A commit ends any pending view change: nothing more to announce.
+                self.vc_resend_at = None;
+                // Requests for later views from before this commit are out of date.
+                self.peer_views.clear();
             }
             self.progress_mark = false;
         }
@@ -798,6 +817,15 @@ impl Replica {
             // lost while records were the only pending work (no client requests) would never
             // time out, and nothing would commit until a request arrived.
             || !self.ready_config(self.committed_seq() + 1).is_empty();
+        // A view change still waiting for its new view is announced again every view-change
+        // timeout (not backed off): messages sent while links were down are lost, and peers
+        // that hear nothing cannot join it.
+        if let Some(t) = self.vc_resend_at {
+            if now >= t {
+                self.vc_resend_at = Some(now + self.cfg.t_vc_ns);
+                self.send_view_change(out);
+            }
+        }
         if waiting && now.saturating_sub(self.last_progress_ns) > self.cfg.t_vc_ns * self.vc_backoff
         {
             self.start_view_change(self.epoch + 1, now, out);
@@ -843,19 +871,56 @@ impl Replica {
                 have_seq: self.committed_seq(),
             },
         ));
-        let vc = Msg::ViewChange {
-            from: self.id,
-            new_epoch,
-            locked: self.locked.clone(),
-            committed_seq: self.committed_seq(),
-        };
+        self.vc_resend_at = Some(now + self.cfg.t_vc_ns);
         let leader = self.leader_of(new_epoch);
         if leader == self.id {
             let l = self.locked.clone();
             self.on_view_change(self.id, new_epoch, l, self.committed_seq(), now, out);
-        } else {
-            out.push((To::One(leader), vc));
         }
+        self.send_view_change(out);
+    }
+
+    /// This replica's request to move to its current view: in full to that view's leader, and
+    /// without the locked batch to everyone else, so that replicas left in an earlier view (two
+    /// sides of a split that timed out to different views, say) can see f+1 peers have moved on
+    /// and join them instead of waiting out a backed-off timer.
+    fn send_view_change(&self, out: &mut Vec<(To, Msg)>) {
+        let leader = self.leader_of(self.epoch);
+        for to in 0..self.cfg.n {
+            if to == self.id {
+                continue;
+            }
+            out.push((
+                To::One(to),
+                Msg::ViewChange {
+                    from: self.id,
+                    new_epoch: self.epoch,
+                    locked: if to == leader {
+                        self.locked.clone()
+                    } else {
+                        None
+                    },
+                    committed_seq: self.committed_seq(),
+                },
+            ));
+        }
+    }
+
+    /// Joins a later view once f+1 peers have asked for one: at least one of them is honest, so
+    /// this view has failed for it too. It joins the latest view that f+1 of them have reached.
+    fn join_peer_views(&mut self, now: u64, out: &mut Vec<(To, Msg)>) {
+        let epoch = self.epoch;
+        self.peer_views.retain(|_, e| *e > epoch);
+        let f = ((self.cfg.n - 1) / 3) as usize;
+        let mut later: Vec<u64> = self.peer_views.values().copied().collect();
+        if later.len() <= f {
+            return;
+        }
+        later.sort_unstable_by(|a, b| b.cmp(a));
+        let target = later[f];
+        self.views_joined += 1;
+        self.start_view_change(target, now, out);
+        self.peer_views.retain(|_, e| *e > target);
     }
 
     // ------------------------------------------------------------------ leader
@@ -1179,7 +1244,19 @@ impl Replica {
                 let lk = locked.filter(|(q, h, b)| {
                     q.header_hash == h.hash() && h.requests_hash == b.requests_hash()
                 });
-                self.on_view_change(from, new_epoch, lk, committed_seq, now, out)
+                // The leader of this replica's view asking for a later one has given its view up
+                // (see `on_view_change`): follow at once rather than wait for a timeout.
+                let handed_on =
+                    from != self.id && from == self.leader_of(self.epoch) && new_epoch > self.epoch;
+                self.on_view_change(from, new_epoch, lk, committed_seq, now, out);
+                if handed_on && new_epoch > self.epoch {
+                    self.start_view_change(new_epoch, now, out);
+                }
+                if from != self.id && new_epoch > self.epoch {
+                    let e = self.peer_views.entry(from).or_insert(new_epoch);
+                    *e = (*e).max(new_epoch);
+                    self.join_peer_views(now, out);
+                }
             }
             Msg::NewView { epoch, .. } => {
                 if epoch > self.epoch || (epoch == self.epoch && self.spec.is_none()) {
@@ -1599,6 +1676,28 @@ impl Replica {
         let set = self.view_changes.entry(new_epoch).or_default();
         set.insert(from, (high, committed_seq));
         if set.len() == quorum(self.cfg.n) {
+            // This leader's own timer may have moved it to this view, and it proposed there,
+            // before the others could join (links down, say). By the time a quorum has joined, that
+            // proposal's batch time can be too old for them to accept, and it may not propose
+            // another for the same slot. It hands the view on at once instead of leaving the
+            // others to time out.
+            if self.spec.as_ref().is_some_and(|sp| {
+                sp.header.epoch == new_epoch
+                    && now.saturating_sub(sp.header.batch_time_ns) > self.cfg.max_skew_ns
+            }) {
+                self.views_handed_on += 1;
+                self.start_view_change(new_epoch + 1, now, out);
+                out.push((
+                    To::All,
+                    Msg::ViewChange {
+                        from: self.id,
+                        new_epoch: new_epoch + 1,
+                        locked: self.locked.clone(),
+                        committed_seq: self.committed_seq(),
+                    },
+                ));
+                return;
+            }
             // Highest certified-but-uncommitted batch among the quorum must be re-proposed.
             let best = set
                 .values()
@@ -1626,6 +1725,21 @@ impl Replica {
                     high_qc: self.locked.as_ref().map(|l| l.0.clone()),
                 },
             ));
+            // A proposal this leader made in this view before the others joined (still fresh, or
+            // it would have handed the view on above) went out while links were down: send it
+            // again, or the others would only time out waiting for it.
+            if self.behavior == Behavior::Honest {
+                if let Some(sp) = self.spec.as_ref().filter(|sp| sp.header.epoch == new_epoch) {
+                    self.proposals_resent += 1;
+                    out.push((
+                        To::All,
+                        Msg::Propose {
+                            header: sp.header.clone(),
+                            body: sp.body.clone(),
+                        },
+                    ));
+                }
+            }
             self.tick(now, out);
         }
     }

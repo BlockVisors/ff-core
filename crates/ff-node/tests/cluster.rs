@@ -2051,6 +2051,8 @@ impl Cut {
 }
 
 impl Links {
+    // `i` and `p` name the dialer and the peer in each relay task as well as index `addr`.
+    #[allow(clippy::needless_range_loop)]
     async fn new(peers: &[SocketAddr]) -> Self {
         let blocked = Arc::new(std::sync::Mutex::new([[false; 4]; 4]));
         let conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>> =
@@ -2289,6 +2291,8 @@ async fn four_nodes_soak_with_restarts() {
     let mut next_print = 5u64;
     // The cut in force now, and when its links come back.
     let mut cut_now: Option<(Cut, u64)> = None;
+    // Around each cut, every node's view and committed batch once a second.
+    let (mut last_heal, mut last_trace) = (0u64, u64::MAX);
     let mut cuts_of_kind = [0u32; 3];
     while start.elapsed() < Duration::from_secs(secs) {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2298,6 +2302,7 @@ async fn four_nodes_soak_with_restarts() {
                 links.heal();
                 cut_now = None;
                 println!("  {el:>5} heal {c:?}");
+                last_heal = el;
                 // From here, the time to each node's next commit counts as a gap.
                 for x in last_seen.iter_mut() {
                     x.1 = x.1.max(Instant::now());
@@ -2320,6 +2325,17 @@ async fn four_nodes_soak_with_restarts() {
                 }
                 now_status[i] = Some(s);
             }
+        }
+        if partition && (cut_now.is_some() || el < last_heal + 10) && el != last_trace {
+            last_trace = el;
+            let v: Vec<String> = now_status
+                .iter()
+                .map(|s| {
+                    s.as_ref()
+                        .map_or("-".into(), |s| format!("v{}@{}", s.epoch, s.committed_seq))
+                })
+                .collect();
+            println!("  {el:>5}   views {}", v.join(" "));
         }
         if el >= next_restart && el + 5 + if partition { cut_secs + 10 } else { 0 } < secs {
             next_restart += restart_every;
