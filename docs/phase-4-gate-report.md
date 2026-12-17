@@ -1418,3 +1418,27 @@ Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.
+
+## Follow-up: votes refused as "already signed another header" (2026-12-17)
+
+**What was seen.** In the last hour of all five kinds of cut, one node recorded 669 refusals to sign, and the others about 10 each. Each said "already signed another header". A replica signs at most one header for each step, view and height, so a refusal means it was asked to sign a second, different header for the same slot.
+
+**The cause, found in the simulator.** Logging each refusal in the simulator showed that nearly all came from a leader refusing its own vote. Two simulator tests recorded 5,923 and 259 refusals.
+- **How it happens.** A leader proposes batch H for a slot, and signs it. Its proposal is then dropped. One way: a commit certificate arrives for a header at that height that the leader does not hold, because the others committed a re-proposal under another view while this leader was cut off. On its next tick, with no proposal in hand, the leader proposes a fresh batch for the same view and height.
+- **Why that fails.** The fresh batch has a new batch time, so it has a different header. The leader may not sign it, and neither may any replica that voted for H. So the new proposal can never be certified, and the leader repeats this every tick until the view changes or it catches up.
+- **Why it cost nothing in the soak.** The leader in this state is one the others have already moved past, so the refusals only delay its own catch-up.
+
+**What changed.** A leader remembers its last proposal. If it must propose again for the same view and height, it proposes that same batch, unchanged. The header is then identical, so its earlier signature stands, and replicas that already voted are not asked to sign anything new. This changes no rule about what may be signed.
+
+**Simulator.** In both tests the refusals fell to 0. `a_leader_that_alone_committed_a_reproposed_batch_catches_up` now also asserts that no replica refuses to sign a second header. It fails without the change (replica 0, seed 0) and passes with it.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s, all five kinds in turn).**
+
+The test passed, with 59 cuts: 12 one-node cuts, 12 splits, 12 single links, 12 one-way and 11 slow.
+- **No refused votes.** No node recorded "already signed another header", against 669 on one node in the previous hour. The faults each node recorded over the whole hour were 1, 5, 6 and 0, mostly proposals refused for batch time during slow spells, plus sync mismatches. Each mismatch ended with the node adopting a peer's header, once each on two nodes.
+- **Nothing lost.** 1,080,007 requests accepted and 1,080,007 committed by the witness.
+- **Commits resumed quickly.** The longest gap on a running node was 1.56 s, against 1.55 s in the previous hour.
+- **View changes.** 354 views over the hour, against 376 in the previous hour.
+- **Memory stayed flat.** Resident memory had a median of 171 MiB in the middle third and 177 MiB in the last third, with peaks of 318 and 329 MiB right after heals. Live heap peaked at 104 then 106 MiB.
+
+Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts and SDK are untouched. No contract code changed.
