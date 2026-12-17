@@ -1524,3 +1524,195 @@ fn a_proposal_that_overtakes_the_previous_commit_is_held_not_dropped() {
         assert!(r.committed_seq() > 2_000);
     }
 }
+
+/// A two-and-two split leaves no side with a quorum, so nothing commits. Replicas keep timing
+/// out into new views, each further one waiting longer (backoff), and their view-change messages
+/// across the split are lost. Once the split heals they must settle on one view quickly instead
+/// of waiting out their timers.
+#[test]
+fn a_healed_two_two_split_recovers_within_a_few_timeouts() {
+    let mut s = sim(61, &[]);
+    s.delay_jitter_ns = 0;
+    let reqs = workload(20_000, 61);
+    let mut i = 0;
+    let mut step = |s: &mut Sim, ms: u64| {
+        let end = s.now + ms * MS;
+        while s.now < end {
+            if i < reqs.len() {
+                for rep in &mut s.replicas {
+                    rep.submit(reqs[i]);
+                }
+                i += 1;
+            }
+            let t = s.now + MS;
+            s.run_until(t, 250_000);
+        }
+    };
+    let mut worst = 0u64;
+    for round in 0..5u32 {
+        step(&mut s, 300);
+        let side = [round % 4, (round + 1) % 4];
+        for a in 0..4u32 {
+            for b in 0..4u32 {
+                if side.contains(&a) != side.contains(&b) {
+                    s.blocked.insert((a, b));
+                }
+            }
+        }
+        step(&mut s, 2_000);
+        let before: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+        s.blocked.clear();
+        let healed = s.now;
+        let mut waited = 0;
+        while s
+            .replicas
+            .iter()
+            .zip(&before)
+            .any(|(r, b)| r.committed_seq() <= *b)
+            && waited < 5_000
+        {
+            step(&mut s, 1);
+            waited += 1;
+        }
+        worst = worst.max((s.now - healed) / MS);
+    }
+    step(&mut s, 300);
+    assert_eq!(assert_safety(&s), 0);
+    // The view-change timeout here is 20 ms and backs off to 320 ms. Before the fix, recovery
+    // took 223 to 323 ms (a backed-off timer, then a proposal refused as stale); now it is a
+    // couple of message delays.
+    assert!(
+        worst <= 60,
+        "a replica committed again only {worst} ms after the heal"
+    );
+}
+
+/// The two sides of a split time out on their own, so by the heal they can sit in different
+/// views, and a leader can hold a proposal it made in its view while the others could not hear
+/// it. Replicas that see f+1 peers in a later view join it at once, and a leader whose view forms
+/// after its proposal sends that proposal again. Without the resend, recovery here took 330 ms
+/// (a fully backed-off timer); the join rule alone does not move this test, as the simulator's
+/// sides rarely end two views apart, but it is what the real-node split soak needed.
+#[test]
+fn split_heals_recover_whatever_views_and_proposals_were_left() {
+    use std::collections::BTreeSet;
+    let mut split_views = 0u32;
+    let mut worst = 0u64;
+    for seed in 0..6u64 {
+        let mut s = sim(300 + seed, &[]);
+        let reqs = workload(20_000, seed);
+        let mut i = 0;
+        let mut step = |s: &mut Sim, ms: u64| {
+            let end = s.now + ms * MS;
+            while s.now < end {
+                if i < reqs.len() {
+                    for rep in &mut s.replicas {
+                        rep.submit(reqs[i]);
+                    }
+                    i += 1;
+                }
+                let t = s.now + MS;
+                s.run_until(t, 250_000);
+            }
+        };
+        for round in 0..4u64 {
+            step(&mut s, 300);
+            let r = (round + seed) as u32;
+            let side = [r % 4, (r + 1 + (r / 4) % 3) % 4];
+            // One replica goes first, so its timers run out of step with everyone else's (on real
+            // nodes, links do not all drop at the same instant).
+            for o in 0..4u32 {
+                if o != side[0] {
+                    s.blocked.insert((side[0], o));
+                    s.blocked.insert((o, side[0]));
+                }
+            }
+            step(&mut s, 30 + 11 * round);
+            for a in 0..4u32 {
+                for b in 0..4u32 {
+                    if side.contains(&a) != side.contains(&b) {
+                        s.blocked.insert((a, b));
+                    }
+                }
+            }
+            // Long enough for the timers to back off fully, and of varying length so the two
+            // sides' timers are out of step at the heal.
+            step(&mut s, 1_500 + 97 * round + 31 * seed);
+            let epochs: BTreeSet<u64> = s.replicas.iter().map(|r| r.epoch).collect();
+            if epochs.len() > 1 {
+                split_views += 1;
+            }
+            let before: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+            s.blocked.clear();
+            let healed = s.now;
+            let mut waited = 0;
+            while s
+                .replicas
+                .iter()
+                .zip(&before)
+                .any(|(r, b)| r.committed_seq() <= *b)
+                && waited < 5_000
+            {
+                step(&mut s, 1);
+                waited += 1;
+            }
+            worst = worst.max((s.now - healed) / MS);
+        }
+        step(&mut s, 300);
+        assert_eq!(assert_safety(&s), 0, "seed {seed}");
+    }
+    assert!(
+        split_views > 0,
+        "no split ended with the sides in different views"
+    );
+    // The backed-off timer here is 320 ms; joining takes a resend interval (20 ms) or less.
+    assert!(
+        worst <= 80,
+        "a replica committed again only {worst} ms after the heal ({split_views} splits ended in different views)"
+    );
+}
+
+/// With one replica cut off, the other three hold a quorum and must keep committing, whatever
+/// the cut replica was doing (leader or follower, mid-round or between rounds).
+#[test]
+fn one_cut_off_replica_never_stalls_the_others() {
+    for seed in 0..8u64 {
+        let mut s = sim(100 + seed, &[]);
+        s.share_verification();
+        let reqs = workload(8_000, seed);
+        let mut i = 0;
+        let mut step = |s: &mut Sim, ms: u64| {
+            let end = s.now + ms * MS;
+            while s.now < end {
+                if i < reqs.len() {
+                    for rep in &mut s.replicas {
+                        rep.submit(reqs[i]);
+                    }
+                    i += 1;
+                }
+                let t = s.now + MS;
+                s.run_until(t, 250_000);
+            }
+        };
+        for round in 0..4u32 {
+            step(&mut s, 200 + seed * 7);
+            let x = (round + seed as u32) % 4;
+            for p in (0..4u32).filter(|p| *p != x) {
+                s.blocked.insert((x, p));
+                s.blocked.insert((p, x));
+            }
+            let before: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
+            step(&mut s, 1_000);
+            for (r, b) in s.replicas.iter().zip(&before) {
+                assert!(
+                    r.id == x || r.committed_seq() > b + 5,
+                    "seed {seed}: with {x} cut off, replica {} stalled at {}",
+                    r.id,
+                    r.committed_seq()
+                );
+            }
+            s.blocked.clear();
+        }
+        assert_eq!(assert_safety(&s), 0);
+    }
+}

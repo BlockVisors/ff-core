@@ -1287,3 +1287,73 @@ Tests: 237 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **The figures are dev-VM measurements, not targets met.**
 
 Tests: 238 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The 4-node cluster tests ran 30 times in a row. No contract code changed.
+
+## Follow-up: split and partial partitions (2026-12-16)
+
+**What the soak now does.** The test relays now block links pair by pair, so the soak can inject three kinds of cut, each lasting `FF_SOAK_CUT_SECS` (default 10 s). Every node keeps running and keeps taking client requests throughout.
+- **`partition`:** one node is cut off from the other three, as in the last step.
+- **`split`:** the nodes split two and two. The witness and one other node are on one side, the remaining two on the other. Neither side holds a quorum of 3, so nothing commits until the split heals. What matters is that commits resume quickly once it heals, and that nothing is lost or committed twice.
+- **`link`:** only the link between two nodes drops, both ways. Every node can still reach a quorum, so commits should not pause.
+- **`mixed`:** the three kinds in turn.
+
+**How the checks treat each cut.**
+- **Commit gaps.** A node that cannot commit under the cut in force is left out of the gap check while the cut holds. That means the cut-off node in `partition` and every node in `split`. Once the cut heals, the time to each node's next commit counts as a gap, so a slow recovery after a split fails the 10 s limit.
+- **No-loss check.** Unchanged: the witness must commit exactly the requests some node accepted.
+
+**A change to the memory check.** The resident-memory check now compares the middle third's median with the last third's median, instead of their maximums. The maximums are still printed.
+- **Why.** A 200-second run failed the old check. Resident memory spiked to 263 MiB in the one 5-second sample after a split healed, when about 3,000 waiting requests committed at once. That spike fell in the last third.
+- **The run was not growing.** Its live heap held at about 104 MiB, and the medians of resident memory were 183 and 187 MiB.
+- **What the new check still catches.** Memory that keeps growing moves the median too. The live-heap check is unchanged.
+
+**What the first hour of mixed cuts found.**
+- **The one-node cuts and dropped links behaved well.** No connected node went long without a commit.
+- **Recovery after some splits was slow.** After 5 of the 20 two-and-two splits, the first commit came about 5 s after the split healed, and once 8.9 s after.
+- **The no-loss check could not complete.** During one of those pauses, the witness fell far enough behind that it installed a checkpoint twice, skipping the batches in between. Its committed count came out 11 short of the accepted count. Those 11 were most likely in the skipped batches, not lost, but the run could not prove it, so it failed as it should.
+
+**The cause, found in the simulator.** The simulator's links can now block messages between chosen pairs of replicas, so it can split replicas two and two. A new test splits four replicas two and two for 2 s, five times under load, and measures how long after each heal every replica commits again. On main this took 223 to 323 ms, with a 20 ms view-change timeout that backs off to 320 ms. Two things combined:
+- **A leader proposed in a view only its own timer had reached.** During the split, the replica that leads the next view times out into it and proposes at once, but only its own side receives the proposal. When the split heals and a quorum joins that view, the proposal's batch time is older than the replicas accept (`max_skew`). They refuse it, and the leader may not sign a different proposal for the same slot. The view is lost, and everyone waits for the next timeout, backed off.
+- **View-change messages lost during the split were never sent again.** Once links came back, a replica's request for a new view reached the leader only when its own backed-off timer fired again.
+
+**What changed (consensus).**
+- **A pending view change is announced again every view-change timeout,** without backoff, until a batch commits.
+- **A leader whose proposal went stale hands the view on.** When a quorum joins a view whose leader already proposed there, and that proposal's batch time is older than `max_skew`, the leader moves to the next view at once and tells every replica.
+- **The others follow at once.** A replica that hears its current view's leader ask for a later view moves there immediately. This needs no trust in that leader: a faulty leader can already stall its view by staying silent, and handing the view on only shortens that.
+- **Counted in `views_handed_on`.**
+
+**An approach that was tried and dropped.** The first fix made a leader propose only after a quorum had joined its view. In the simulator it cut split recovery to 2 ms, but a new probe showed it stalled the three connected replicas whenever one was cut off: their views drifted apart and never formed. Main does not stall that way. The probe became a test, `one_cut_off_replica_never_stalls_the_others`: over 8 seeds, each of four replicas in turn is cut off for 1 s under load, and the other three must keep committing. It passes on main and with the fix that stayed.
+
+**Simulator results.**
+- **`a_healed_two_two_split_recovers_within_a_few_timeouts`:** every replica commits again within 60 ms of each heal, against 223 to 323 ms on main. It fails on main.
+- **`one_cut_off_replica_never_stalls_the_others`:** passes, over 8 seeds.
+- **The L1-trace golden moved, on purpose.** The simulated soak's view changes now go differently. It was regenerated with `FF_WRITE_GOLDEN=1` and reproduces on a second run. The contract replay passes (34 of 34). The exit-path golden did not move, and the SDK tests pass (9 of 9).
+
+**A second hour on real nodes, and what it still found.** With the changes above, most splits recovered within a second. One gap still reached 8.9 s, and the witness again installed a checkpoint. A 15-minute run of splits only, with every node's view and last commit logged each second around each cut, showed two more causes:
+- **The two sides came out of a split in different views.** For example, two nodes sat in view 129 and two in view 130 for about 5 s after the heal. Each side asked its own view's leader, so neither leader reached a quorum until the lower side's timer fired. By then that timer had backed off to its limit, 16 view-change timeouts (4.8 s on the nodes).
+- **A leader's proposal made before its view formed was not sent again.** The simulator showed this once a test staggered the cuts, so the two sides' timers run out of step as they do on real links. The leader proposed while the others could not hear it. When they joined, the proposal was still fresh, so the leader did not hand the view on, but the others had never received it. Recovery waited 330 ms for a backed-off timer.
+
+**What changed (consensus, second part).**
+- **Replicas join a later view once f+1 peers ask for it.** A replica now sends its view-change request to every peer, not only to the new view's leader. Copies to anyone but the leader leave out the locked batch, so they stay small. When f+1 peers (2 of 4) have asked for views later than a replica's own, at least one of them is honest, so the replica joins the latest view that f+1 of them have reached. This is the usual rule in BFT protocols of this family. A single cut-off or faulty replica cannot move the others this way, and `one_cut_off_replica_never_stalls_the_others` still passes. Requests from before a replica's last commit are forgotten. Counted in `views_joined`.
+- **A leader resends its proposal when its view forms.** If the leader already proposed in the view (and the proposal is still fresh, or it would hand the view on), it sends the proposal to everyone again just after announcing the new view. Counted in `proposals_resent`.
+
+**Simulator results for the second part.** A new test, `split_heals_recover_whatever_views_and_proposals_were_left`, runs 24 splits over 6 seeds. In each, one replica is cut off first for 30 to 63 ms, then the split takes hold for 1.5 to 2 s. Before the resend, the worst recovery was 330 ms. Now it is 21 ms, and the test allows 80 ms. In 5 to 6 of the splits the sides ended in different views. In the simulator those recovered quickly even without the join rule, so this test does not show that rule's effect. The 15-minute run on real nodes below does.
+
+**Splits only, 15 minutes on real nodes, after the second part.** 29 two-and-two splits of 10 s each, one every 30 s. 270,010 requests accepted and 270,010 committed by the witness, which installed no checkpoint. The longest commit gap on a running node was 1.54 s, against 8.92 s before. The per-second traces show every node in the same view and committing again 1 to 2 s after each heal. The remaining time is mostly the links redialling, which backs off up to 2 s.
+
+**The L1-trace golden moved again, on purpose,** and was regenerated the same way. The exit-path golden did not move.
+
+**Why the witness kept installing checkpoints.** A third hour of mixed cuts, with both parts of the consensus change, kept the longest commit gap to 3.18 s, but the witness still installed a checkpoint 11 times and saw 122 fewer requests commit than were accepted. The cause was not the pauses. A node answering a peer's sync request shipped it a checkpoint whenever the peer was more than one checkpoint interval (100 batches) behind the latest stable checkpoint, even though it still held every batch the peer needed in its log. At about 226 batches a second, 100 batches is under half a second, so a dropped link or a short view change was enough.
+- **What changed.** A node now ships a checkpoint only to a peer that is behind its retained log (1,000 batches here). Any peer it can still serve from the log replays the batches, 64 per round trip, and so applies every one of them itself.
+- **What it costs.** A replica that falls behind by more than a checkpoint interval but stays within the log now catches up by replay instead of a jump. That is slower for it, but nothing is skipped, and a replica further behind than the log still gets a checkpoint as before. All 241 Rust tests pass with the change, including the cluster tests that restart a node and expect it to catch up by checkpoint.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
+
+An hour of mixed cuts with all three changes: 59 cuts (20 one-node, 20 two-and-two splits, 19 single links), one every 60 s, each 10 s. The test passed.
+- **Nothing lost.** 1,080,016 requests accepted by a node and 1,080,016 committed by the witness, which installed no checkpoint.
+- **Commits resumed quickly.** The longest gap on a running node was 1.55 s, against 8.92 s in the first hour. That includes every heal after a split.
+- **Memory stayed flat.** Resident memory had a median of 179 MiB in the middle third and 180 MiB in the last third (peaks 197 and 201 MiB). Live heap peaked at 104 MiB in the middle third and 98 MiB in the last.
+
+**Open items.**
+- **Cuts that drop traffic one way only are not covered.** Every cut here blocks a link in both directions.
+- **The figures are dev-VM measurements, not targets met.**
+
+Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.

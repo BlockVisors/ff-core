@@ -2003,20 +2003,58 @@ async fn committed_at(http: &reqwest::Client, a: std::net::SocketAddr) -> u64 {
 }
 
 /// Resident memory of this test process (all 4 nodes), in KiB, from /proc (Linux only).
-/// Test-side relays for every link (dialer, peer), so a test can cut a node off from the others
-/// while it keeps running and answering clients. A node only writes on links it dialed and only
+/// Test-side relays for every link (dialer, peer), so a test can cut nodes off from each other
+/// while they keep running and answering clients. A node only writes on links it dialed and only
 /// reads on links it accepted, so relaying each dialer's connections covers all its traffic. The
 /// handshake and frames pass through untouched (the relay sees only ciphertext).
 struct Links {
     /// `addr[i][p]`: where node `i` dials peer `p`.
     addr: Vec<Vec<SocketAddr>>,
-    cut: Arc<std::sync::Mutex<[bool; 4]>>,
+    /// `blocked[i][p]`: node `i` cannot reach peer `p` (kept symmetric).
+    blocked: Arc<std::sync::Mutex<[[bool; 4]; 4]>>,
     conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>>,
 }
 
+/// One fault the partition soak injects.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// One node cut off from all three others.
+    Node(usize),
+    /// Two nodes on each side: no side holds a quorum, so nothing commits until it heals.
+    Split([usize; 2]),
+    /// The link between two nodes only, both ways.
+    Link(usize, usize),
+}
+
+impl Cut {
+    fn pairs(self) -> Vec<(usize, usize)> {
+        let all = (0..4)
+            .flat_map(|i| (0..4).map(move |p| (i, p)))
+            .filter(|(i, p)| i != p);
+        match self {
+            Cut::Node(x) => all.filter(|(i, p)| *i == x || *p == x).collect(),
+            Cut::Split(g) => all
+                .filter(|(i, p)| g.contains(i) != g.contains(p))
+                .collect(),
+            Cut::Link(a, b) => vec![(a, b), (b, a)],
+        }
+    }
+
+    /// Whether node `i` can be expected to commit while this cut holds.
+    fn can_commit(self, i: usize) -> bool {
+        match self {
+            Cut::Node(x) => i != x,
+            Cut::Split(_) => false,
+            Cut::Link(..) => true,
+        }
+    }
+}
+
 impl Links {
+    // `i` and `p` name the dialer and the peer in each relay task as well as index `addr`.
+    #[allow(clippy::needless_range_loop)]
     async fn new(peers: &[SocketAddr]) -> Self {
-        let cut = Arc::new(std::sync::Mutex::new([false; 4]));
+        let blocked = Arc::new(std::sync::Mutex::new([[false; 4]; 4]));
         let conns: Arc<std::sync::Mutex<Vec<(usize, usize, tokio::task::AbortHandle)>>> =
             Default::default();
         let mut addr = vec![vec![peers[0]; 4]; 4];
@@ -2028,14 +2066,10 @@ impl Links {
                 }
                 let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr[i][p] = l.local_addr().unwrap();
-                let (to, cut, conns) = (peers[p], cut.clone(), conns.clone());
+                let (to, blocked, conns) = (peers[p], blocked.clone(), conns.clone());
                 tokio::spawn(async move {
                     while let Ok((mut a, _)) = l.accept().await {
-                        let off = {
-                            let c = cut.lock().unwrap();
-                            c[i] || c[p]
-                        };
-                        if off {
+                        if blocked.lock().unwrap()[i][p] {
                             continue; // dropped: the dial fails and the node retries later
                         }
                         let h = tokio::spawn(async move {
@@ -2050,21 +2084,32 @@ impl Links {
                 });
             }
         }
-        Self { addr, cut, conns }
+        Self {
+            addr,
+            blocked,
+            conns,
+        }
     }
 
-    /// Cut node `x` off: its open links close and new ones are refused until [`Links::heal`].
-    fn cut(&self, x: usize) {
-        self.cut.lock().unwrap()[x] = true;
+    /// Apply a cut: the links it names close, and new ones are refused until [`Links::heal`].
+    fn cut(&self, c: Cut) {
+        let pairs = c.pairs();
+        {
+            let mut b = self.blocked.lock().unwrap();
+            for (i, p) in &pairs {
+                b[*i][*p] = true;
+            }
+        }
         for (i, p, h) in self.conns.lock().unwrap().iter() {
-            if *i == x || *p == x {
+            if pairs.contains(&(*i, *p)) {
                 h.abort();
             }
         }
     }
 
-    fn heal(&self, x: usize) {
-        self.cut.lock().unwrap()[x] = false;
+    /// Every link usable again.
+    fn heal(&self) {
+        *self.blocked.lock().unwrap() = [[false; 4]; 4];
     }
 
     /// Node `i`'s configuration, dialing its peers through the relays.
@@ -2118,9 +2163,11 @@ async fn four_nodes_soak_with_restarts() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let rate: u64 = 300;
-    // `FF_SOAK_FAULT=partition`: instead of restarting a node, cut its links for
-    // `FF_SOAK_CUT_SECS` (default 10) while it keeps running and taking client requests.
-    let partition = std::env::var("FF_SOAK_FAULT").is_ok_and(|v| v == "partition");
+    // `FF_SOAK_FAULT`: instead of restarting a node, cut links for `FF_SOAK_CUT_SECS` (default
+    // 10) while every node keeps running and taking client requests. `partition`: one node cut
+    // off; `split`: two and two; `link`: the link between two nodes; `mixed`: those in turn.
+    let fault = std::env::var("FF_SOAK_FAULT").unwrap_or_default();
+    let partition = matches!(fault.as_str(), "partition" | "split" | "link" | "mixed");
     let cut_secs: u64 = std::env::var("FF_SOAK_CUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2211,7 +2258,7 @@ async fn four_nodes_soak_with_restarts() {
     println!(
         "soak: 4 disk nodes, fsync on, {rate} req/s, {secs} s, {} every {restart_every} s",
         if partition {
-            format!("a {cut_secs} s partition")
+            format!("a {cut_secs} s cut ({fault})")
         } else {
             "a restart".into()
         }
@@ -2242,20 +2289,28 @@ async fn four_nodes_soak_with_restarts() {
     let mut next_restart = restart_every;
     let mut restarts = 0u32;
     let mut next_print = 5u64;
-    // The node cut off now, and when its links come back.
-    let mut cut_now: Option<(usize, u64)> = None;
+    // The cut in force now, and when its links come back.
+    let mut cut_now: Option<(Cut, u64)> = None;
+    // Around each cut, every node's view and committed batch once a second.
+    let (mut last_heal, mut last_trace) = (0u64, u64::MAX);
+    let mut cuts_of_kind = [0u32; 3];
     while start.elapsed() < Duration::from_secs(secs) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let el = start.elapsed().as_secs();
-        if let Some((x, until)) = cut_now {
+        if let Some((c, until)) = cut_now {
             if el >= until {
-                links.heal(x);
+                links.heal();
                 cut_now = None;
-                println!("  {el:>5} heal node {x}");
-                last_seen[x].1 = Instant::now();
+                println!("  {el:>5} heal {c:?}");
+                last_heal = el;
+                // From here, the time to each node's next commit counts as a gap.
+                for x in last_seen.iter_mut() {
+                    x.1 = x.1.max(Instant::now());
+                }
             }
         }
-        // Commit gaps, per node that is up (a node cut off cannot commit; it is left out).
+        // Commit gaps, per node that is up (one that cannot commit under the cut in force is left
+        // out; the gap after the cut heals counts from the heal).
         let ups = up.lock().unwrap().clone();
         let mut now_status: Vec<Option<Status>> = vec![None; 4];
         for i in 0..4 {
@@ -2263,13 +2318,24 @@ async fn four_nodes_soak_with_restarts() {
                 continue;
             }
             if let Some(s) = status(&http, all[i]).await {
-                if s.committed_seq > last_seen[i].0 || cut_now.is_some_and(|c| c.0 == i) {
+                if s.committed_seq > last_seen[i].0 || cut_now.is_some_and(|c| !c.0.can_commit(i)) {
                     last_seen[i] = (s.committed_seq, Instant::now());
                 } else {
                     worst_gap = worst_gap.max(last_seen[i].1.elapsed());
                 }
                 now_status[i] = Some(s);
             }
+        }
+        if partition && (cut_now.is_some() || el < last_heal + 10) && el != last_trace {
+            last_trace = el;
+            let v: Vec<String> = now_status
+                .iter()
+                .map(|s| {
+                    s.as_ref()
+                        .map_or("-".into(), |s| format!("v{}@{}", s.epoch, s.committed_seq))
+                })
+                .collect();
+            println!("  {el:>5}   views {}", v.join(" "));
         }
         if el >= next_restart && el + 5 + if partition { cut_secs + 10 } else { 0 } < secs {
             next_restart += restart_every;
@@ -2293,19 +2359,42 @@ async fn four_nodes_soak_with_restarts() {
             };
             restarts += 1;
             if partition {
+                let kind = match fault.as_str() {
+                    "partition" => 0,
+                    "split" => 1,
+                    "link" => 2,
+                    _ => (restarts as usize - 1) % 3,
+                };
+                // The other node that is neither the victim nor the witness, for the split's
+                // far side and the dropped link's other end.
+                let other = (0..4).find(|&x| x != victim && x != WITNESS && x != leader);
+                let c = match kind {
+                    0 => Cut::Node(victim),
+                    // The witness and the victim on one side, the other two on the other.
+                    1 => Cut::Split([WITNESS, victim]),
+                    _ => Cut::Link(
+                        victim,
+                        if victim == leader {
+                            other.unwrap_or(follower)
+                        } else {
+                            leader
+                        },
+                    ),
+                };
+                cuts_of_kind[kind] += 1;
                 println!(
-                    "  {el:>5} cut node {victim} ({}) for {cut_secs} s",
+                    "  {el:>5} cut {c:?} for {cut_secs} s (leader {leader}, victim {})",
                     if victim == leader {
                         "leader"
                     } else {
                         "follower"
                     }
                 );
-                if let Some((x, _)) = cut_now.take() {
-                    links.heal(x);
+                if cut_now.take().is_some() {
+                    links.heal();
                 }
-                links.cut(victim);
-                cut_now = Some((victim, el + cut_secs));
+                links.cut(c);
+                cut_now = Some((c, el + cut_secs));
                 continue;
             }
             println!(
@@ -2392,7 +2481,14 @@ async fn four_nodes_soak_with_restarts() {
          running node {worst_gap:.2?}",
         w.committed_seq,
         w.committed_requests,
-        if partition { "partitions" } else { "restarts" }
+        if partition {
+            format!(
+                "cuts (node {}, split {}, link {})",
+                cuts_of_kind[0], cuts_of_kind[1], cuts_of_kind[2]
+            )
+        } else {
+            "restarts".into()
+        }
     );
     // No accepted request was lost, and none committed twice: the witness committed every
     // batch itself (it never restarted and installed no checkpoint), and it counts each
@@ -2437,15 +2533,30 @@ async fn four_nodes_soak_with_restarts() {
                 );
             }
         }
+        // The check compares the thirds' medians: a node catching up after a cut or restart
+        // makes resident memory spike for a sample or two, and in a short run one spike can land
+        // in the last third. Memory that keeps growing moves the median too.
+        let median = |v: &[(u64, u64)]| {
+            let mut m: Vec<u64> = v.iter().map(|x| x.1).collect();
+            m.sort_unstable();
+            m[m.len() / 2]
+        };
+        let (mid_med, end_med) = (
+            median(&rss_samples[n / 3..2 * n / 3]),
+            median(&rss_samples[2 * n / 3..]),
+        );
         println!(
-            "  rss: first {} MiB, middle-third max {} MiB, last-third max {} MiB",
+            "  rss: first {} MiB, middle-third max {} MiB (median {}), last-third max {} MiB \
+             (median {})",
             rss_samples[0].1 / 1024,
             mid / 1024,
-            end / 1024
+            mid_med / 1024,
+            end / 1024,
+            end_med / 1024
         );
         assert!(
-            end <= mid + mid / 4,
-            "memory still growing: {mid} KiB -> {end} KiB"
+            end_med <= mid_med + mid_med / 4,
+            "memory still growing: median {mid_med} KiB -> {end_med} KiB"
         );
         // Live heap, the same way: a leak or an unbounded table shows here even when the
         // allocator's own overhead hides it in (or adds to) the resident figure.

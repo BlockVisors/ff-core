@@ -15,6 +15,8 @@ pub struct Sim {
     pub delay_jitter_ns: u64,
     pub drop_per_million: u64,
     pub partitioned: BTreeSet<u32>,
+    /// Links that drop every message, as (from, to): for splits and single cut links.
+    pub blocked: BTreeSet<(u32, u32)>,
     pub delivered: u64,
     pub dropped: u64,
     /// Bulk state transfers (checkpoint shipping) in flight: (due, target, checkpoint).
@@ -37,6 +39,7 @@ impl Sim {
             delay_jitter_ns: 80_000,
             drop_per_million: 0,
             partitioned: BTreeSet::new(),
+            blocked: BTreeSet::new(),
             delivered: 0,
             dropped: 0,
             transfers: Vec::new(),
@@ -59,6 +62,7 @@ impl Sim {
         }
         if self.partitioned.contains(&from)
             || self.partitioned.contains(&to)
+            || self.blocked.contains(&(from, to))
             || (self.drop_per_million > 0 && self.rand() % 1_000_000 < self.drop_per_million)
         {
             self.dropped += 1;
