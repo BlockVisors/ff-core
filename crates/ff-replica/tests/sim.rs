@@ -1730,6 +1730,11 @@ fn a_slow_replica_never_stalls_the_cluster() {
             s.slow.clear();
             step(&mut s, 300);
             let behind = top - slow_seq;
+            // The slow replica keeps committing too, a few batches behind.
+            assert!(
+                slow_gap <= 200 && behind <= 100,
+                "seed {seed} round {round}: the slow replica last committed {slow_gap} ms ago, {behind} behind"
+            );
             let after: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
             assert!(
                 worst <= 100,
