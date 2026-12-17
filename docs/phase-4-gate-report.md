@@ -1393,13 +1393,28 @@ Tests: 241 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 
 **A five-minute run's heap check is not meaningful.** One 5-minute slow run failed the live-heap check (85 to 109 MiB), with only a few samples per third. The 15-minute and hour runs are the ones that count.
 
-**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).**
+**A first hour of all five kinds, and a view-change storm.** The first hour with every kind of cut in turn passed. 1,080,005 requests were accepted and 1,080,005 committed by the witness, and memory stayed flat. But the longest commit gap was 6.25 s, against 1.55 s for the previous hour, and the nodes went through 927 views. Counting views by cut showed that 2 of the 12 splits caused almost all of them, about 370 and 300 each. After those heals, leaders handed their views on about 365 times within 2 s.
+- **The cause.** Each split began while a batch was certified but not yet committed. After the heal, the next leader must propose that locked batch again, and it keeps the batch time it was first made with, which by then is 10 s old. The rule from the previous step, "a leader whose proposal went stale before its view formed hands the view on," took that old time for a stale proposal. So every next leader re-proposed the same batch and handed on again.
+- **What else the simulator showed.** A new simulator test starts a split right after a leader's batch is certified. It showed a second problem behind the storm. If the side with the old leader had already committed that batch, the new leader's re-proposal could gather only 2 votes. Nobody told the new leader that the batch was already committed, so it waited out a backed-off timer (323 ms here).
 
-MIXED5_RESULTS
+**What changed (consensus, third part).**
+- **No hand-on for a re-proposed locked batch.** Its old batch time is expected, and handing on cannot help, since the next leader must propose the same batch.
+- **Followers accept that old batch time when the batch is the certified one.** A new view's leader already announces the prepare certificate it will re-propose. A follower now keeps that certificate if it verifies, and accepts a proposal at any batch time when the proposal is that certified batch under the new view's number. Before, only followers that had themselves locked the batch accepted it.
+- **A replica that receives a proposal for a batch it already committed answers with that batch.** It sends the leader its certified copy of that batch and the ones after it, if that is no more than 64 batches. The leader then commits them and moves on, instead of timing out.
+
+**Simulator for the third part.** `a_split_during_a_certified_batch_recovers_without_a_view_storm` runs 10 seeds with 4 rounds each. Each round cuts the nodes two and two at the moment a leader's batch is certified, holds the split for 1 s, then heals it. After each heal, every replica must commit again within 200 ms, with at most 8 view changes. With all three changes it passes, and no round took over 100 ms. Without the last change it fails at 323 ms. The simulator never showed the hand-on storm itself, so this test guards against it but did not reproduce it. The L1-trace golden moved again, on purpose, and was regenerated. The exit-path golden did not move, and the contract replay passes (34 of 34).
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s).** A second hour of all five kinds, with every change above, passed.
+- **The cuts.** 59 cuts, each lasting 10 s: 12 one-node cuts, 12 splits, 12 single links, 12 one-way and 11 slow.
+- **Nothing lost.** 1,080,019 requests accepted by a node and 1,080,019 committed by the witness.
+- **Commits resumed quickly.** The longest gap on a running node was 1.55 s, against 6.25 s in the first hour.
+- **Far fewer view changes.** 376 views over the hour, against 927 in the first hour.
+- **Memory stayed flat.** Resident memory had a median of 169 MiB in the middle third and 177 MiB in the last third. Peaks were 339 and 335 MiB, right after splits healed. Live heap peaked at 102 MiB in the middle third and 100 MiB in the last.
 
 **Open items.**
 - **Adopted headers are not yet written to disk** (above).
+- **Some votes are still refused as "already signed another header".** In the second hour, one node recorded 669 of these and the others about 10 each. A replica refuses to sign a second header for the same view and height. That refusal is correct, but so many suggest some proposals reach a replica twice in different forms. It cost no commits here, and it is worth tracing next.
 - **Loss on a link is not modelled.** These links run over TCP, where loss shows up as delay, so the slow cut covers it in part.
 - **The figures are dev-VM measurements, not targets met.**
 
-Tests: 243 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. CLUSTER5_LINE No contract code changed.
+Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts 34 of 34 and SDK 9 of 9 pass. No contract code changed.
