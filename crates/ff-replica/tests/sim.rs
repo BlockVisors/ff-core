@@ -1814,6 +1814,16 @@ fn a_leader_that_alone_committed_a_reproposed_batch_catches_up() {
                 )),
                 "seed {seed}: conflicting commits"
             );
+            // A leader whose proposal was dropped proposes the same batch again, so it never
+            // has to refuse its own vote (it did, every tick, before).
+            assert!(
+                !r.faults_seen.iter().any(|f| *f
+                    == ff_replica::replica::ReplicaFault::BadProposal(
+                        "already signed another header"
+                    )),
+                "seed {seed}: replica {} refused to sign a second header",
+                r.id
+            );
         }
         adopted += s.replicas.iter().map(|r| r.headers_adopted).sum::<u64>();
     }
