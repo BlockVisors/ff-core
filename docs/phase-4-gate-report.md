@@ -1442,3 +1442,20 @@ The test passed, with 59 cuts: 12 one-node cuts, 12 splits, 12 single links, 12 
 - **Memory stayed flat.** Resident memory had a median of 171 MiB in the middle third and 177 MiB in the last third, with peaks of 318 and 329 MiB right after heals. Live heap peaked at 104 then 106 MiB.
 
 Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. Contracts and SDK are untouched. No contract code changed.
+
+## Follow-up: adopted headers written to disk (2026-12-18)
+
+**What was open.** A replica can adopt a peer's certified header for its last batch, when the same batch was committed again under a later view (see "one-way cuts and slow links"). Until now the swap was in memory only. The copy on disk kept the old header, so a restarted node came back on the old header and had to adopt again.
+
+**What changed.**
+- **A new log record.** The node's log gains a record type that holds the last stored batch again, under the adopted header. When the log is opened, this record takes the place of the batch before it. Reads, sync answers and log compaction all return the adopted copy. The record is accepted only for the last batch in the log. Any other position is refused as out of order.
+- **When it is written.** A replica adopts only for its last committed batch. The node writes the record after the event that caused the adoption, before it appends any later batches, and in the same sync.
+- **Replaying it.** On restart the node replays the stored batches, then the adopted record. The replica checks it exactly as it checks a live adoption: a valid commit certificate, and the same batch in everything but the view. It then ends on the adopted header. A record that does not check out stops the node from starting, as a batch that fails to replay does.
+- **Not covered.** If a snapshot is taken at the adopted batch itself, the snapshot keeps the header the checkpoint recorded.
+
+**Tests.**
+- **`an_adopted_header_replaces_the_last_batch_and_survives_reopening` (store).** It writes five batches and stores an adopted copy of the fifth. Adopting the fourth is refused. It then appends a sixth, reopens the log, and checks the records come back in order and reads return the adopted copy.
+- **`a_leader_that_alone_committed_a_reproposed_batch_catches_up` (simulator).** This test now also restarts the cut-off leader. It builds a fresh replica, replays the leader's batches as they were before the adoption, then replays the adopted record. The fresh replica must end on the adopted header.
+- **Soak with node restarts.** 8 minutes on the dev VM, one restart every 30 s (15 in all). 144,004 requests accepted and 144,004 committed by the witness. The longest commit gap was 104 ms. This shows that replay from disk is unharmed. No adoption happened in it, since restarts alone do not cause one.
+
+Tests: 245 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
