@@ -63,6 +63,7 @@ fn read(d: &std::path::Path, root: [u8; 32], id: u32) -> Result<(Store, Vec<Stri
             Record::Batch(b) => format!("b{}", b.0.batch_seq),
             Record::Checkpoint(v) => format!("c{}/{}", v.batch_seq, v.voter),
             Record::Snapshot(c) => format!("s{}", c.batch_seq),
+            Record::Adopt(b) => format!("a{}", b.0.batch_seq),
         });
         Ok(())
     })?;
@@ -93,6 +94,45 @@ fn records_come_back_in_order_and_batches_can_be_read_by_number() {
     let b = s.read_batches(2, 4, 64).unwrap();
     assert_eq!(b, vec![batch(2), batch(3), batch(4)]);
     assert_eq!(s.read_batches(4, 99, 1).unwrap(), vec![batch(4)]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The last batch again under the header a peer certified for it (same batch, later view).
+fn adopted(seq: u64) -> (BatchHeader, BatchBody, Qc) {
+    let (mut h, b, mut q) = batch(seq);
+    h.epoch = 7;
+    q.epoch = 7;
+    q.header_hash = h.hash();
+    (h, b, q)
+}
+
+#[test]
+fn an_adopted_header_replaces_the_last_batch_and_survives_reopening() {
+    let d = dir("adopt");
+    write_five(&d);
+    {
+        let (mut s, _) = read(&d, [5; 32], 2).unwrap();
+        // Only the last batch can be adopted.
+        assert!(s.append_adopt(&adopted(4)).is_err());
+        s.append_adopt(&adopted(5)).unwrap();
+        assert_eq!(s.adoptions, 1);
+        s.append_batch(&batch(6)).unwrap();
+        s.sync().unwrap();
+        assert_eq!(
+            s.read_batches(5, 6, 64).unwrap(),
+            vec![adopted(5), batch(6)]
+        );
+    }
+    let (s, seen) = read(&d, [5; 32], 2).unwrap();
+    assert_eq!(
+        seen,
+        ["b1", "b2", "b3", "b4", "c4/0", "c4/1", "c4/2", "b5", "a5", "b6"]
+    );
+    assert_eq!((s.stored_seq(), s.adoptions), (6, 1));
+    assert_eq!(
+        s.read_batches(5, 6, 64).unwrap(),
+        vec![adopted(5), batch(6)]
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

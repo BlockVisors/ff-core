@@ -43,6 +43,10 @@ const HEADER_LEN: u64 = 14 + 32 + 4 + 8;
 const SNAP_MAGIC: &[u8; 15] = b"ff-node-snap/v1";
 const TAG_BATCH: u8 = 1;
 const TAG_CHECKPOINT: u8 = 2;
+/// The last stored batch again, under the header a peer certified for it: the same batch
+/// committed in a later view (see `Replica::reconcile_last`). It takes the place of the record
+/// before it.
+const TAG_ADOPT: u8 = 3;
 /// Snapshots kept on disk.
 pub const SNAPSHOTS_KEPT: usize = 2;
 const SAFETY_MAGIC: &[u8; 16] = b"ff-safety-log/v1";
@@ -91,6 +95,8 @@ pub enum Record {
     Snapshot(Box<Checkpoint>),
     Batch(Box<Batch>),
     Checkpoint(CheckpointVote),
+    /// The last batch replayed, under the header its peers committed it with.
+    Adopt(Box<Batch>),
 }
 
 pub struct Store {
@@ -118,6 +124,8 @@ pub struct Store {
     safety: Option<(File, u64)>,
     /// Safety writes that rewrote the log whole (the rest were one append and one sync).
     pub safety_rewrites: u64,
+    /// Adopted headers stored since the snapshot the log replays from (and since opening).
+    pub adoptions: u64,
 }
 
 impl Drop for Store {
@@ -341,6 +349,7 @@ impl Store {
         let mut checkpoint_seq = snapshot_seq;
         let mut at = HEADER_LEN;
         let mut truncated_tail = false;
+        let mut adoptions = 0;
         let mut payload = Vec::new();
         while at < len {
             let mut head = [0u8; 5];
@@ -371,6 +380,18 @@ impl Store {
                     index.push(at);
                     if b.0.batch_seq > snapshot_seq {
                         replay(Record::Batch(Box::new(b)))?;
+                    }
+                }
+                (TAG_ADOPT, Ok(Msg::SyncResponse { mut batches })) if batches.len() == 1 => {
+                    let b = batches.pop().expect("one batch");
+                    let last = base + index.len() as u64;
+                    if index.is_empty() || b.0.batch_seq != last {
+                        return Err(StoreError::OutOfOrder { offset: at });
+                    }
+                    *index.last_mut().expect("not empty") = at;
+                    if b.0.batch_seq > snapshot_seq {
+                        adoptions += 1;
+                        replay(Record::Adopt(Box::new(b)))?;
                     }
                 }
                 (TAG_CHECKPOINT, Ok(Msg::Checkpoint(v))) => {
@@ -404,6 +425,7 @@ impl Store {
             job: None,
             safety: None,
             safety_rewrites: 0,
+            adoptions,
         };
         // A crash between writing a snapshot and rewriting the log can leave a log that ends
         // before the snapshot: start the log after the snapshot.
@@ -438,6 +460,26 @@ impl Store {
         let at = self.file.metadata()?.len();
         self.file.write_all(&record(TAG_BATCH, &payload))?;
         self.index.push(at);
+        Ok(())
+    }
+
+    /// Stores the last stored batch again under the header a peer certified for it; reads and
+    /// replays of that batch then return this copy.
+    pub fn append_adopt(&mut self, b: &Batch) -> std::io::Result<()> {
+        let last = self.base + self.index.len() as u64;
+        if self.index.is_empty() || b.0.batch_seq != last {
+            return Err(std::io::Error::other(format!(
+                "adopted batch {} is not the last in the log ({last})",
+                b.0.batch_seq
+            )));
+        }
+        let payload = codec::encode(&Msg::SyncResponse {
+            batches: vec![b.clone()],
+        });
+        let at = self.file.metadata()?.len();
+        self.file.write_all(&record(TAG_ADOPT, &payload))?;
+        *self.index.last_mut().expect("not empty") = at;
+        self.adoptions += 1;
         Ok(())
     }
 

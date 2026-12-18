@@ -890,6 +890,12 @@ pub fn start_with(
                         crate::store::Record::Checkpoint(v) => {
                             r.handle(now_ns(), v.voter, Msg::Checkpoint(v), &mut scratch)
                         }
+                        crate::store::Record::Adopt(b) => {
+                            let seq = b.0.batch_seq;
+                            if !r.replay_adopted(*b) {
+                                return Err(crate::store::StoreError::Replay { seq });
+                            }
+                        }
                     }
                     // What the replica would send while replaying (its own checkpoint votes)
                     // goes nowhere: peers have it already, or will ask.
@@ -1384,6 +1390,21 @@ fn persist(st: &mut crate::store::Store, r: &Replica) -> std::io::Result<bool> {
         }
     }
     let mut wrote = false;
+    // A header adopted for the last stored batch (it is always the replica's last batch when
+    // adopted, and this runs after every event, so before the batches after it are appended).
+    if r.headers_adopted > st.adoptions {
+        let seq = r.last_adopted_seq;
+        if seq == st.stored_seq() && seq > st.log_base() {
+            let b = r.batch(seq).ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "adopted batch {seq} left memory before it was stored"
+                ))
+            })?;
+            st.append_adopt(b)?;
+            wrote = true;
+        }
+        st.adoptions = r.headers_adopted;
+    }
     while st.stored_seq() < r.committed_seq() {
         let seq = st.stored_seq() + 1;
         let b = r.batch(seq).ok_or_else(|| {
