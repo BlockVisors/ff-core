@@ -2248,6 +2248,10 @@ async fn four_nodes_soak_with_restarts() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
+    // `FF_SOAK_CUT_RESTART=1`: with a cut, also restart one node from its disk, at a moment that
+    // rotates through mid-cut, the heal itself and 1 s after the heal (while the nodes are
+    // reconciling the batches they committed apart), so restarts land on adopted headers.
+    let cut_restart = partition && std::env::var("FF_SOAK_CUT_RESTART").is_ok_and(|v| v == "1");
     // A node that runs throughout: it commits every batch itself, so its count of committed
     // requests covers the whole run.
     const WITNESS: usize = 0;
@@ -2370,6 +2374,9 @@ async fn four_nodes_soak_with_restarts() {
     // Around each cut, every node's view and committed batch once a second.
     let (mut last_heal, mut last_trace) = (0u64, u64::MAX);
     let mut cuts_of_kind = [0u32; 5];
+    // A restart planned with the cut in force: the node, and when.
+    let mut cut_restarts = 0u32;
+    let mut restart_at: Option<(usize, u64)> = None;
     while start.elapsed() < Duration::from_secs(secs) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let el = start.elapsed().as_secs();
@@ -2383,6 +2390,27 @@ async fn four_nodes_soak_with_restarts() {
                 for x in last_seen.iter_mut() {
                     x.1 = x.1.max(Instant::now());
                 }
+            }
+        }
+        if let Some((victim, at)) = restart_at {
+            if el >= at {
+                restart_at = None;
+                println!(
+                    "  {el:>5} restart node {victim} ({})",
+                    if cut_now.is_some() {
+                        "under the cut"
+                    } else {
+                        "after the heal"
+                    }
+                );
+                up.lock().unwrap()[victim] = false;
+                nodes[victim].take().unwrap().stop().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                nodes[victim] = Some(c.try_start(cfg(&c, victim as u32)).await.expect("restarts"));
+                up.lock().unwrap()[victim] = true;
+                last_seen[victim].1 = Instant::now();
+                prev = None;
+                continue;
             }
         }
         // Commit gaps, per node that is up (one that cannot commit under the cut in force is left
@@ -2495,6 +2523,16 @@ async fn four_nodes_soak_with_restarts() {
                 }
                 links.cut(c);
                 cut_now = Some((c, el + cut_secs));
+                if cut_restart {
+                    // Mid-cut, at the heal, or 1 s after it.
+                    let at = match cut_restarts % 3 {
+                        0 => el + cut_secs / 2,
+                        1 => el + cut_secs,
+                        _ => el + cut_secs + 1,
+                    };
+                    cut_restarts += 1;
+                    restart_at = Some((victim, at));
+                }
                 continue;
             }
             println!(
@@ -2590,6 +2628,9 @@ async fn four_nodes_soak_with_restarts() {
             "restarts".into()
         }
     );
+    if cut_restart {
+        println!("  {cut_restarts} restarts during or just after a cut");
+    }
     // No accepted request was lost, and none committed twice: the witness committed every
     // batch itself (it never restarted and installed no checkpoint), and it counts each
     // committed batch's requests once.

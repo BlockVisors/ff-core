@@ -699,7 +699,7 @@ pub fn decode_wire(b: &[u8]) -> Result<Wire, CodecError> {
 /// A replica's safety state ([`ff_replica::replica::SafetyState`]) as bytes, for the node's
 /// `safety.log` records.
 pub fn encode_safety(s: &ff_replica::replica::SafetyState) -> Vec<u8> {
-    let mut w = W(b"ff-safety/v1".to_vec());
+    let mut w = W(SAFETY_MAGIC.to_vec());
     w.u64(s.epoch);
     w.len(s.signed.len());
     for (p, e, q, h) in &s.signed {
@@ -717,15 +717,31 @@ pub fn encode_safety(s: &ff_replica::replica::SafetyState) -> Vec<u8> {
             w.body(&l.2);
         }
     }
+    match &s.proposed {
+        None => w.u8(0),
+        Some((h, b)) => {
+            w.u8(1);
+            w.header(h);
+            w.body(b);
+        }
+    }
     w.0
 }
 
+/// `v2` adds the leader's last proposal; a `v1` record (written before it) still reads, as one
+/// with no proposal.
+const SAFETY_MAGIC: &[u8] = b"ff-safety/v2";
+const SAFETY_MAGIC_V1: &[u8] = b"ff-safety/v1";
+
 pub fn decode_safety(b: &[u8]) -> Result<ff_replica::replica::SafetyState, CodecError> {
-    let magic = b"ff-safety/v1";
-    if !b.starts_with(magic) {
+    let v2 = b.starts_with(SAFETY_MAGIC);
+    if !v2 && !b.starts_with(SAFETY_MAGIC_V1) {
         return Err(CodecError::BadValue("safety magic"));
     }
-    let mut r = R { b, i: magic.len() };
+    let mut r = R {
+        b,
+        i: SAFETY_MAGIC.len(),
+    };
     let epoch = r.u64()?;
     let n = r.count(49, "signed")?;
     let mut signed = Vec::with_capacity(n);
@@ -737,6 +753,11 @@ pub fn decode_safety(b: &[u8]) -> Result<ff_replica::replica::SafetyState, Codec
     } else {
         None
     };
+    let proposed = if v2 && r.flag("proposed")? {
+        Some((r.header()?, r.body()?))
+    } else {
+        None
+    };
     if r.i != b.len() {
         return Err(CodecError::Trailing(b.len() - r.i));
     }
@@ -744,5 +765,6 @@ pub fn decode_safety(b: &[u8]) -> Result<ff_replica::replica::SafetyState, Codec
         epoch,
         signed,
         locked,
+        proposed,
     })
 }

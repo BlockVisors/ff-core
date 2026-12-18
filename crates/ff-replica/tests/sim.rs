@@ -1442,6 +1442,50 @@ fn a_restarted_replica_does_not_sign_a_second_header_for_the_same_slot() {
     assert_eq!(prepare_votes(&mut later, proposal(&w[20..30])), 0);
 }
 
+/// A leader that proposed and signed batch 1, then crashed and came back in the same view,
+/// proposes the very same header again: a fresh batch would have a new batch time, a header
+/// its own saved signature refuses, and the view would be lost.
+#[test]
+fn a_restarted_leader_proposes_the_header_it_already_signed() {
+    let w = workload(40, 3);
+    let first = |r: &mut Replica, t: u64| {
+        let mut out = Vec::new();
+        r.tick(t, &mut out);
+        out.into_iter()
+            .find_map(|(to, m)| match (to, m) {
+                (To::All, Msg::Propose { header, .. }) => Some(header),
+                _ => None,
+            })
+            .expect("a proposal")
+    };
+    let mut leader = standalone(0);
+    for r in &w[..10] {
+        leader.submit(*r);
+    }
+    let h = first(&mut leader, MS);
+    let saved = leader.safety_state();
+    assert_eq!(saved.proposed.as_ref().map(|p| p.0.hash()), Some(h.hash()));
+    // Back from its disk later, with other requests waiting: the same header, signed again.
+    let mut back = standalone(0);
+    back.restore_safety(saved.clone());
+    for r in &w[10..20] {
+        back.submit(*r);
+    }
+    assert_eq!(first(&mut back, 40 * MS).hash(), h.hash());
+    assert_eq!(back.faults_total, 0);
+    // Without the saved proposal it builds another header and refuses to sign it.
+    let mut forgetful = standalone(0);
+    forgetful.restore_safety(ff_replica::replica::SafetyState {
+        proposed: None,
+        ..saved
+    });
+    for r in &w[10..20] {
+        forgetful.submit(*r);
+    }
+    assert_ne!(first(&mut forgetful, 40 * MS).hash(), h.hash());
+    assert_eq!(forgetful.faults_total, 1);
+}
+
 /// Requests the leader never received (it was down when clients sent them, say) while the
 /// followers hold them: the leader keeps committing newer requests, so no view change comes. The
 /// followers forward what they have held for a second, and every request commits in the same view.

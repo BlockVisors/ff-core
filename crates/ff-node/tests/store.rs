@@ -343,11 +343,26 @@ fn safety_state_survives_and_damage_is_refused() {
     let st = SafetyState {
         epoch: 3,
         signed: vec![(0, 3, 7, h.hash()), (1, 3, 7, h.hash())],
-        locked: Some((q, h, b)),
+        locked: Some((q, h.clone(), b.clone())),
+        proposed: Some((h, b)),
     };
     s.write_safety(&encode_safety(&st)).unwrap();
     let back = decode_safety(&s.read_safety().unwrap().unwrap()).unwrap();
     assert_eq!(back, st);
+    // A record written before proposals were kept (`v1`, no proposal field) still reads.
+    let mut old = encode_safety(&SafetyState {
+        proposed: None,
+        ..st.clone()
+    });
+    old.pop();
+    old[..12].copy_from_slice(b"ff-safety/v1");
+    assert_eq!(
+        decode_safety(&old).unwrap(),
+        SafetyState {
+            proposed: None,
+            ..st.clone()
+        }
+    );
     // Rewritten whole each time.
     let st2 = SafetyState {
         epoch: 4,

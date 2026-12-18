@@ -113,6 +113,10 @@ pub struct SafetyState {
     /// committed.
     pub signed: Vec<(u8, u64, u64, [u8; 32])>,
     pub locked: Option<(Qc, BatchHeader, BatchBody)>,
+    /// The header and batch this replica last proposed as leader, for a batch not yet
+    /// committed. A leader that restarts in the same view proposes it again: a fresh batch
+    /// would carry a new batch time, so a header it already signed another of.
+    pub proposed: Option<(BatchHeader, BatchBody)>,
 }
 
 /// Why checkpoint bytes were refused ([`Checkpoint::decode`]).
@@ -1050,6 +1054,7 @@ impl Replica {
             chain_before: self.chain,
         });
         self.last_proposal = Some((header.clone(), body.clone()));
+        self.safety_gen += 1;
         if self.behavior == Behavior::Equivocate && body.requests.len() > 1 {
             // Send a reordered batch to odd-numbered replicas.
             let mut alt = body.clone();
@@ -1141,6 +1146,10 @@ impl Replica {
                 .map(|(k, h)| (k.0, k.1, k.2, *h))
                 .collect(),
             locked: self.locked.clone().filter(|l| l.0.batch_seq > c),
+            proposed: self
+                .last_proposal
+                .clone()
+                .filter(|(h, _)| h.epoch == self.epoch && h.batch_seq > c),
         }
     }
 
@@ -1168,6 +1177,21 @@ impl Replica {
                     .verify_with(&self.peers, quorum(self.cfg.n), self.memo.as_deref())
             {
                 self.locked = Some(l);
+            }
+        }
+        // Its own proposal is kept only if it is still for the next batch in the current view,
+        // and is the header it signed for that slot.
+        if let Some((h, b)) = s.proposed {
+            let signed = self
+                .signed
+                .get(&(Phase::Prepare as u8, h.epoch, h.batch_seq));
+            if h.epoch == self.epoch
+                && h.batch_seq == c + 1
+                && h.prev_header_hash == self.last_header_hash
+                && h.requests_hash == b.requests_hash()
+                && signed == Some(&h.hash())
+            {
+                self.last_proposal = Some((h, b));
             }
         }
         self.safety_gen += 1;
@@ -1402,6 +1426,10 @@ impl Replica {
                 .as_ref()
                 .is_none_or(|l| l.1.batch_time_ns != header.batch_time_ns)
             && !self.reproposes_certified(&header)
+            // A header it already voted for passed this check then: a leader that restarted
+            // proposes it again, unchanged, with its old batch time.
+            && self.signed.get(&(Phase::Prepare as u8, header.epoch, header.batch_seq))
+                != Some(&header.hash())
         {
             return bad(self, "batch_time skew");
         }
