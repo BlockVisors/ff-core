@@ -2425,7 +2425,15 @@ async fn four_nodes_soak_with_restarts() {
                 if s.committed_seq > last_seen[i].0 || cut_now.is_some_and(|c| !c.0.can_commit(i)) {
                     last_seen[i] = (s.committed_seq, Instant::now());
                 } else {
-                    worst_gap = worst_gap.max(last_seen[i].1.elapsed());
+                    let g = last_seen[i].1.elapsed();
+                    // Each new longest gap past 1 s, with where and when, to trace its cause.
+                    if g > worst_gap && g > Duration::from_secs(1) {
+                        println!(
+                            "  {el:>5} longest gap so far: node {i} {g:.2?} (view {})",
+                            s.epoch
+                        );
+                    }
+                    worst_gap = worst_gap.max(g);
                 }
                 now_status[i] = Some(s);
             }
