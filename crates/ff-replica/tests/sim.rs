@@ -1473,6 +1473,20 @@ fn a_restarted_leader_proposes_the_header_it_already_signed() {
     }
     assert_eq!(first(&mut back, 40 * MS).hash(), h.hash());
     assert_eq!(back.faults_total, 0);
+    // Back only after its batch time is too old for any replica that has not voted for it:
+    // it proposes nothing and hands the view on at once.
+    let mut late = standalone(0);
+    late.restore_safety(saved.clone());
+    for r in &w[10..20] {
+        late.submit(*r);
+    }
+    let mut out = Vec::new();
+    late.tick(200 * MS, &mut out);
+    assert!(!out.iter().any(|(_, m)| matches!(m, Msg::Propose { .. })));
+    assert_eq!(
+        (late.epoch, late.views_handed_on, late.faults_total),
+        (1, 1, 0)
+    );
     // Without the saved proposal it builds another header and refuses to sign it.
     let mut forgetful = standalone(0);
     forgetful.restore_safety(ff_replica::replica::SafetyState {

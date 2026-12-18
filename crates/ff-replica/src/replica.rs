@@ -378,6 +378,8 @@ pub struct Replica {
     view_qc: Option<(u64, Qc)>,
     /// The last batch this replica proposed as leader.
     last_proposal: Option<(BatchHeader, BatchBody)>,
+    /// `last_proposal` came back from the safety record after a restart, not from this run.
+    proposal_restored: bool,
     /// Tick time of the last commit this replica saw.
     last_commit_ns: u64,
     pub pending_ckpt_for: Vec<(u32, u64)>,
@@ -524,6 +526,7 @@ impl Replica {
             reconcile_asked: None,
             view_qc: None,
             last_proposal: None,
+            proposal_restored: false,
             last_commit_ns: 0,
             pending_ckpt_for: Vec::new(),
             checkpoint_installs: 0,
@@ -869,6 +872,26 @@ impl Replica {
             return;
         }
         if self.is_leader() && self.spec.is_none() && self.behavior != Behavior::Silent {
+            // Back from a restart in its own view, with a saved proposal for the next batch that
+            // is now too old for any replica that has not voted for it already, and no way to
+            // propose another for that slot: it hands the view on at once rather than leave the
+            // others to time out on it.
+            if self.proposal_restored
+                && self.last_proposal.as_ref().is_some_and(|(h, _)| {
+                    h.epoch == self.epoch
+                        && h.batch_seq == self.committed_seq() + 1
+                        && now.saturating_sub(h.batch_time_ns) > self.cfg.max_skew_ns
+                        && self
+                            .locked
+                            .as_ref()
+                            .is_none_or(|l| l.1.batch_time_ns != h.batch_time_ns)
+                })
+            {
+                self.proposal_restored = false;
+                self.views_handed_on += 1;
+                self.start_view_change(self.epoch + 1, now, out);
+                return;
+            }
             if let Some((qc, h, b)) = self.locked.clone() {
                 if qc.batch_seq == self.committed_seq() + 1
                     && self.view_changes.contains_key(&self.epoch)
@@ -1054,6 +1077,7 @@ impl Replica {
             chain_before: self.chain,
         });
         self.last_proposal = Some((header.clone(), body.clone()));
+        self.proposal_restored = false;
         self.safety_gen += 1;
         if self.behavior == Behavior::Equivocate && body.requests.len() > 1 {
             // Send a reordered batch to odd-numbered replicas.
@@ -1192,6 +1216,7 @@ impl Replica {
                 && signed == Some(&h.hash())
             {
                 self.last_proposal = Some((h, b));
+                self.proposal_restored = true;
             }
         }
         self.safety_gen += 1;
