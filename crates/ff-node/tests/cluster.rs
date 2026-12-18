@@ -713,6 +713,7 @@ async fn nodes_restart_from_disk_and_serve_old_batches_from_it() {
                 w.append_batch(&bt).unwrap();
             }
             Record::Checkpoint(v) => w.append_checkpoint(&[v]).unwrap(),
+            Record::Adopt(bt) => w.append_adopt(&bt).unwrap(),
         }
     }
     let altered = altered.expect("the log holds batches after the snapshot");

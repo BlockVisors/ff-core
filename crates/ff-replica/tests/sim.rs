@@ -1758,6 +1758,7 @@ fn a_slow_replica_never_stalls_the_cluster() {
 #[test]
 fn a_leader_that_alone_committed_a_reproposed_batch_catches_up() {
     let mut adopted = 0u64;
+    let mut replayed = 0u32;
     for seed in 0..10u64 {
         let mut s = sim(700 + seed, &[]);
         let reqs = workload(20_000, seed);
@@ -1796,8 +1797,38 @@ fn a_leader_that_alone_committed_a_reproposed_batch_catches_up() {
                 }
             }
             run(&mut s, 400_000);
+            // What the cut-off leader committed alone, before it adopts the others' header.
+            let alone = s.replicas[l].committed_seq();
+            let first = s.replicas[l].batch(alone).cloned();
+            let before: Vec<_> = (1..alone)
+                .filter_map(|q| s.replicas[l].batch(q).cloned())
+                .collect();
             s.blocked.clear();
             run(&mut s, 400_000);
+            // A restart replays the stored batches, then the stored adopted header: the
+            // restarted replica must end on the adopted header, as the running one did.
+            if replayed == 0
+                && s.replicas[l].last_adopted_seq == alone
+                && before.len() as u64 + 1 == alone
+            {
+                let mut fresh = sim(700 + seed, &[]);
+                let r = &mut fresh.replicas[l];
+                let mut sink = Vec::new();
+                for b in before.into_iter().chain(first) {
+                    r.handle(
+                        0,
+                        l as u32,
+                        ff_replica::Msg::SyncResponse { batches: vec![b] },
+                        &mut sink,
+                    );
+                }
+                assert_eq!(r.committed_seq(), alone);
+                let adopted = s.replicas[l].batch(alone).cloned().expect("still held");
+                assert_ne!(r.last_header_hash(), adopted.0.hash());
+                assert!(r.replay_adopted(adopted.clone()));
+                assert_eq!(r.last_header_hash(), adopted.0.hash());
+                replayed += 1;
+            }
             let seqs: Vec<u64> = s.replicas.iter().map(|r| r.committed_seq()).collect();
             let (lo, hi) = (*seqs.iter().min().unwrap(), *seqs.iter().max().unwrap());
             assert!(

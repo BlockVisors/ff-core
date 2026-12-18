@@ -366,6 +366,8 @@ pub struct Replica {
     pub proposals_resent: u64,
     /// Times this replica swapped its last header for a peer's certified header of the same batch.
     pub headers_adopted: u64,
+    /// The batch the last adopted header belongs to.
+    pub last_adopted_seq: u64,
     /// Height and time of the last [`Replica::ask_reconcile`].
     reconcile_asked: Option<(u64, u64)>,
     /// The prepare certificate the leader of a view announced with it, by view.
@@ -514,6 +516,7 @@ impl Replica {
             views_joined: 0,
             proposals_resent: 0,
             headers_adopted: 0,
+            last_adopted_seq: 0,
             reconcile_asked: None,
             view_qc: None,
             last_proposal: None,
@@ -1911,9 +1914,25 @@ impl Replica {
             return;
         }
         let last = self.log.len() - 1;
+        let seq = h.batch_seq;
         self.log[last] = (h, b, qc);
         self.last_header_hash = hh;
         self.headers_adopted += 1;
+        self.last_adopted_seq = seq;
+    }
+
+    /// Replays a header adopted before a restart (see [`Replica::reconcile_last`]): the stored
+    /// copy of the last batch under its peers' header. Returns whether it was taken.
+    pub fn replay_adopted(&mut self, (h, b, qc): (BatchHeader, BatchBody, Qc)) -> bool {
+        let hh = h.hash();
+        if h.batch_seq != self.committed_seq() {
+            return false;
+        }
+        if self.last_header_hash == hh {
+            return true;
+        }
+        self.reconcile_last(h, b, qc);
+        self.last_header_hash == hh
     }
 
     fn on_sync_request(&mut self, from: u32, have_seq: u64, out: &mut Vec<(To, Msg)>) {
