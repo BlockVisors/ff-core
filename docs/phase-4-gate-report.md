@@ -1459,3 +1459,34 @@ Tests: 244 Rust tests pass and 10 are ignored by default. fmt, clippy (no new wa
 - **Soak with node restarts.** 8 minutes on the dev VM, one restart every 30 s (15 in all). 144,004 requests accepted and 144,004 committed by the witness. The longest commit gap was 104 ms. This shows that replay from disk is unharmed. No adoption happened in it, since restarts alone do not cause one.
 
 Tests: 245 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
+
+## Follow-up: restarts during network cuts (2026-12-18)
+
+**The new soak.** `FF_SOAK_CUT_RESTART=1` adds a node restart to each cut. The restart rotates through three moments: halfway through the cut, at the heal, and 1 s after the heal, while the nodes are still reconciling the batches they committed apart. The restarted node is the cut's victim, so a leader is restarted about every other time.
+
+**What it found.** A leader that restarted in the same view proposed a new header for a batch slot it had already signed before the crash. A fresh proposal carries a fresh batch time, so it has a different header. The leader's saved signing record refused its own vote ("already signed another header"), and the view was lost. In a 5-minute trial this happened after most leader restarts, and the longest commit gap was 3.79 s.
+
+**What changed.**
+- **The leader's last proposal is saved.** The safety record (written before any vote leaves) now also holds the header and batch the leader last proposed, while that batch is uncommitted. The record format moves to `ff-safety/v2`. A `v1` record still reads, as one with no proposal.
+- **A restarted leader proposes it again.** On restart the proposal is kept only if it is for the next batch in the current view, follows the last committed header, matches its requests, and is the header the leader signed for that slot. The leader then re-proposes it unchanged, as it already does when a proposal is dropped.
+- **Followers accept a header they already voted for.** The batch-time check passed when they first voted. A re-proposal of the same header after a restart is not refused for its age.
+- **Still open.** If no follower received the proposal before the crash, the re-proposal is too old for them and the view times out as before. The leader cannot propose anything else for that slot without signing twice. This costs one view change per such restart.
+
+**Tests.**
+- **`a_restarted_leader_proposes_the_header_it_already_signed` (simulator).** A leader proposes, saves its safety state and is rebuilt from it. With new requests waiting, it proposes the same header with no fault. Without the saved proposal it builds a different header and records the refusal.
+- **`safety_state_survives_and_damage_is_refused` (store).** It now saves a proposal too, and checks that a `v1` record still reads.
+- **Trial soak (5 minutes, a cut every 20 s, 13 restarts).** Before the change: longest gap 3.79 s and refused votes after leader restarts. After both changes: 0 refused votes and a longest gap of 2.25 s.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s with all five kinds in turn, and a restart with each cut).**
+
+The test passed, with 59 cuts (12 one-node cuts, 12 splits, 12 single links, 12 one-way and 11 slow) and 59 restarts, 20 of them mid-cut.
+- **Nothing lost.** 1,080,017 requests accepted and 1,080,017 committed by the witness.
+- **No refused votes.** No node recorded "already signed another header" over the hour.
+- **Commits resumed.** The longest gap on a running node was 3.41 s, against 1.56 s in the hour with cuts alone. The difference is the restarts: each one takes the node down for 2 s, and a restarted leader whose proposal never reached a follower costs a view change (see "Still open").
+- **Adopted headers.** The traces around cuts show nodes adopting a peer's header after many cuts, and most of those nodes were restarted soon after. The soak does not count how many restarts replayed an adopted record, because the counters reset on restart. Every restarted node came back and agreed with the others.
+- **View changes.** 366 views over the hour, against 354 with cuts alone.
+- **Memory stayed flat.** Resident memory had a median of 168 MiB in the middle third and 171 MiB in the last third, with peaks of 335 and 307 MiB right after heals. Live heap peaked at 99 then 98 MiB.
+
+A first hour-long run was cut off after 13 minutes when the dev VM restarted. It was clean up to that point and was run again in full.
+
+Tests: 246 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
