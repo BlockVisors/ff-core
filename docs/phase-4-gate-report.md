@@ -1490,3 +1490,24 @@ The test passed, with 59 cuts (12 one-node cuts, 12 splits, 12 single links, 12 
 A first hour-long run was cut off after 13 minutes when the dev VM restarted. It was clean up to that point and was run again in full.
 
 Tests: 246 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. No contract code changed.
+
+## Follow-up: faster handoff after a leader restart (2026-12-18)
+
+**What was open.** A leader restarted in its own view re-proposes the batch it saved before the crash. If no follower voted for it before the crash, the proposal is now too old for their batch-time check. The leader cannot propose anything else for that slot, so the others waited out the view-change timeout.
+
+**What changed.** A leader that comes back from a restart with a saved proposal that is already too old (beyond the batch-time skew, and not its locked batch) proposes nothing. It moves to the next view at once and counts this as a view handed on. A saved proposal that is still fresh is proposed again as before, because followers that voted for it will accept it.
+
+**Tests.**
+- **`a_restarted_leader_proposes_the_header_it_already_signed` (simulator).** This test now also restores the leader when its saved batch is 200 ms old. The leader sends no proposal, moves to view 1, and records one view handed on and no faults.
+- **The soak** now prints each new longest commit gap past 1 s, with the node, the time and the view, so the cause of a long gap can be traced.
+
+**Results on the dev VM (4 disk nodes, fsync on, 300 requests a second, a cut every 60 s with all five kinds in turn, and a restart with each cut).**
+
+The test passed, with 59 cuts (12 one-node cuts, 12 splits, 12 single links, 12 one-way and 11 slow) and 59 restarts.
+- **Nothing lost.** 1,080,013 requests accepted and 1,080,013 committed by the witness.
+- **No refused votes.** No node recorded "already signed another header".
+- **Longest gap.** 3.26 s, against 3.41 s in the previous hour. The new trace shows where it came from. Node 2 restarted 1 s after a two-and-two split healed. The three nodes left were in different views (170 and 172). The two in view 170 were waiting on node 2 as leader, and only one peer was ahead of them, short of the two needed to join a later view. So they waited out their backed-off timer. This is a cost of view sync when a split heals and a node is lost at once. It is not the restarted-leader case this change addresses. Every other gap in the hour was under 1.4 s.
+- **View changes.** 370 views over the hour, against 366.
+- **Memory stayed flat.** Resident memory had a median of 164 MiB in the middle third and 166 MiB in the last third, with peaks of 312 and 326 MiB right after heals. Live heap peaked at 97 then 100 MiB.
+
+Tests: 246 Rust tests pass and 10 are ignored by default. fmt, clippy (no new warnings) and the guardrail lint are clean. The cluster tests passed 30 runs out of 30. No contract code changed.
